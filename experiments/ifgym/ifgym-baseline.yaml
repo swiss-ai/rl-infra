@@ -1,0 +1,16 @@
+data:
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    data_path: ${oc.env:SCRATCH}/ifgym-data/v3-multiturn-if-2k/train.jsonl
+  validation:
+    data_path: ${oc.env:SCRATCH}/ifgym-data/v3-multiturn-if-2k/validation.jsonl
+
+logger:
+  wandb_enabled: true
+  wandb:
+    project: if-gym
+    entity: nutemmax-epfl
+    log_nemo_gym_full_result_tables: true

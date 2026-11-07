@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: IFGym <ifgym@localhost>
+Subject: [PATCH] IFGym: per-turn token advantages for Gym rollouts
+
+Match IFGym per-turn GRPO while preserving NeMo-RL prompt groups and loss masks.
+Reject incompatible scalar filters and reward transformations.
+
+---
+diff --git a/nemo_rl/algorithms/advantage_estimator.py b/nemo_rl/algorithms/advantage_estimator.py
+--- a/nemo_rl/algorithms/advantage_estimator.py
++++ b/nemo_rl/algorithms/advantage_estimator.py
+@@ -52,7 +52,7 @@
+ class AdvEstimatorConfig(BaseModel, extra="allow"):
+     """Configuration for advantage estimator (GRPO, GDPO, OPD, or Reinforce++)."""
+ 
+-    name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
++    name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus", "ifgym_per_turn_grpo"] = "grpo"
+     # GRPO specific
+     normalize_rewards: bool = True
+     use_leave_one_out_baseline: bool = True
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -2631,7 +2631,20 @@
+     adv_estimator_config = grpo_config.adv_estimator
+ 
+     adv_estimator_name = adv_estimator_config.name
+-    if adv_estimator_name == "gdpo":
++    if adv_estimator_name == "ifgym_per_turn_grpo":
++        from nemo_rl.algorithms.ifgym_grpo_adapter import (
++            IFGymPerTurnGRPOAdvantageEstimator,
++            validate_ifgym_config,
++        )
++
++        validate_ifgym_config(
++            master_config,
++            is_nemo_gym=should_use_nemo_gym(master_config),
++            reward_penalty_flags=_REWARD_PENALTY_FLAGS,
++        )
++        adv_estimator = IFGymPerTurnGRPOAdvantageEstimator()
++        print("  ✓ Using IFGym per-turn GRPO advantage estimator")
++    elif adv_estimator_name == "gdpo":
+         adv_estimator = GDPOAdvantageEstimator(adv_estimator_config, loss_config)
+         print("  ✓ Using GDPO advantage estimator (multi-reward)")
+     elif adv_estimator_name == "grpo":
+diff --git a/nemo_rl/algorithms/ifgym_grpo_adapter.py b/nemo_rl/algorithms/ifgym_grpo_adapter.py
+new file mode 100644
+--- /dev/null
++++ b/nemo_rl/algorithms/ifgym_grpo_adapter.py
+@@ -0,0 +1,148 @@
++"""Connect IFGym's per-turn rewards to token-level GRPO advantages."""
++
++import torch
++
++from nemo_rl.algorithms.ifgym_per_turn_grpo import per_turn_grpo_advantages
++
++
++class IFGymPerTurnGRPOAdvantageEstimator:
++    """Compute IFGym advantages from exact NeMo-Gym generation token spans."""
++
++    def compute_advantage(self, prompt_ids, rewards, mask, repeated_batch, **kwargs):
++        if mask.ndim != 2 or prompt_ids.shape[0] != mask.shape[0]:
++            raise ValueError("IFGym prompt IDs and token masks must have matching rows")
++        turn_rewards = repeated_batch.get("ifgym_turn_rewards")
++        message_logs = repeated_batch["message_log"]
++        batch_size, seq_len = mask.shape
++        if (
++            turn_rewards is None
++            or len(turn_rewards) != batch_size
++            or len(message_logs) != batch_size
++        ):
++            raise ValueError("IFGym per-turn rewards are missing or not batch-aligned")
++        group_ids = [
++            tuple(row.reshape(-1).tolist()) for row in prompt_ids.detach().cpu()
++        ]
++        sample_mask = mask.bool().any(dim=1)
++        active = sample_mask.detach().cpu().tolist()
++        turn_ids = torch.full(mask.shape, -1, dtype=torch.long, device=mask.device)
++        max_turns = 0
++        for row, (valid, messages, scores) in enumerate(
++            zip(active, message_logs, turn_rewards)
++        ):
++            if not valid:
++                continue
++            if not isinstance(scores, (list, tuple)) or not scores:
++                raise ValueError(
++                    f"IFGym per-turn rewards missing for valid rollout {row}"
++                )
++            max_turns = max(max_turns, len(scores))
++            offset = turn_index = 0
++            for message in messages:
++                token_ids = message["token_ids"]
++                n = len(token_ids)
++                end = offset + n
++                if end > seq_len:
++                    raise ValueError(
++                        f"IFGym token span exceeds padded sequence for rollout {row}"
++                    )
++                loss_mask = message.get("token_loss_mask")
++                if loss_mask is None or len(loss_mask) != n:
++                    raise ValueError(f"IFGym missing token loss mask for rollout {row}")
++                local_mask = torch.as_tensor(loss_mask, device=mask.device).bool()
++                if local_mask.any():
++                    if message.get("role") != "assistant" or not local_mask.all():
++                        raise ValueError(
++                            f"IFGym ambiguous generated message span in rollout {row}"
++                        )
++                    turn_ids[row, offset:end] = turn_index
++                    turn_index += 1
++                offset = end
++            if turn_index != len(scores):
++                raise ValueError(
++                    f"IFGym generated turns and rewards do not match in rollout {row}"
++                )
++            if not torch.equal(turn_ids[row] >= 0, mask[row].bool()):
++                raise ValueError(
++                    f"IFGym generated tokens do not match training mask in rollout {row}"
++                )
++        per_turn_rewards = torch.zeros(
++            (batch_size, max_turns), dtype=torch.float32, device=mask.device
++        )
++        reward_mask = torch.zeros_like(per_turn_rewards, dtype=torch.bool)
++        for row, (valid, scores) in enumerate(zip(active, turn_rewards)):
++            if valid:
++                per_turn_rewards[row, : len(scores)] = torch.as_tensor(
++                    scores, dtype=torch.float32, device=mask.device
++                )
++                reward_mask[row, : len(scores)] = True
++        advantages = per_turn_grpo_advantages(
++            turn_ids, per_turn_rewards, reward_mask, group_ids, sample_mask=sample_mask
++        )
++        self.last_table = []
++        group_indices = {}
++        for row, (valid, scores) in enumerate(zip(active, turn_rewards)):
++            if not valid:
++                continue
++            group = group_ids[row]
++            group_index = group_indices.setdefault(group, len(group_indices))
++            for turn, score in enumerate(scores):
++                positions = torch.nonzero(
++                    turn_ids[row] == turn, as_tuple=False
++                ).flatten()
++                self.last_table.append(
++                    [
++                        group_index,
++                        row,
++                        turn,
++                        float(score),
++                        float(rewards[row].detach().cpu().item()),
++                        int(positions.numel()),
++                        float(advantages[row, positions[0]].detach().cpu().item()),
++                    ]
++                )
++        return advantages
++
++
++def validate_ifgym_config(master_config, *, is_nemo_gym, reward_penalty_flags):
++    """Reject scalar-only filters and transforms that change IFGym semantics."""
++    grpo = master_config.grpo
++    estimator = grpo.adv_estimator
++    incompatible = []
++    if not is_nemo_gym:
++        incompatible.append("env.should_use_nemo_gym must be true")
++    if (master_config.data_plane or {}).get("enabled", False):
++        incompatible.append("data_plane.enabled")
++    if grpo.use_dynamic_sampling:
++        incompatible.append("grpo.use_dynamic_sampling")
++    if grpo.skip_zero_advantage_groups:
++        incompatible.append("grpo.skip_zero_advantage_groups")
++    if grpo.reward_shaping.enabled:
++        incompatible.append("grpo.reward_shaping.enabled")
++    if grpo.reward_scaling.enabled:
++        incompatible.append("grpo.reward_scaling.enabled")
++    if master_config.env.get("nemo_gym", {}).get("effort_levels") is not None:
++        incompatible.append("env.nemo_gym.effort_levels")
++    if any(
++        getattr(master_config.reward_penalties, flag) for flag in reward_penalty_flags
++    ):
++        incompatible.append("reward_penalties")
++    if (
++        grpo.invalid_tool_call_advantage is not None
++        or grpo.malformed_thinking_advantage is not None
++    ):
++        incompatible.append("message-level advantage penalties")
++    if grpo.advantage_clip_low is not None or grpo.advantage_clip_high is not None:
++        incompatible.append("grpo advantage clipping")
++    if master_config.loss_fn.use_kl_in_reward:
++        incompatible.append("loss_fn.use_kl_in_reward")
++    if not estimator.normalize_rewards:
++        incompatible.append("grpo.adv_estimator.normalize_rewards must be true")
++    if estimator.use_leave_one_out_baseline:
++        incompatible.append(
++            "grpo.adv_estimator.use_leave_one_out_baseline must be false"
++        )
++    if incompatible:
++        raise ValueError(
++            "ifgym_per_turn_grpo does not support: " + ", ".join(incompatible)
++        )
+diff --git a/nemo_rl/algorithms/ifgym_per_turn_grpo.py b/nemo_rl/algorithms/ifgym_per_turn_grpo.py
+new file mode 100644
+--- /dev/null
++++ b/nemo_rl/algorithms/ifgym_per_turn_grpo.py
+@@ -0,0 +1,98 @@
++"""Token-level per-turn GRPO, matching IFGym's original VeRL estimator.
++
++``turn_ids[b, t]`` is the zero-based assistant turn for a generated token,
++and -1 for every other token. ``rewards`` and ``reward_mask`` contain one
++score and validity flag per rollout and turn. These boundaries must come
++from generation token IDs, not from retokenizing the conversation text.
++"""
++
++from collections import defaultdict
++from collections.abc import Hashable, Sequence
++
++import torch
++
++
++@torch.no_grad()
++def per_turn_grpo_advantages(
++    turn_ids: torch.Tensor,
++    rewards: torch.Tensor,
++    reward_mask: torch.Tensor,
++    group_ids: Sequence[Hashable],
++    *,
++    epsilon: float = 1e-6,
++    sample_mask: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Return one advantage per generated token and zero elsewhere.
++
++    Each (prompt group, turn) is normalized independently with the sample
++    standard deviation. A turn reached by fewer than two peers has advantage
++    zero. Invalid samples are excluded from peer statistics and assigned zero
++    advantage. All recorded rewards of valid samples must correspond to at
++    least one generated token and vice versa; do not silently fall back to the
++    trajectory reward.
++    """
++    if turn_ids.ndim != 2 or rewards.ndim != 2 or reward_mask.shape != rewards.shape:
++        raise ValueError("turn_ids, rewards, and reward_mask must be rank-2 tensors")
++    if turn_ids.shape[0] != rewards.shape[0] or len(group_ids) != turn_ids.shape[0]:
++        raise ValueError(
++            "group IDs, turn IDs, and rewards must have the same batch size"
++        )
++    if turn_ids.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64):
++        raise ValueError("turn IDs must have a signed integer dtype")
++    if not rewards.is_floating_point() or reward_mask.dtype != torch.bool:
++        raise ValueError("rewards must be floating point and reward_mask boolean")
++    if turn_ids.device != rewards.device or rewards.device != reward_mask.device:
++        raise ValueError("turn IDs, rewards and reward mask must be on the same device")
++    if sample_mask is None:
++        sample_mask = torch.ones(
++            turn_ids.shape[0], dtype=torch.bool, device=turn_ids.device
++        )
++    if (
++        sample_mask.shape != (turn_ids.shape[0],)
++        or sample_mask.dtype != torch.bool
++        or sample_mask.device != turn_ids.device
++    ):
++        raise ValueError(
++            "sample mask must be boolean, on the same device, and have shape [batch]"
++        )
++    if not epsilon > 0:
++        raise ValueError("epsilon must be positive")
++    if not torch.isfinite(rewards[reward_mask & sample_mask[:, None]]).all():
++        raise ValueError("valid rewards must be finite")
++
++    n_turns = rewards.shape[1]
++    active_turn_ids = turn_ids[sample_mask]
++    if (active_turn_ids < -1).any() or (active_turn_ids >= n_turns).any():
++        raise ValueError("token turn ID is out of range")
++    groups = defaultdict(list)
++    for row, group in enumerate(group_ids):
++        if not sample_mask[row]:
++            continue
++        expected = torch.nonzero(reward_mask[row], as_tuple=False).flatten()
++        generated_turns = turn_ids[row][turn_ids[row] >= 0]
++        actual = torch.unique(generated_turns, sorted=True)
++        if not torch.equal(expected, actual):
++            raise ValueError(
++                f"turn rewards and generated token spans do not match for rollout {row}"
++            )
++        if (generated_turns[1:] < generated_turns[:-1]).any():
++            raise ValueError(
++                f"generated token turn IDs are out of order for rollout {row}"
++            )
++        if isinstance(group, torch.Tensor):
++            if group.ndim != 0:
++                raise ValueError("group IDs must be scalar")
++            group = group.item()
++        groups[group].append(row)
++
++    advantages = torch.zeros(turn_ids.shape, dtype=rewards.dtype, device=rewards.device)
++    for rows in groups.values():
++        for turn in range(n_turns):
++            peers = [row for row in rows if reward_mask[row, turn]]
++            if len(peers) < 2:
++                continue
++            scores = rewards[peers, turn]
++            normalized = (scores - scores.mean()) / (scores.std(correction=1) + epsilon)
++            for peer, advantage in zip(peers, normalized):
++                advantages[peer, turn_ids[peer] == turn] = advantage
++    return advantages
+diff --git a/tests/unit/algorithms/test_ifgym_grpo_adapter.py b/tests/unit/algorithms/test_ifgym_grpo_adapter.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/algorithms/test_ifgym_grpo_adapter.py
+@@ -0,0 +1,115 @@
++"""CPU tests for IFGym's NeMo-RL training adapter."""
++
++from types import SimpleNamespace as NS
++
++import pytest
++import torch
++
++from nemo_rl.algorithms.ifgym_grpo_adapter import (
++    IFGymPerTurnGRPOAdvantageEstimator,
++    validate_ifgym_config,
++)
++
++
++def msg(role, n):
++    return {
++        "role": role,
++        "token_ids": torch.arange(n),
++        "token_loss_mask": torch.full((n,), int(role == "assistant")),
++    }
++
++
++def test_turn_advantages_follow_generated_spans_and_ignore_masked_peers():
++    logs = [
++        [msg("user", 2), msg("assistant", 2), msg("user", 1), msg("assistant", 3)],
++        [msg("user", 1), msg("assistant", 1), msg("user", 2), msg("assistant", 1)],
++        [msg("user", 1), msg("assistant", 1)],
++    ]
++    mask = torch.tensor(
++        [
++            [0, 0, 1, 1, 0, 1, 1, 1],
++            [0, 1, 0, 0, 1, 0, 0, 0],
++            [0, 0, 0, 0, 0, 0, 0, 0],
++        ]
++    )
++    batch = {"message_log": logs, "ifgym_turn_rewards": [[1, 0], [0, 1], None]}
++    actual = IFGymPerTurnGRPOAdvantageEstimator().compute_advantage(
++        prompt_ids=torch.tensor([[7], [7], [7]]),
++        rewards=torch.tensor([0.5, 0.5, 1.0]),
++        mask=mask,
++        repeated_batch=batch,
++    )
++    a = 0.5 / (2**-0.5 + 1e-6)
++    expected = torch.tensor(
++        [
++            [0, 0, a, a, 0, -a, -a, -a],
++            [0, -a, 0, 0, a, 0, 0, 0],
++            [0, 0, 0, 0, 0, 0, 0, 0],
++        ]
++    )
++    torch.testing.assert_close(actual, expected)
++
++
++def test_missing_and_misaligned_rewards_fail_closed():
++    estimator = IFGymPerTurnGRPOAdvantageEstimator()
++    mask = torch.tensor([[0, 1]])
++    kwargs = dict(
++        prompt_ids=torch.tensor([[0]]), rewards=torch.tensor([1.0]), mask=mask
++    )
++    log = [[msg("user", 1), msg("assistant", 1)]]
++    with pytest.raises(ValueError, match="missing or not batch-aligned"):
++        estimator.compute_advantage(**kwargs, repeated_batch={"message_log": log})
++    with pytest.raises(ValueError, match="per-turn rewards missing"):
++        estimator.compute_advantage(
++            **kwargs, repeated_batch={"message_log": log, "ifgym_turn_rewards": [None]}
++        )
++    with pytest.raises(ValueError, match="generated turns and rewards do not match"):
++        estimator.compute_advantage(
++            **kwargs,
++            repeated_batch={"message_log": log, "ifgym_turn_rewards": [[1.0, 0.5]]},
++        )
++    with pytest.raises(ValueError, match="generated tokens do not match training mask"):
++        estimator.compute_advantage(
++            **{**kwargs, "mask": torch.tensor([[1, 1]])},
++            repeated_batch={"message_log": log, "ifgym_turn_rewards": [[1.0]]},
++        )
++
++
++def config():
++    return NS(
++        data_plane=None,
++        env={"nemo_gym": {}},
++        reward_penalties=NS(test=False),
++        loss_fn=NS(use_kl_in_reward=False),
++        grpo=NS(
++            use_dynamic_sampling=False,
++            skip_zero_advantage_groups=False,
++            reward_shaping=NS(enabled=False),
++            reward_scaling=NS(enabled=False),
++            invalid_tool_call_advantage=None,
++            malformed_thinking_advantage=None,
++            advantage_clip_low=None,
++            advantage_clip_high=None,
++            adv_estimator=NS(normalize_rewards=True, use_leave_one_out_baseline=False),
++        ),
++    )
++
++
++def test_rejects_scalar_filters_and_incompatible_config():
++    cfg = config()
++    validate_ifgym_config(cfg, is_nemo_gym=True, reward_penalty_flags=("test",))
++    cfg.grpo.use_dynamic_sampling = True
++    with pytest.raises(ValueError, match="use_dynamic_sampling"):
++        validate_ifgym_config(cfg, is_nemo_gym=True, reward_penalty_flags=("test",))
++    cfg.grpo.use_dynamic_sampling = False
++    cfg.grpo.skip_zero_advantage_groups = True
++    with pytest.raises(ValueError, match="skip_zero_advantage_groups"):
++        validate_ifgym_config(cfg, is_nemo_gym=True, reward_penalty_flags=("test",))
++    cfg.grpo.skip_zero_advantage_groups = False
++    cfg.grpo.reward_shaping.enabled = True
++    with pytest.raises(ValueError, match="reward_shaping"):
++        validate_ifgym_config(cfg, is_nemo_gym=True, reward_penalty_flags=("test",))
++    cfg.grpo.reward_shaping.enabled = False
++    cfg.data_plane = {"enabled": True}
++    with pytest.raises(ValueError, match="data_plane"):
++        validate_ifgym_config(cfg, is_nemo_gym=True, reward_penalty_flags=("test",))
+-- 
+2.43.0

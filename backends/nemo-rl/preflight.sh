@@ -89,7 +89,10 @@ echo "  length: total ${maxlen}, new tokens $(r policy.generation.max_new_tokens
 echo "  grpo: ${max_steps:=$(r grpo.max_num_steps)} steps, val every $(r grpo.val_period) (start $(r grpo.val_at_start), end $(r grpo.val_at_end)), async ${async} (age $(r grpo.async_grpo.max_trajectory_age_steps), in-flight $(r grpo.async_grpo.in_flight_weight_updates))"
 echo "  rewards: skip zero-advantage groups $(r grpo.skip_zero_advantage_groups), reward shaping $(r grpo.reward_shaping.enabled), truncated reward coefficient $(r grpo.reward_shaping.stop_properly_penalty_coef)"
 [[ -n "$(r policy.megatron_cfg.env_vars.FI_CXI_REQ_BUF_SIZE)" ]] && echo "  trainer rx buffers: request $(r policy.megatron_cfg.env_vars.FI_CXI_REQ_BUF_SIZE), overflow $(r policy.megatron_cfg.env_vars.FI_CXI_OFLOW_BUF_SIZE) bytes"
-echo "  loss: IS correction $(r loss_fn.use_importance_sampling_correction) ($(r loss_fn.truncated_importance_sampling_type) $(r loss_fn.truncated_importance_sampling_ratio)), KL $(r loss_fn.reference_policy_kl_penalty), clip $(r loss_fn.ratio_clip_min)/$(r loss_fn.ratio_clip_max), dual-clip $(r loss_fn.ratio_clip_c); advantage: normalized $(r grpo.normalize_rewards), leave-one-out $(r grpo.use_leave_one_out_baseline)"
+adv_name=$(r grpo.adv_estimator.name); adv_name=${adv_name:-grpo}
+adv_normalize=$(r grpo.adv_estimator.normalize_rewards); adv_normalize=${adv_normalize:-$(r grpo.normalize_rewards)}
+adv_leave_one_out=$(r grpo.adv_estimator.use_leave_one_out_baseline); adv_leave_one_out=${adv_leave_one_out:-$(r grpo.use_leave_one_out_baseline)}
+echo "  loss: IS correction $(r loss_fn.use_importance_sampling_correction) ($(r loss_fn.truncated_importance_sampling_type) $(r loss_fn.truncated_importance_sampling_ratio)), KL $(r loss_fn.reference_policy_kl_penalty), clip $(r loss_fn.ratio_clip_min)/$(r loss_fn.ratio_clip_max), dual-clip $(r loss_fn.ratio_clip_c); advantage: ${adv_name}, normalized ${adv_normalize}, leave-one-out ${adv_leave_one_out}"
 echo "  checkpoints: enabled $(r checkpointing.enabled), every $(r checkpointing.save_period), keep $(r checkpointing.keep_top_k), save-and-stop by $(r checkpointing.checkpoint_must_save_by); job time ${JOB_TIME:-?}"
 o() { r "policy.megatron_cfg.optimizer.$1"; }
 opt=$(o optimizer)

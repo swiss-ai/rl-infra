@@ -6,6 +6,9 @@ each backend is an untouched local clone that this repo pins, mounts into a cont
 and launches, the same way a verl checkout sits next to the code that drives it. The
 only backend so far is [NeMo-RL](https://github.com/NVIDIA-NeMo/RL).
 
+For IFGym experiments, see [IFGym training](IFGYM_TRAINING.md), the
+[pipeline guide](IFGYM_PIPELINE.md), and [NeMo Gym troubleshooting](NEMO_GYM_TROUBLESHOOTING.md).
+
 ## Quick start: GRPO on Apertus 2
 
 ```bash

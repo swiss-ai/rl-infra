@@ -21,7 +21,15 @@ source "${ROOT}/backends/nemo-rl/container.sh"
 GIT=(git -c user.name="$(git -C "${ROOT}" config user.name || echo rl-infra)" -c user.email="$(git -C "${ROOT}" config user.email || echo rl-infra@localhost)" -c commit.gpgsign=false)
 
 # 1. NeMo-RL source
-if [[ ! -d "${NEMO_RL_DIR}/.git" ]]; then
+if [[ "${IFGYM_PREPARED_CHECKOUT:-0}" == 1 ]]; then
+    expected_stack="$(cat "${PIN_FILE}" "${ROOT}"/backends/nemo-rl/patches/*.patch "${APERTUS2_DIR}"/patches/nemo-rl/*.patch | sha256sum | awk '{print $1}')"
+    [[ "$(git -C "${NEMO_RL_DIR}" rev-parse HEAD 2>/dev/null)" == "${NEMO_RL_COMMIT}" ]] \
+        && [[ "$(cat "${NEMO_RL_DIR}/.ifgym-patch-stack" 2>/dev/null)" == "${expected_stack}" ]] \
+        && grep -q 'class IFGymPerTurnGRPOAdvantageEstimator' "${NEMO_RL_DIR}/nemo_rl/algorithms/ifgym_grpo_adapter.py" \
+        && grep -q 'RAY_SINGLE_SRUN' "${NEMO_RL_DIR}/ray.sub" \
+        || { echo "ERROR: the prepared IFGym NeMo-RL checkout is missing required patches" >&2; exit 1; }
+    echo "== using prepared IFGym checkout without creating commits"
+elif [[ ! -d "${NEMO_RL_DIR}/.git" ]]; then
     echo "== cloning NeMo-RL into ${NEMO_RL_DIR}"
     git clone --filter=blob:none "${NEMO_RL_URL}" "${NEMO_RL_DIR}"
     git -C "${NEMO_RL_DIR}" switch -c "${NEMO_RL_BRANCH}" "${NEMO_RL_COMMIT}"

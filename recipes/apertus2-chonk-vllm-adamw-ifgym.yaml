@@ -1,0 +1,16 @@
+# Chonk uses eight trainer nodes and four vLLM generation nodes.
+defaults: apertus2-chonk-vllm-adamw.yaml
+
+cluster:
+  num_nodes: 12
+  gpus_per_node: 4
+
+policy:
+  model_name: ${oc.env:SCRATCH}/models/apertus2-chonk-lc-iter3576
+  megatron_cfg:
+    optimizer:
+      lr: 3.0e-7
+      min_lr: 0.0
+    scheduler:
+      lr_warmup_iters: 13
+      lr_warmup_init: 3.0e-8

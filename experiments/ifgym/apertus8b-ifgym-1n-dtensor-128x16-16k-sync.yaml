@@ -1,0 +1,76 @@
+defaults: /opt/nemo-rl/examples/configs/grpo_math_8B.yaml
+
+cluster:
+  num_nodes: 1
+  gpus_per_node: 4
+
+grpo:
+  max_num_epochs: 1
+  num_prompts_per_step: 128
+  num_generations_per_prompt: 16
+  max_num_steps: 58
+  max_rollout_turns: 1
+  use_dynamic_sampling: false
+  skip_zero_advantage_groups: false
+  normalize_rewards: true
+  use_leave_one_out_baseline: false
+  adv_estimator:
+    name: ifgym_per_turn_grpo
+    normalize_rewards: true
+    use_leave_one_out_baseline: false
+  val_period: 20
+  val_at_start: true
+  val_at_end: true
+  max_val_samples: null
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  async_grpo:
+    enabled: false
+
+loss_fn:
+  reference_policy_kl_penalty: 0
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.2
+  ratio_clip_c: 3.0
+  use_importance_sampling_correction: false
+
+checkpointing:
+  enabled: true
+  keep_top_k: 1
+  save_period: 20
+  checkpoint_must_save_by: "00:04:40:00"
+
+policy:
+  model_name: /capstor/store/cscs/swissai/infra01/reasoning/models/Apertus-8B-Instruct-2509
+  train_global_batch_size: 512
+  train_micro_batch_size: 1
+  max_grad_norm: 1.0
+  max_total_sequence_length: 16384
+  dtensor_cfg:
+    activation_checkpointing: true
+  optimizer:
+    kwargs:
+      lr: 1.0e-6
+  scheduler:
+    - name: torch.optim.lr_scheduler.ConstantLR
+      kwargs:
+        factor: 1.0
+        total_iters: 10000000000
+    - milestones: []
+  generation:
+    max_new_tokens: 2048
+    temperature: 1.0
+    top_p: 1.0
+    top_k: null
+    val_temperature: ${.temperature}
+    val_top_p: ${.top_p}
+    val_top_k: ${.top_k}
+    stop_strings: null
+    stop_token_ids: []
+    vllm_cfg:
+      skip_tokenizer_init: false
+    colocated:
+      enabled: true
+      resources:
+        num_nodes: 1
+        gpus_per_node: 4

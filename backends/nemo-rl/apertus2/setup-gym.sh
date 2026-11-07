@@ -39,6 +39,11 @@ if [[ "$(cat "${GYM_DIR}/.git/rl-infra-patches" 2>/dev/null)" != "${stamp}" ]]; 
     echo "${stamp}" > "${GYM_DIR}/.git/rl-infra-patches"
 fi
 
+# IFGym is staged only for tasks that explicitly select the IFGym workspace.
+if [[ -n "${IFGYM_ROOT:-}" ]]; then
+    python3 "${APERTUS2_DIR}/ifgym/stage_ifgym.py" "${IFGYM_ROOT}" "${GYM_DIR}"
+fi
+
 # Gym declares Python 3.13, but builds every server venv with the driver's Python, which is the
 # image's 3.12 (Ray needs the same version on both sides). The code runs on 3.12; without this the
 # servers' `uv pip install` fails with "the current Python version (3.12.3) does not satisfy".

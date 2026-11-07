@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: IFGym <ifgym@localhost>
+Subject: [PATCH] Gym: carry IFGym per-turn rewards into rollout batches
+
+Preserve the per-turn reward vector alongside the message log while retaining
+the trajectory scalar for metrics and ordinary GRPO. Reject groups where some
+rows provide turn rewards and others do not; do not add a field for ordinary
+Gym groups. Per-turn advantage calculation validates each vector separately.
+---
+diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
+--- a/nemo_rl/experience/rollouts.py
++++ b/nemo_rl/experience/rollouts.py
+@@ -3286,6 +3286,16 @@
+             ),
+         }
+     )
++    # Keep the raw IFGym reward vectors row-aligned with message_log. The
++    # trajectory scalar remains in total_reward for logging and scalar GRPO.
++    # Non-IFGym groups retain their original columns. A partial group must
++    # fail rather than silently training on the scalar trajectory reward.
++    from nemo_rl.experience.ifgym_turn_rewards import extract_ifgym_turn_rewards
++
++    ifgym_turn_rewards = extract_ifgym_turn_rewards(results)
++    if ifgym_turn_rewards is not None:
++        final_batch["ifgym_turn_rewards"] = ifgym_turn_rewards
++
+     # Carry the raw env/agent flag downstream; the advantage stage composes it
+     # into sample_mask. env.should_mask_flagged_samples=false skips this.
+     if mask_env_flagged_samples:
+diff --git a/nemo_rl/experience/ifgym_turn_rewards.py b/nemo_rl/experience/ifgym_turn_rewards.py
+new file mode 100644
+--- /dev/null
++++ b/nemo_rl/experience/ifgym_turn_rewards.py
+@@ -0,0 +1,21 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++from typing import Any
++
++
++def extract_ifgym_turn_rewards(results: list[dict[str, Any]]) -> list[Any] | None:
++    """Extract turn-reward vectors in rollout order without changing scalars.
++
++    Returns None for a non-IFGym group. Per-turn training validates each
++    vector's contents and alignment against the assistant generations.
++    """
++    rewards = []
++    for result in results:
++        info = result["full_result"].get("info")
++        rewards.append(info.get("turn_rewards") if isinstance(info, dict) else None)
++    if all(item is None for item in rewards):
++        return None
++    if any(item is None for item in rewards):
++        raise ValueError("Mixed Gym rollout group: some rows lack per-turn rewards")
++    return rewards
+diff --git a/tests/unit/experience/test_ifgym_turn_rewards.py b/tests/unit/experience/test_ifgym_turn_rewards.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/experience/test_ifgym_turn_rewards.py
+@@ -0,0 +1,38 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++
++import pytest
++
++from nemo_rl.experience.ifgym_turn_rewards import extract_ifgym_turn_rewards
++
++
++def test_turn_rewards_preserve_rollout_order_and_scalars():
++    results = [
++        {"full_result": {"reward": 0.5, "info": {"turn_rewards": [1.0, 0.0]}}},
++        {"full_result": {"reward": 0.5, "info": {"turn_rewards": [0.0, 1.0]}}},
++    ]
++    assert extract_ifgym_turn_rewards(results) == [[1.0, 0.0], [0.0, 1.0]]
++    assert [result["full_result"]["reward"] for result in results] == [0.5, 0.5]
++
++
++def test_non_ifgym_groups_have_no_extra_column():
++    assert extract_ifgym_turn_rewards([
++        {"full_result": {"reward": 0.9}},
++        {"full_result": {"reward": 0.7, "info": None}},
++    ]) is None
++
++
++def test_mixed_group_fails_instead_of_using_scalar():
++    with pytest.raises(ValueError, match="lack per-turn rewards"):
++        extract_ifgym_turn_rewards([
++            {"full_result": {"reward": 0.5, "info": {"turn_rewards": [1.0, 0.0]}}},
++            {"full_result": {"reward": 0.2}},
++        ])
++
++
++def test_invalid_vectors_are_preserved_for_estimator_validation():
++    results = [
++        {"full_result": {"reward": 0.7, "info": {"turn_rewards": []}}},
++        {"full_result": {"reward": 0.2, "info": {"turn_rewards": "bad"}}},
++    ]
++    assert extract_ifgym_turn_rewards(results) == [[], "bad"]
+-- 
+2.39.5

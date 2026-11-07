@@ -124,7 +124,12 @@ if [[ -n "${WANDB_PROJECT:-}" ]]; then
     WANDB_ARGS="logger.wandb_enabled=true logger.wandb.project=${WANDB_PROJECT} logger.wandb.name=${RUN}"
     [[ -n "${WANDB_ENTITY:-}" ]] && WANDB_ARGS+=" ++logger.wandb.entity=${WANDB_ENTITY}"
 fi
-COMMAND="cd /opt/nemo-rl && RAY_DEDUP_LOGS=${RAY_DEDUP_LOGS:-0} DRIVER_RETRIES=${DRIVER_RETRIES:-2} bash ${HERE}/driver_retry.sh \
+IFGYM_NLTK_ENV=""
+if [[ -n "${IFGYM_ROOT:-}" ]]; then
+    IFGYM_NLTK_PATH="${NLTK_DATA:-${HOME}/nltk_data}"
+    printf -v IFGYM_NLTK_ENV 'NLTK_DATA=%q' "${IFGYM_NLTK_PATH}"
+fi
+COMMAND="cd /opt/nemo-rl && ${IFGYM_NLTK_ENV} RAY_DEDUP_LOGS=${RAY_DEDUP_LOGS:-0} DRIVER_RETRIES=${DRIVER_RETRIES:-2} bash ${HERE}/driver_retry.sh \
 ${DRIVER_PYTHON:-/opt/nemo_rl_venv/bin/python} ${SCRIPT} --config ${CONFIG} \
 cluster.num_nodes=${NODES} cluster.gpus_per_node=${GPUS_PER_NODE} \
 checkpointing.checkpoint_dir=${OUT}/results/${RUN} \

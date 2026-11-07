@@ -1,0 +1,60 @@
+# 200 optimizer updates from the 2,000-row v3 training pool.
+# With 2 prompts per update, this consumes 400 prompts (20% of the pool).
+script: examples/nemo_gym/run_grpo_nemo_gym.py
+
+grpo:
+  max_num_epochs: 1
+  max_num_steps: 200
+  num_prompts_per_step: 2
+  num_generations_per_prompt: 6
+  max_rollout_turns: 1
+  use_dynamic_sampling: false
+  skip_zero_advantage_groups: false
+  val_period: 25
+  val_at_start: true
+  val_at_end: true
+  max_val_samples: null
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  normalize_rewards: true
+  use_leave_one_out_baseline: false
+  adv_estimator:
+    name: ifgym_per_turn_grpo
+    normalize_rewards: true
+    use_leave_one_out_baseline: false
+
+data:
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/ifgym-data/v3-multiturn-if-2k/train.jsonl
+  validation:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/ifgym-data/v3-multiturn-if-2k/validation.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+  _override_: true
+
+env:
+  should_use_nemo_gym: true
+  rollout_dir: ${checkpointing.checkpoint_dir}/rollouts
+  nemo_gym:
+    use_absolute_ip: true
+    config_paths:
+      - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+      - resources_servers/ifgym/configs/ifgym.yaml
+  _override_: true
+
+logger:
+  wandb_enabled: true
+  wandb:
+    project: if-gym
+    entity: nutemmax-epfl
+    log_nemo_gym_full_result_tables: true

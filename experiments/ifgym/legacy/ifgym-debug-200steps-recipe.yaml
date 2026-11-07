@@ -1,0 +1,37 @@
+# Same per-step rollout batch as the working 50-step debug run.
+defaults: /opt/nemo-rl/examples/configs/grpo_math_8B.yaml
+
+cluster:
+  gpus_per_node: 4
+  num_nodes: 1
+
+checkpointing:
+  enabled: true
+  metric_name: val:accuracy
+  higher_is_better: true
+  keep_top_k: 2
+  save_period: 25
+
+policy:
+  model_name: /capstor/store/cscs/swissai/infra01/reasoning/models/Apertus-8B-Instruct-2509
+  train_global_batch_size: 12
+  train_micro_batch_size: 1
+  max_total_sequence_length: 4096
+  max_grad_norm: 1.0
+  dtensor_cfg:
+    activation_checkpointing: true
+  generation:
+    max_new_tokens: 128
+    temperature: 1.0
+    top_p: 1.0
+    top_k: null
+    val_temperature: 0.0
+    val_top_p: 1.0
+    val_top_k: null
+    vllm_cfg:
+      skip_tokenizer_init: false
+    colocated:
+      enabled: true
+      resources:
+        num_nodes: 1
+        gpus_per_node: 4

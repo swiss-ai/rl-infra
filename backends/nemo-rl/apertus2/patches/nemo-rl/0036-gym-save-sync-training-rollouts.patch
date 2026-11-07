@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: IFGym <ifgym@localhost>
+Subject: [PATCH] Gym: save synchronous training rollouts
+
+Use the existing full-result JSONL writer for synchronous Gym training too.
+The filename records the training step whose weights generated the rollouts.
+---
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -3403,6 +3403,9 @@ def grpo_train(
+                             debug_payload_metrics=(
+                                 master_config.grpo.debug_payload_metrics
+                             ),
++                            rollout_dump_path=nemo_gym_rollout_dump_path(
++                                master_config.env, f"train_weights{total_steps}.jsonl"
++                            ),
+                         )
+                         repeated_batch = nemo_gym_rollout_result.final_batch
+                         rollout_metrics = nemo_gym_rollout_result.rollout_metrics
+-- 
+2.39.5

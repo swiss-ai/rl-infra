@@ -13,6 +13,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 [[ $# -ge 1 && -f "$1" ]] || { sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 1; }
 TASK="$(realpath "$1")"; shift
+if [[ "$(basename "${TASK}")" == ifgym.yaml ]]; then
+    export IFGYM_ROOT="${IFGYM_ROOT:-$(cd "${ROOT}/.." && pwd)}"
+fi
 TASK_RECIPE="$(yq r "${TASK}" defaults)"
 [[ -z "${TASK_RECIPE}" ]] || TASK_RECIPE="$(dirname "${TASK}")/${TASK_RECIPE}"
 RECIPE="$(realpath "${RECIPE:-${TASK_RECIPE:-${ROOT}/recipes/apertus2-chonk-vllm-adamw.yaml}}")"
@@ -20,6 +23,14 @@ NODES="$(yq r "${RECIPE}" cluster.num_nodes)"
 RUN="${RUN:-$(basename "${TASK}" .yaml)-$(date +%Y%m%d-%H%M%S)}"
 APERTUS2_DIR="${ROOT}/backends/nemo-rl/apertus2"
 source "${ROOT}/sites/load.sh" && rl_infra_load "${APERTUS2_DIR}/env"
+if [[ "$(basename "${TASK}")" == ifgym.yaml ]]; then
+    export IFGYM_PREPARED_CHECKOUT=1
+    export PROJECTS_DIR="${IFGYM_PROJECTS_DIR:-${SCRATCH}/ifgym-nemo-rl}"
+    export NEMO_RL_DIR="${IFGYM_NEMO_RL_DIR:-${PROJECTS_DIR}/nemo-rl}"
+    export IMAGE_WORK="${IFGYM_IMAGE_WORK:-${APERTUS2_IMAGE_MASTER}}"
+    export EDF_NAME="${IFGYM_EDF_NAME:-nemo-rl-ifgym}"
+    export PARTITION="${PARTITION:-debug}" JOB_TIME="${JOB_TIME:-00:45:00}"
+fi
 export ACCOUNT PARTITION="${PARTITION:-${RUN_PARTITION:-${DEFAULT_PARTITION}}}" JOB_TIME="${JOB_TIME:-05:00:00}" SCRATCH
 mkdir -p "${OUT}/configs"
 # pydeps.sh replaces an overlay when its list changes, and running jobs import from it, so a task
@@ -41,7 +52,8 @@ fi
 
 LOG="${OUT}/setup.log"
 echo "== setup (log: ${LOG})"
-{ SKIP_VLLM_IMAGE=1 bash "${APERTUS2_DIR}/setup.sh" && bash "${ROOT}/experiments/grpo-chonk/stage_model.sh" \
+{ SKIP_VLLM_IMAGE=1 bash "${APERTUS2_DIR}/setup.sh" \
+    && { [[ "$(basename "${TASK}")" == ifgym.yaml ]] || bash "${ROOT}/experiments/grpo-chonk/stage_model.sh"; } \
     && { [[ -z "${TASK_SCRIPT}" ]] || bash "${APERTUS2_DIR}/setup-gym.sh"; }; } \
     > "${LOG}" 2>&1 || { tail -n 20 "${LOG}"; echo "ERROR: setup failed, see ${LOG}" >&2; exit 1; }
 

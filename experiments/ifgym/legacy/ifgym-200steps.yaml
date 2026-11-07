@@ -1,0 +1,72 @@
+# The 400 prompts are the samples used in the earlier 200-step Apertus 8B run.
+# Two prompts per step cover the fixed subset in 200 steps.
+grpo:
+  max_num_epochs: 1
+  max_num_steps: 200
+  num_prompts_per_step: 2
+  num_generations_per_prompt: 16
+  max_rollout_turns: 1
+  use_dynamic_sampling: false
+  skip_zero_advantage_groups: false
+  async_grpo:
+    enabled: false
+    in_flight_weight_updates: false
+  val_period: 25
+  val_at_start: true
+  val_at_end: true
+  max_val_samples: null
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  normalize_rewards: true
+  use_leave_one_out_baseline: false
+  adv_estimator:
+    name: ifgym_per_turn_grpo
+    normalize_rewards: true
+    use_leave_one_out_baseline: false
+
+checkpointing:
+  enabled: true
+  metric_name: val:accuracy
+  higher_is_better: true
+  keep_top_k: 2
+  save_period: 25
+  checkpoint_must_save_by: "00:04:40:00"
+
+loss_fn:
+  use_importance_sampling_correction: false
+  reference_policy_kl_penalty: 0.01
+  ratio_clip_c: null
+
+policy:
+  train_global_batch_size: 32
+  train_micro_batch_size: 1
+  max_total_sequence_length: 4096
+  max_grad_norm: 1.0
+  generation:
+    max_new_tokens: 128
+    temperature: 1.0
+    top_p: 0.95
+    top_k: null
+    val_temperature: 0.0
+    val_top_p: 1.0
+    val_top_k: null
+    stop_strings: null
+    vllm_cfg:
+      skip_tokenizer_init: false
+
+data:
+  max_input_seq_length: null
+  shuffle: false
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    data_path: ${oc.env:SCRATCH}/ifgym-data/v3-multiturn-if-original-400/train.jsonl
+  validation:
+    data_path: ${oc.env:SCRATCH}/ifgym-data/v3-multiturn-if-2k/validation.jsonl
+
+logger:
+  wandb_enabled: true
+  wandb:
+    project: if-gym
+    entity: nutemmax-epfl
+    log_nemo_gym_full_result_tables: true
