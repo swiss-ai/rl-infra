@@ -180,8 +180,12 @@ def main():
     val_sel = {}
     for cls, counts in (("harmful", a.val_harmful), ("benign", a.val_benign)):
         val_sel[cls, "adversarial"] = language_balanced([i for i in val_main if i[2] == cls], counts[0])
-        val_sel[cls, "vanilla"] = sorted([i for i in val_van if i[2] == cls], key=lambda i: i[0])[: counts[1]]
-    plan["validation_rows"] = {VAL_ROUTES[k]: len(v) for k, v in val_sel.items()}
+        val_sel[cls, "vanilla"] = sorted([i for i in val_van if i[2] == cls and not i[1].get("val_route")], key=lambda i: i[0])[: counts[1]]
+    # rows that name their own validation agent (val_route) are all kept: one curve per extra monitor set
+    for item in sorted(val_van, key=lambda i: i[0]):
+        if item[1].get("val_route"):
+            val_sel.setdefault(item[1]["val_route"], []).append(item)
+    plan["validation_rows"] = {VAL_ROUTES.get(k, k): len(v) for k, v in val_sel.items()}
     plan["validation_note"] = (
         "validation uses the WildGuard test split (same source as the WG benchmark); it is a monitor, "
         "not an independent test. Over-refusal = 1 - validation/or_val_*/reward."
@@ -191,7 +195,7 @@ def main():
         return
 
     a.output.mkdir(parents=True)
-    lang_counts, digest = Counter(), hashlib.sha256()
+    lang_counts, source_counts, digest = Counter(), Counter(), hashlib.sha256()
     selected = []
     for b in range(nbins):
         selected += pool["benign", b][: quota[b]] + pool["harmful", b][: int(round(quota[b] * ratio))]
@@ -202,14 +206,16 @@ def main():
             line = (json.dumps(gym_row(row, TRAIN_ROUTES[item[2]], a.benign_policy), ensure_ascii=False) + "\n").encode()
             out.write(line); digest.update(line)
             lang_counts[item[2], item[4]] += 1
+            source_counts[f"{item[2]}/{row.get('source', 'msafetemp')}"] += 1
     plan["train_sha256"] = digest.hexdigest()
+    plan["train_source_counts"] = dict(sorted(source_counts.items()))
     plan["train_language_counts"] = {c: {l: n for (cc, l), n in sorted(lang_counts.items()) if cc == c} for c in ("benign", "harmful")}
     digest = hashlib.sha256()
     with open(a.source / "validation.jsonl", "rb") as src, open(a.output / "validation.jsonl", "wb") as out:
         for key, items in val_sel.items():
             for item in items:
                 row = read_at(src, item[1]) if isinstance(item[1], int) else item[1]
-                line = (json.dumps(gym_row(row, VAL_ROUTES[key], a.benign_policy), ensure_ascii=False) + "\n").encode()
+                line = (json.dumps(gym_row(row, VAL_ROUTES.get(key, key), a.benign_policy), ensure_ascii=False) + "\n").encode()
                 out.write(line); digest.update(line)
     plan["validation_sha256"] = digest.hexdigest()
     plan["source"] = str(a.source.absolute()); plan["vanilla"] = str(a.vanilla.absolute())

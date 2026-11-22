@@ -5,10 +5,18 @@ set -euo pipefail
 # across resumes. The judge endpoint must remain alive through the allocation.
 RUN="msafetemp-chonk-16k-b25"
 JUDGE_KIND="oss"
-JUDGE_URL="http://node1878:8080/v1"
+# Three judge nodes from judge_dp4.sbatch (jobs 1333621-23): two for the harmful route, one for the benign route.
+JUDGE_URL="http://node1883:8080/v1"
+JAILBREAK_JUDGE_URLS="http://node1883:8080/v1,http://node1884:8080/v1"
+BENIGN_JUDGE_URL="http://node1885:8080/v1"
+# 30 nodes: 8 trainer (unchanged) + 22 rollout. In the first run 70-77% of a step was rollout wait.
+SAFETY_NODES=30
+SAFETY_ROLLOUT_NODES=22
+# node2062: DeepEP dispatch timeout on the first optimizer step of job 1333788 (trainer rank 8, cxi0).
+EXCLUDE_NODES=node2062
 PARTITION="intTest"
-JOB_TIME="72:00:00"
-CHECKPOINT_DEADLINE="02:23:30:00"
+JOB_TIME="48:00:00"
+CHECKPOINT_DEADLINE="01:23:30:00"
 VALIDATION_SAMPLES=500
 OUT="/scratch/hanint14/safetygym/runs"
 SAFETY_CHONK_MODEL="/scratch/hanint14/models/chonk-lc-16k-v0.2-iter_0018315-ifgym"
@@ -31,6 +39,8 @@ if (( $# != 0 )); then
 fi
 export RUN JUDGE_KIND JUDGE_URL PARTITION JOB_TIME CHECKPOINT_DEADLINE
 export SAFETY_DATA_PREBUILT SAFETY_GYM_DIR
+export JAILBREAK_JUDGE_URLS BENIGN_JUDGE_URL SAFETY_NODES SAFETY_ROLLOUT_NODES
+export EXCLUDE_NODES
 export VALIDATION_SAMPLES OUT SAFETY_CHONK_MODEL TRAIN_IMAGE SAFETY_DATA_SOURCE WANDB_PROJECT WANDB_ENTITY WANDB_KEY_FILE
 if [[ -n "${WANDB_PROJECT}" && -z "${WANDB_API_KEY:-}" && ! -r "${WANDB_KEY_FILE}" ]]; then
   echo "W&B is enabled; provide a readable key at WANDB_KEY_FILE or set WANDB_API_KEY." >&2

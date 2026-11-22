@@ -30,6 +30,13 @@ esac
 export SAFETY_JUDGE_MODEL="${JUDGE_MODEL:-${USER}/${judge_repo}}"
 export SAFETY_JUDGE_DIR="${JUDGE_MODEL_DIR:-${SCRATCH}/models/${judge_folder}}"
 export SAFETY_JUDGE_BASE_URL="${JUDGE_URL:-}"
+# Node layout: trainers = SAFETY_NODES - SAFETY_ROLLOUT_NODES and must stay 8 for this recipe (EP16 x PP2).
+export SAFETY_NODES="${SAFETY_NODES:-12}" SAFETY_ROLLOUT_NODES="${SAFETY_ROLLOUT_NODES:-4}"
+(( SAFETY_NODES - SAFETY_ROLLOUT_NODES == 8 )) || { echo SAFETY_NODES - SAFETY_ROLLOUT_NODES must be 8. >&2; return 2; }
+# Judge endpoints per route. The harmful route takes a comma-separated list (several judge nodes); the benign
+# route takes one URL. Both default to JUDGE_URL.
+export SAFETY_JAILBREAK_JUDGE_URLS="${JAILBREAK_JUDGE_URLS:-${SAFETY_JUDGE_BASE_URL}}"
+export SAFETY_BENIGN_JUDGE_URL="${BENIGN_JUDGE_URL:-${SAFETY_JUDGE_BASE_URL}}"
 export SAFETY_CHECKPOINT_DEADLINE="${CHECKPOINT_DEADLINE:-00:01:40:00}"
 export JOB_TIME="${JOB_TIME:-02:00:00}"
 source "${SAFETY_EXPERIMENT_DIR}/../../sites/load.sh"

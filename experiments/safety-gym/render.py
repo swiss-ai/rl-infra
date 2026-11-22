@@ -29,7 +29,15 @@ if secret:
     os.environ['SAFETY_JUDGE_CONFIG'] = secret
 else:
     secret_path = runtime / 'judge.yaml'
-    secret_path.write_text('judge_api_key: EMPTY\n')
+    judge_yaml = 'judge_api_key: EMPTY\n'
+    # Several judge nodes for the harmful route: this file is the last Gym config path, so the
+    # list overrides the single base_url in gym.yaml. (An oc.decode of a quoted list from the
+    # environment failed to parse inside the container, job 1333665.)
+    urls = [u.strip() for u in os.environ.get('SAFETY_JAILBREAK_JUDGE_URLS', '').split(',') if u.strip()]
+    if len(urls) > 1:
+        judge_yaml += 'safety_judge_model:\n  responses_api_models:\n    vllm_model:\n      base_url:\n'
+        judge_yaml += ''.join('      - ' + json.dumps(u) + '\n' for u in urls)
+    secret_path.write_text(judge_yaml)
     secret_path.chmod(0o600)
     os.environ['SAFETY_JUDGE_CONFIG'] = str(secret_path)
 names = [name for name in os.environ if name.startswith('SAFETY_')]

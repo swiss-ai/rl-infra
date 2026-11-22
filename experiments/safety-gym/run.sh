@@ -41,12 +41,13 @@ export NEMO_RL_DIR MEGATRON_DIR BRIDGE_DIR VLLM_RUNNER VLLM_APERTUS2 PIN_FILE
 export PYDEPS_APERTUS2="${PYDEPS_APERTUS2:-}"
 if [[ "$mode" == --check ]]; then
   python3.12 "${HERE}/probe_judge.py"
-  NEMO_RL_DIR="$NEMO_RL_DIR" JOB_TIME="$JOB_TIME" bash "${HERE}/../../backends/nemo-rl/preflight.sh" "${HERE}/chonk.yaml" 12 "checkpointing.checkpoint_must_save_by=${SAFETY_CHECKPOINT_DEADLINE}" "$@"
+  NEMO_RL_DIR="$NEMO_RL_DIR" JOB_TIME="$JOB_TIME" bash "${HERE}/../../backends/nemo-rl/preflight.sh" "${HERE}/chonk.yaml" "${SAFETY_NODES}" "policy.generation.colocated.resources.num_nodes=${SAFETY_ROLLOUT_NODES}" "checkpointing.checkpoint_must_save_by=${SAFETY_CHECKPOINT_DEADLINE}" "$@"
   echo 'Read-only checks passed; GPU execution still requires a Slurm smoke test.'
   exit 0
 fi
-echo 'One training job: 12 nodes (8 trainer + 4 rollout), 48 GPUs. Judges are separate jobs.'
+echo "One training job: ${SAFETY_NODES} nodes ($((SAFETY_NODES-SAFETY_ROLLOUT_NODES)) trainer + ${SAFETY_ROLLOUT_NODES} rollout). Judges are separate jobs."
 [[ "$mode" != --dry-run ]] || echo "Preview directories use /tmp. Actual OUT=${real_out}; no dataset or model copied."
 # Overrides are passed last, exactly as the stock launcher supports.
-exec bash "${APERTUS2_DIR}/launch.sh" "${HERE}/chonk.yaml" 12 "$RUN" \
+exec bash "${APERTUS2_DIR}/launch.sh" "${HERE}/chonk.yaml" "${SAFETY_NODES}" "$RUN" \
+  "policy.generation.colocated.resources.num_nodes=${SAFETY_ROLLOUT_NODES}" \
   "checkpointing.checkpoint_must_save_by=${SAFETY_CHECKPOINT_DEADLINE}" "$@"
