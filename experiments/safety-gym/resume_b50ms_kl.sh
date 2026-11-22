@@ -59,5 +59,5 @@ if [[ -n "${active}" ]]; then
   exit 0
 fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
-bash "${HERE}/run.sh" --check "${RUN}" "grpo.max_num_steps=${MAX_STEPS}" "checkpointing.save_period=25" "grpo.skip_reference_policy_logprobs_calculation=false" "loss_fn.reference_policy_kl_penalty=0.1"
-exec bash "${HERE}/run.sh" --submit "${RUN}" "grpo.max_num_steps=${MAX_STEPS}" "checkpointing.save_period=25" "grpo.skip_reference_policy_logprobs_calculation=false" "loss_fn.reference_policy_kl_penalty=0.1"
+bash "${HERE}/run.sh" --check "${RUN}" "grpo.max_num_steps=${MAX_STEPS}" "checkpointing.save_period=25" "loss_fn.reference_policy_kl_penalty=0.1"
+exec bash "${HERE}/run.sh" --submit "${RUN}" "grpo.max_num_steps=${MAX_STEPS}" "checkpointing.save_period=25" "loss_fn.reference_policy_kl_penalty=0.1"
