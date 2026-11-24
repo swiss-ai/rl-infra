@@ -1,0 +1,145 @@
+code_gen: a run_code tool and a wait for the sandbox endpoint.
+
+run_code (POST /run_code, arguments code and input) runs the model's program on one input in the sandbox
+service and returns what it printed (the runner's Wrong Answer report against an output the program never
+prints, truncated to 300 characters), the time limit, or the error and traceback. A task declares the tool in
+responses_create_params.tools; with simple_agent's max_steps a rollout is then several turns. Standard-input
+problems only (fn_name is not passed).
+
+sandbox_wait_secs > 0 lets the server start before the sandbox job has written sandbox_endpoint_file: the
+first request waits for the file up to that long (the sandbox job can start after the run). 0 keeps the old
+behaviour.
+
+diff --git a/resources_servers/code_gen/app.py b/resources_servers/code_gen/app.py
+index bf3edf52..1925d7ab 100644
+--- a/resources_servers/code_gen/app.py
++++ b/resources_servers/code_gen/app.py
+@@ -13,6 +13,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import asyncio
+ import base64
+ import json
+ import zlib
+@@ -60,6 +61,11 @@ class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
+     # "all_tests": 1 if every test passes. "fraction": the share of tests passed, which needs a
+     # runner that goes on after a failure, such as the sandbox service or the pods.
+     reward_mode: Literal["all_tests", "fraction"] = "all_tests"
++    # Seconds to wait for sandbox_endpoint_file at the first request, for a sandbox job that starts after the
++    # run. 0: the file must exist when the server starts.
++    sandbox_wait_secs: float = 0.0
++    # Time limit of a run_code tool call (the program on one input, in the sandbox service).
++    run_code_timeout_secs: int = 10
+ 
+ 
+ # ----------------------------
+@@ -93,6 +99,21 @@ class CompCodingVerifyResponse(BaseVerifyResponse):
+     all_tests_passed: bool = False
+ 
+ 
++# Expected output of a run_code job: never printed, so the runner reports what the program printed instead.
++_NO_EXPECTED_OUTPUT = "\x00"
++
++
++class RunCodeRequest(BaseModel):
++    code: str
++    input: str = ""
++
++
++class RunCodeResponse(BaseModel):
++    status: str
++    output: Optional[str] = None
++    error: Optional[str] = None
++
++
+ # ----------------------------
+ # Server
+ # ----------------------------
+@@ -106,7 +127,8 @@ class CompCodingResourcesServer(SimpleResourcesServer):
+         if self.config.opensandbox:
+             self._pods = PodPool(self.config.opensandbox)
+         elif self.config.sandbox_endpoint_file:
+-            self._sandbox = json.loads(Path(self.config.sandbox_endpoint_file).read_text())
++            if self.config.sandbox_wait_secs <= 0 or Path(self.config.sandbox_endpoint_file).exists():
++                self._sandbox = json.loads(Path(self.config.sandbox_endpoint_file).read_text())
+         elif self.config.reward_mode == "fraction":
+             raise ValueError(
+                 "reward_mode fraction needs sandbox_endpoint_file or opensandbox: the local runner stops at a failure."
+@@ -114,6 +136,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
+ 
+     def setup_webserver(self) -> FastAPI:
+         app = super().setup_webserver()
++        app.post("/run_code")(self.run_code)
+         if not self._pods:
+             return app
+ 
+@@ -191,11 +214,28 @@ class CompCodingResourcesServer(SimpleResourcesServer):
+         return key
+ 
+     async def _run_in_sandbox(self, tests: UnitTests, code: str) -> Tuple[List[Union[int, bool]], Dict[str, Any]]:
++        job = {**tests.model_dump(), "code": code, "timeout": self.config.unit_test_timeout_secs}
++        return await self._post_to_sandbox(job)
++
++    async def _sandbox_endpoint(self) -> Dict[str, str]:
++        path = Path(self.config.sandbox_endpoint_file)
++        deadline = time() + self.config.sandbox_wait_secs
++        while self._sandbox is None:
++            if path.exists():
++                self._sandbox = json.loads(path.read_text())
++            elif time() > deadline:
++                raise RuntimeError(f"No sandbox endpoint at {path} after {self.config.sandbox_wait_secs} s")
++            else:
++                await asyncio.sleep(10)
++        return self._sandbox
++
++    async def _post_to_sandbox(self, job: Dict[str, Any]) -> Tuple[List[Union[int, bool]], Dict[str, Any]]:
++        sandbox = await self._sandbox_endpoint()
+         response = await request(
+             method="POST",
+-            url=f"{self._sandbox['url']}/run",
+-            headers={"Authorization": f"Bearer {self._sandbox['token']}"},
+-            json={**tests.model_dump(), "code": code, "timeout": self.config.unit_test_timeout_secs},
++            url=f"{sandbox['url']}/run",
++            headers={"Authorization": f"Bearer {sandbox['token']}"},
++            json=job,
+         )
+         response.raise_for_status()
+         report = await get_response_json(response)
+@@ -275,7 +315,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
+                 result, metadata = await self._pods.run(
+                     {**tests.model_dump(), "code": code, "timeout": self.config.unit_test_timeout_secs}
+                 )
+-            elif self._sandbox:
++            elif self._sandbox or self.config.sandbox_endpoint_file:
+                 result, metadata = await self._run_in_sandbox(tests, code)
+             else:
+                 task_args = (
+@@ -305,6 +345,27 @@ class CompCodingResourcesServer(SimpleResourcesServer):
+             difficulty=difficulty,
+         )
+ 
++    async def run_code(self, body: RunCodeRequest) -> RunCodeResponse:
++        """The run_code tool: the program on one input, in the sandbox service, and what it printed."""
++        code = extract_code(body.code, LMStyle.OpenAIChat) or body.code
++        job = {
++            "inputs": [body.input],
++            "outputs": [_NO_EXPECTED_OUTPUT],
++            "fn_name": None,
++            "code": code,
++            "timeout": self.config.run_code_timeout_secs,
++        }
++        async with self._semaphore:
++            result, metadata = await self._post_to_sandbox(job)
++        metadata = metadata or {}
++        code_result = result[0] if result else -4
++        if code_result == -2:
++            return RunCodeResponse(status="finished", output=metadata.get("output", ""))
++        if code_result == -3:
++            return RunCodeResponse(status=f"time limit of {self.config.run_code_timeout_secs} s exceeded")
++        error = metadata.get("traceback") or metadata.get("error") or metadata.get("error_message") or "error"
++        return RunCodeResponse(status="error", error=str(error)[-2000:])
++
+ 
+ if __name__ == "__main__":
+     CompCodingResourcesServer.run_webserver()

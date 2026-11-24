@@ -1,0 +1,98 @@
+# Competitive coding on MegaChonk SFT (recipes/megachonk-sft.yaml) on Gym's code_gen, with a tool: the model can run
+# its program on inputs of its choice (run_code, Gym patch 0016) before its final answer, over several turns, and the
+# final code block runs against the problem's unit tests (reward 1 if all pass). All model-written code runs in the
+# sandbox service on a node of its own (backends/nemo-rl/sandbox); the server waits for its endpoint file, so the
+# sandbox job may start after the run:
+#   JOB_TIME=04:00:00 SANDBOX_ENDPOINT_FILE=$SCRATCH/code-sandbox/endpoint-megachonk-rl.json \
+#       sbatch --dependency=after:<run job> ... (or bash backends/nemo-rl/sandbox/start.sh once the run started)
+#   DEBUG=1 SIZE=32+4 bash run.sh experts/code/dev/megachonk-sft-code-gen-tools.yaml
+# Rows: standard-input problems of $SCRATCH/code-gen/train.jsonl (backends/nemo-rl/sandbox/setup-data.sh) with the
+# run_code tool in responses_create_params.tools, in $SCRATCH/code-gen-tools.
+recipe: recipes/megachonk-sft.yaml
+script: examples/nemo_gym/run_grpo_nemo_gym.py
+size: cheap
+context: 32768
+job_time: 1-00:00:00
+
+grpo:
+  num_prompts_per_step: 64
+  num_generations_per_prompt: 16
+  max_num_steps: 30
+  max_num_epochs: 10
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+  max_val_samples: null
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  reward_shaping:
+    enabled: false
+  skip_zero_advantage_groups: false
+
+policy:
+  train_global_batch_size: 1024
+  generation:
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+    stop_strings: null
+    vllm_cfg:
+      max_model_len: ${policy.max_total_sequence_length}
+      expose_http_server: true
+      http_server_serving_chat_kwargs:
+        chat_template: ${policy.tokenizer.chat_template}
+    vllm_kwargs:
+      enable_chunked_prefill: true
+
+checkpointing:
+  enabled: false
+
+data:
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/code-gen-tools/train.jsonl
+  validation:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/code-gen-tools/validation.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+  _override_: true
+
+env:
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  rollout_dir: ${logger.log_dir}/rollouts
+  nemo_gym:
+    skip_venv_if_present: true
+    port_range_low: 5000
+    port_range_high: 5999
+    is_trajectory_collection: false
+    use_absolute_ip: true
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/code_gen/configs/code_gen.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          extra_body:
+            stop: []
+            stop_token_ids: [12]
+    code_gen:
+      resources_servers:
+        code_gen:
+          num_processes: 128
+          sandbox_endpoint_file: ${oc.env:SCRATCH}/code-sandbox/endpoint-megachonk-rl.json
+          sandbox_wait_secs: 5400
+          run_code_timeout_secs: 10
+          reward_mode: all_tests
+    code_gen_simple_agent:
+      responses_api_agents:
+        simple_agent:
+          max_steps: 8
+  _override_: true
