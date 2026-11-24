@@ -44,7 +44,7 @@ data:
       env_name: scienceworld
   validation:
     - dataset_name: ResponseDataset
-      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/scienceworld/sciworld_act_dev.jsonl
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/scienceworld-rebuild-20261124/sciworld_tool_dev.jsonl
       processor: apertus2_sciworld_data_processor
       system_prompt_file: ${frames.scienceworld}
       env_name: scienceworld
