@@ -29,8 +29,8 @@ nodes: {trainer: 32, inference: 32}
 
 # ======================================================================== model: checkpoint and message format
 # The HF export (relative to $SCRATCH) with its norm-aware modeling code (MODELING_SOURCE), linked by run.sh as
-# $SCRATCH/models/megachonk-sft-v1-16k-iter_0000880.
-sft_export: megachonk-sft/hf-exports/megachonk-sft-v1-16k-iter_0000880
+# $SCRATCH/models/sft-v1-16k-iter_0000880.
+sft_export: megachonk-hf/sft-v1-16k-iter_0000880
 
 policy:
   # Apertus 2 message format: apertus-common encodes the prompt to token IDs (no chat template), generation stops at

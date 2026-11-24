@@ -1,0 +1,67 @@
+# STEM on MegaChonk SFT (recipes/megachonk-sft.yaml): open science answers graded by the LLM judge (gemma-4-26B-A4B
+# on a node of its own; handover/openqa-judge-integration.md), thinking high, 32K context.
+#   DEBUG=1 SIZE=32+4 bash run.sh experts/stem/dev/megachonk-sft-openqa.yaml    debug run (3 steps, no validation)
+# Standalone, not on ../base.yaml, as megachonk-sft-math-mcqa.yaml; the judge files and settings are base.yaml's.
+defaults:
+  - ../../../shared/judges/llm-judge.yaml
+  - ../../../shared/judges/servers/gemma-4-26B-A4B-it.yaml
+recipe: recipes/megachonk-sft.yaml
+size: cheap
+context: 32768
+job_time: 1-00:00:00
+
+frames:
+  default: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+
+grpo:
+  num_prompts_per_step: 64
+  max_num_steps: 30
+  max_num_epochs: 1
+  val_period: 10
+  # 960 AIME 2024 (x32) + 1,584 GPQA-Diamond (x8).
+  val_batch_size: 2544
+  max_val_samples: 2544
+
+policy:
+  train_global_batch_size: 1024
+
+checkpointing:
+  enabled: false
+
+data:
+  _override_: true
+  max_input_seq_length: 4096
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: true
+  custom_dataloader: examples.custom_dataloader.custom_dataloader.example_custom_dataloader
+  num_prompts_per_dataloader:
+    openqa-openqa_science: 64
+  train:
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/openqa/openqa_science.jsonl
+      env_name: llm_judge
+  validation:
+    - dataset_name: DAPOMathAIME2024
+      split: test
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/gpqa_diamond_x8.jsonl
+      env_name: math_default
+  default:
+    prompt_file: null
+    system_prompt_file: ${frames.default}
+    processor: apertus2_math_data_processor
+    env_name: math
+
+env:
+  extra_judge_pools:
+    gemma-4-26B-A4B-it:
+      num_nodes: 1
+  llm_judge:
+    judge_pool: judge_gemma-4-26B-A4B-it
+  math:
+    reward_frame: claim
+  math_default:
+    num_workers: 8
+    verifier_type: claim_multichoice
+    reward_frame: claim

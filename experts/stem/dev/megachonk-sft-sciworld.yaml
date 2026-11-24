@@ -1,0 +1,71 @@
+# STEM on MegaChonk SFT (recipes/megachonk-sft.yaml): ScienceWorld alone, the STEM expert's multi-turn environment
+# with the act tool (handover/scienceworld-integration.md), thinking high, 32K per episode.
+#   DEBUG=1 SIZE=32+4 bash run.sh experts/stem/dev/megachonk-sft-sciworld.yaml    debug run (3 steps, no validation)
+# Standalone, not on ../base.yaml, as megachonk-sft-math-mcqa.yaml. Dataset entry, environment and frame are base.yaml's.
+recipe: recipes/megachonk-sft.yaml
+size: cheap
+context: 32768
+job_time: 1-00:00:00
+
+frames:
+  scienceworld: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-sciworld-act-high.json
+
+grpo:
+  num_prompts_per_step: 64
+  max_num_steps: 30
+  max_num_epochs: 1
+  val_period: 10
+  # 145 dev episodes (5 dev variations of each task).
+  val_batch_size: 145
+  max_val_samples: 145
+  # At most 50 actions per episode.
+  max_rollout_turns: 60
+
+policy:
+  train_global_batch_size: 1024
+
+checkpointing:
+  enabled: false
+
+data:
+  _override_: true
+  max_input_seq_length: 4096
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: true
+  custom_dataloader: examples.custom_dataloader.custom_dataloader.example_custom_dataloader
+  num_prompts_per_dataloader:
+    scienceworld-sciworld_act_train: 64
+  train:
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/scienceworld/sciworld_act_train.jsonl
+      processor: apertus2_sciworld_data_processor
+      system_prompt_file: ${frames.scienceworld}
+      env_name: scienceworld
+  validation:
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/scienceworld/sciworld_act_dev.jsonl
+      processor: apertus2_sciworld_data_processor
+      system_prompt_file: ${frames.scienceworld}
+      env_name: scienceworld
+  default:
+    prompt_file: null
+    system_prompt_file: ${frames.scienceworld}
+    processor: apertus2_sciworld_data_processor
+    env_name: scienceworld
+
+env:
+  # One JVM per worker (about 1.3 GB), on the vLLM nodes; 64 workers for 1,024 episodes.
+  scienceworld:
+    num_workers: 64
+    placement_group_prefix: grpo_inference_cluster
+    java_path: ${oc.env:RL_USER_HOME}/sciworld/jre/bin/java
+    package_path: ${oc.env:RL_USER_HOME}/sciworld/pydeps
+    jvm_heap: 3g
+    tokenizer_path: ${policy.model_name}
+    simplifications: teleportAction,openDoors,openContainers,selfWateringFlowerPots
+    max_actions: 50
+    max_calls_per_turn: 1
+    idle_timeout_s: 1800
+    call_timeout_s: 300
+    max_observation_chars: null
