@@ -1,0 +1,438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 25 Nov 2026 12:27:55 +0100
+Subject: [PATCH] nccl_reshard: vLLM pipeline parallelism
+
+vLLM PP > 1 was refused. Now each (train PP stage, vLLM PP stage) pair gets its own bulk NCCL group, made of that train stage ranks and that vLLM stage ranks, so every rank of a group takes part in every transfer over it (xferdtensor needs that for its replica splits); all pairs are built, idle ones included. Each layer is tagged with its vLLM stage from vLLM get_pp_indices, its destination mesh spans one vLLM stage, and a vLLM rank receives only its stage layers, after checking them against the layers its model built and its group rank against vLLM PP and TP ranks. pp_ips / pp_ports become [train stage][vLLM stage] lists in this mode. Requires vLLM EP 1 or EP = TP (no data parallelism inside an engine). Misc parameters keep the packed broadcast to every vLLM rank, as in the collective path.
+---
+ .../models/generation/vllm/vllm_backend.py    | 84 ++++++++++++++++++-
+ .../policy/workers/base_policy_worker.py      | 54 ++++++++++--
+ .../policy/workers/megatron_policy_worker.py  | 35 +++++++-
+ nemo_rl/weight_sync/nccl_reshard_utils.py     | 34 ++++++--
+ .../nccl_reshard_weight_synchronizer.py       | 39 +++++++--
+ 5 files changed, 219 insertions(+), 27 deletions(-)
+
+diff --git a/nemo_rl/models/generation/vllm/vllm_backend.py b/nemo_rl/models/generation/vllm/vllm_backend.py
+index 957434d82..4bc9098e8 100644
+--- a/nemo_rl/models/generation/vllm/vllm_backend.py
++++ b/nemo_rl/models/generation/vllm/vllm_backend.py
+@@ -561,9 +561,41 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+         #
+         # The group is one PP stage: train_ranks_per_stage trainers followed by every gen
+         # rank, so the rollout span is sub_world_size - train_ranks_per_stage.
+-        gen_rank_in_group = train_ranks_per_stage + resolve_rollout_rank(
+-            rank_prefix, sub_world_size - train_ranks_per_stage
+-        )
++        # vLLM PP > 1 (pp_ips / pp_ports are [train stage][vLLM stage]): this rank joins
++        # the groups of its own vLLM stage only, one per train stage, as rank
++        # train_ranks_per_stage + its index among the ranks of its stage (engine-major,
++        # then TP rank). vLLM numbers an engine ranks PP-major (rank = pp * tp + tp_rank);
++        # checked below against vLLM own PP and TP ranks.
++        self._nccl_reshard_gen_pp_stage = None
++        if isinstance(pp_ips[0], (list, tuple)):
++            from vllm.distributed.parallel_state import get_tp_group
++
++            gen_pp_size = len(pp_ips[0])
++            tp_size = get_tp_group().world_size
++            tp_rank = get_tp_group().rank_in_group
++            my_gen_stage = get_pp_group().rank_in_group
++            stage_ranks = sub_world_size - train_ranks_per_stage
++            rollout_rank = resolve_rollout_rank(rank_prefix, stage_ranks * gen_pp_size)
++            engine_size = tp_size * gen_pp_size
++            if (
++                rollout_rank % engine_size
++            ) // tp_size != my_gen_stage or rollout_rank % tp_size != tp_rank:
++                raise RuntimeError(
++                    f"nccl_reshard: rollout rank {rollout_rank} is not PP stage "
++                    f"{my_gen_stage} / TP rank {tp_rank} under rank = pp * tp + tp_rank"
++                )
++            gen_rank_in_group = (
++                train_ranks_per_stage
++                + (rollout_rank // engine_size) * tp_size
++                + tp_rank
++            )
++            self._nccl_reshard_gen_pp_stage = my_gen_stage
++            pp_ips = [ips[my_gen_stage] for ips in pp_ips]
++            pp_ports = [ports[my_gen_stage] for ports in pp_ports]
++        else:
++            gen_rank_in_group = train_ranks_per_stage + resolve_rollout_rank(
++                rank_prefix, sub_world_size - train_ranks_per_stage
++            )
+         # For the expert-ownership check in prepare_nccl_reshard_refit_info.
+         self._nccl_reshard_rank_in_group = gen_rank_in_group
+ 
+@@ -1635,6 +1667,46 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+                 self.nccl_reshard_refit_info
+             )
+         self._check_nccl_reshard_expert_ownership(self.nccl_reshard_refit_info)
++        self._check_nccl_reshard_gen_pp_layers(self.nccl_reshard_refit_info)
++
++    def _nccl_reshard_owns(self, param_info: dict) -> bool:
++        """Whether this rank receives ``param_info``: always, except under vLLM PP > 1."""
++        stage = getattr(self, "_nccl_reshard_gen_pp_stage", None)
++        return stage is None or param_info.get("gen_pp_stage", stage) == stage
++
++    def _check_nccl_reshard_gen_pp_layers(self, refit_info: dict) -> None:
++        """Under vLLM PP > 1, fail if the layers sent to this stage are not the ones it built.
++
++        The train side assigns layers to vLLM stages with vLLM get_pp_indices; this rank
++        compares that with the start_layer / end_layer of the model it built.
++        """
++        stage = getattr(self, "_nccl_reshard_gen_pp_stage", None)
++        if stage is None:
++            return
++        import re
++
++        owned = set()
++        for layer_name in refit_info["layer_names"]:
++            for p in refit_info["per_layer_params"][layer_name]:
++                if self._nccl_reshard_owns(p):
++                    match = re.search(r"layers\.(\d+)", p["name"])
++                    if match:
++                        owned.add(int(match.group(1)))
++        inner = getattr(self.model_runner.model, "model", None)
++        start = getattr(inner, "start_layer", None)
++        end = getattr(inner, "end_layer", None)
++        if start is not None and end is not None:
++            if not owned or min(owned) < start or max(owned) >= end:
++                raise RuntimeError(
++                    f"nccl_reshard: vLLM PP stage {stage} built layers [{start}, {end}) "
++                    f"but is sent layers {sorted(owned)[:3]}...{sorted(owned)[-3:]}"
++                )
++        print(
++            f"[nccl_reshard] vLLM PP stage {stage}: receives {len(owned)} layers "
++            f"{min(owned) if owned else None}-{max(owned) if owned else None}, "
++            f"built [{start}, {end})",
++            flush=True,
++        )
+ 
+     def _check_nccl_reshard_expert_ownership(self, refit_info: dict) -> None:
+         """Fail if a grouped expert slice of the reshard mesh is not this rank's vLLM experts.
+@@ -1660,7 +1732,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+         checked = 0
+         for layer_name in refit_info["layer_names"]:
+             for p in refit_info["per_layer_params"][layer_name]:
+-                if p.get("grouped_expert_proj") != "gate_proj":
++                if p.get("grouped_expert_proj") != "gate_proj" or not self._nccl_reshard_owns(p):
+                     continue
+                 mesh = p["dst_mesh_info"].mesh
+                 coords = (mesh == rank).nonzero()
+@@ -2095,6 +2167,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+         for layer_name in refit_info["layer_names"]:
+             # p is a dict of param info
+             for p in refit_info["per_layer_params"][layer_name]:
++                if not self._nccl_reshard_owns(p):
++                    continue
+                 hf_shapes[p["name"]] = tuple(p["global_shape"])
+                 if p.get("grouped_expert_proj"):
+                     hf_grouped[p["name"]] = p["grouped_expert_proj"]
+@@ -2305,6 +2379,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+         stage_params = OrderedDict()
+         for layer_name in self.nccl_reshard_refit_info["layer_names"]:
+             for p in self.nccl_reshard_refit_info["per_layer_params"][layer_name]:
++                if not self._nccl_reshard_owns(p):
++                    continue
+                 stage_params.setdefault(p.get("pp_stage", 0), []).append(p)
+ 
+         num_streams = max(
+diff --git a/nemo_rl/models/policy/workers/base_policy_worker.py b/nemo_rl/models/policy/workers/base_policy_worker.py
+index 19d17d01d..beb5b31cb 100644
+--- a/nemo_rl/models/policy/workers/base_policy_worker.py
++++ b/nemo_rl/models/policy/workers/base_policy_worker.py
+@@ -126,7 +126,52 @@ class AbstractPolicyWorker:
+         # _build re-runs both communicator families on every reconcile, so without this
+         # each recovery strands a NCCL communicator and a bound TCPStore per PP stage for
+         # the life of the worker. Deferred past the rendezvous and bounded, same as there.
+-        stale_group, self.pp_comm_group = self.pp_comm_group, None
++        stale_groups = [
++            group
++            for group in (
++                self.pp_comm_group,
++                *(getattr(self, "pp_comm_groups_by_gen", None) or {}).values(),
++            )
++            if group is not None
++        ]
++        self.pp_comm_group = None
++        self.pp_comm_groups_by_gen = None
++        device = torch.cuda.current_device()
++        # Free cached blocks so NCCL P2P buffers have headroom (see init_collective).
++        torch.cuda.empty_cache()
++
++        # vLLM PP > 1: pp_ips / pp_ports are [train stage][vLLM stage]; this worker joins
++        # the group of its train stage with every vLLM stage, in vLLM stage order (the
++        # vLLM workers join them in train stage order, which together is one global order
++        # of the groups and cannot deadlock).
++        if isinstance(pp_ips[my_pp_stage], (list, tuple)):
++            self.pp_comm_groups_by_gen = {}
++            for gen_stage, (ip, port) in enumerate(
++                zip(pp_ips[my_pp_stage], pp_ports[my_pp_stage])
++            ):
++                print(
++                    f"  refit: reshard rendezvous [train] stage={my_pp_stage} "
++                    f"gen_stage={gen_stage} addr={ip}:{port} "
++                    f"rank={my_rank_in_group} world_size={sub_world_size}",
++                    flush=True,
++                )
++                group = StatelessProcessGroup(
++                    master_address=ip,
++                    port=port,
++                    rank=my_rank_in_group,
++                    world_size=sub_world_size,
++                )
++                group.init_nccl_communicator(device=device)
++                self.pp_comm_groups_by_gen[gen_stage] = group
++            self.pp_comm_group = self.pp_comm_groups_by_gen[0]
++            self.my_pp_stage = my_pp_stage
++            for previous in stale_groups:
++                release_within(
++                    previous.abort,
++                    RELEASE_GRACE_S,
++                    "a previous reshard bulk communicator",
++                )
++            return
+ 
+         # Printed on both sides of this rendezvous, because a mismatch here is invisible
+         # otherwise: the party that got it wrong just waits, and the other reports a 300s
+@@ -146,15 +191,12 @@ class AbstractPolicyWorker:
+             rank=my_rank_in_group,
+             world_size=sub_world_size,
+         )
+-        device = torch.cuda.current_device()
+-        # Free cached blocks so NCCL P2P buffers have headroom (see init_collective).
+-        torch.cuda.empty_cache()
+         self.pp_comm_group.init_nccl_communicator(device=device)
+         self.my_pp_stage = my_pp_stage
+ 
+-        if stale_group is not None:
++        for previous in stale_groups:
+             release_within(
+-                stale_group.abort,
++                previous.abort,
+                 RELEASE_GRACE_S,
+                 "the previous reshard bulk communicator",
+             )
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 2449d35cf..60dbf5663 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -3869,6 +3869,26 @@ class MegatronPolicyWorkerImpl(
+                 else {}
+             )
+ 
++        # vLLM PP > 1: the vLLM PP stage of every layer, from vLLM own layer split (the one
++        # make_layers uses, which honors VLLM_PP_LAYER_PARTITION). The vLLM workers check it
++        # against the layers they built.
++        gen_pp_size = gen_parallelism.get("pp_size", 1) or 1
++        layer_to_gen_pp_stage = None
++        if gen_pp_size > 1:
++            from vllm.distributed.utils import get_pp_indices
++
++            num_layers = self.model.config.num_layers
++            layer_to_gen_pp_stage = {}
++            for gen_stage in range(gen_pp_size):
++                start, end = get_pp_indices(num_layers, gen_stage, gen_pp_size)
++                for layer_idx in range(start, end):
++                    key = (
++                        f"{layer_prefix}.layers.{layer_idx}"
++                        if layer_prefix
++                        else f"layers.{layer_idx}"
++                    )
++                    layer_to_gen_pp_stage[key] = gen_stage
++
+         # The key metadata, which should shared with generation workers
+         self.nccl_reshard_refit_info = build_nccl_reshard_refit_info(
+             state_dict_metadata,
+@@ -3877,6 +3897,7 @@ class MegatronPolicyWorkerImpl(
+             train_world_size,
+             gen_world_size,
+             layer_to_pp_stage=layer_to_pp_stage,
++            layer_to_gen_pp_stage=layer_to_gen_pp_stage,
+         )
+         # Build HFToLocalParamMap (see nccl_reshard_utils)
+         self.hf_to_local_param_map = self.build_hf_to_local_param_map(
+@@ -4131,7 +4152,13 @@ class MegatronPolicyWorkerImpl(
+             )
+             groups = [*generation_groups.values(), self.model_update_group]
+         else:
+-            groups = [self.pp_comm_group, self.model_update_group]
++            groups = [
++                *(
++                    getattr(self, "pp_comm_groups_by_gen", None)
++                    or {0: self.pp_comm_group}
++                ).values(),
++                self.model_update_group,
++            ]
+ 
+         with RefitAbortWatchdog(groups, refit_timeout_s) as guard:
+             if self.is_refit_destination:
+@@ -4176,7 +4203,11 @@ class MegatronPolicyWorkerImpl(
+                     # (non-PP = every param is in pp_stage 0).
+                     if param_info.get("pp_stage", 0) != self.my_pp_stage:
+                         continue
+-                    group = self.pp_comm_group
++                    group = (
++                        self.pp_comm_groups_by_gen[param_info["gen_pp_stage"]]
++                        if "gen_pp_stage" in param_info
++                        else self.pp_comm_group
++                    )
+ 
+                     spec = self.hf_to_local_param_map.get(param_info["name"])
+                     assert spec is not None, (
+diff --git a/nemo_rl/weight_sync/nccl_reshard_utils.py b/nemo_rl/weight_sync/nccl_reshard_utils.py
+index db005d7a5..f209571c4 100644
+--- a/nemo_rl/weight_sync/nccl_reshard_utils.py
++++ b/nemo_rl/weight_sync/nccl_reshard_utils.py
+@@ -848,9 +848,14 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
+                 "policy.generation.vllm_cfg.expert_parallel_size must be 1 or "
+                 f"a multiple of tensor_parallel_size (got ep={gen_ep}, tp={gen_tp})."
+             )
+-        if gen_pp != 1:
++        # vLLM PP > 1 needs one vLLM rank per (PP stage, TP rank) in an engine: with data
++        # parallelism inside the engine (EP > TP) the rank order inside a stage is not
++        # derived here. The expert mesh of a stage is then EP = TP over its ranks.
++        if gen_pp != 1 and gen_ep not in (1, gen_tp):
+             violations.append(
+-                f"policy.generation.vllm_cfg.pipeline_parallel_size must be 1 (got {gen_pp})."
++                "policy.generation.vllm_cfg.pipeline_parallel_size > 1 needs "
++                f"expert_parallel_size 1 or equal to tensor_parallel_size (got ep={gen_ep}, "
++                f"tp={gen_tp}, pp={gen_pp})."
+             )
+ 
+     if violations:
+@@ -867,6 +872,7 @@ def build_nccl_reshard_refit_info(
+     train_world_size: int,
+     gen_world_size: int,
+     layer_to_pp_stage: Optional[dict[str, int]] = None,
++    layer_to_gen_pp_stage: Optional[dict[str, int]] = None,
+ ) -> dict[str, Any]:
+     """Build per-layer parameter info for nccl_reshard-based refit.
+ 
+@@ -933,6 +939,13 @@ def build_nccl_reshard_refit_info(
+     # narrowed-in-place Optional would still read as int | None inside it.
+     gen_etp = gen_parallelism.get("etp_size", gen_tp if gen_ep == 1 else 1)
+     gen_pp = gen_parallelism.get("pp_size", 1) or 1
++    # With vLLM PP > 1 each (train stage, vLLM stage) group holds one vLLM stage ranks,
++    # so a destination mesh spans one stage (PP 1), in every group the same.
++    gen_ranks_per_stage = gen_world_size // gen_pp
++    if gen_pp > 1:
++        assert layer_to_gen_pp_stage is not None, (
++            "layer_to_gen_pp_stage must be provided when the vLLM PP size > 1"
++        )
+ 
+     def _build_dst_meshes(num_gpus: int, rank_offset: int):
+         non_expert = build_mesh_info(
+@@ -940,14 +953,14 @@ def build_nccl_reshard_refit_info(
+             rank_offset=rank_offset,
+             tp_size=gen_tp,
+             ep_size=1,
+-            pp_size=gen_pp,
++            pp_size=1,
+         )
+         expert = build_mesh_info(
+             num_gpus,
+             rank_offset=rank_offset,
+             tp_size=gen_etp,
+             ep_size=gen_ep,
+-            pp_size=gen_pp,
++            pp_size=1,
+         )
+         return non_expert, expert
+ 
+@@ -967,7 +980,7 @@ def build_nccl_reshard_refit_info(
+ 
+         # dst mesh: gen ranks start at train_ranks_per_stage within each sub-group
+         dst_non_expert, dst_expert = _build_dst_meshes(
+-            gen_world_size, rank_offset=train_ranks_per_stage
++            gen_ranks_per_stage, rank_offset=train_ranks_per_stage
+         )
+     else:
+         # Single global mesh pair (PP=1 or no per-stage mapping)
+@@ -975,7 +988,7 @@ def build_nccl_reshard_refit_info(
+             _build_train_src_meshes(train_world_size, rank_offset=0, stage_pp=pp_size)
+         )
+         dst_non_expert, dst_expert = _build_dst_meshes(
+-            gen_world_size, rank_offset=train_world_size
++            gen_ranks_per_stage, rank_offset=train_world_size
+         )
+ 
+     per_layer_params: dict[str, list] = OrderedDict()
+@@ -1035,6 +1048,14 @@ def build_nccl_reshard_refit_info(
+         # its own fused layout (w13/w2).
+         if "grouped_expert_proj" in meta:
+             info["grouped_expert_proj"] = meta["grouped_expert_proj"]
++        # vLLM PP > 1: the layer lives on one vLLM PP stage only; the transfer goes over the
++        # group of (this layer train stage, its vLLM stage), whose gen ranks are that
++        # stage ranks only (see NcclReshardWeightSynchronizer._build).
++        if gen_pp > 1:
++            assert layer_to_gen_pp_stage is not None
++            if layer not in layer_to_gen_pp_stage:
++                raise KeyError(f"nccl_reshard: no vLLM PP stage for layer {layer!r}.")
++            info["gen_pp_stage"] = layer_to_gen_pp_stage[layer]
+ 
+         per_layer_params.setdefault(layer, []).append(info)
+ 
+@@ -1045,4 +1066,5 @@ def build_nccl_reshard_refit_info(
+         "gen_world_size": gen_world_size,
+         "pp_size": pp_size,
+         "gen_tp_size": gen_parallelism.get("tp_size", 1),
++        "gen_pp_size": gen_pp,
+     }
+diff --git a/nemo_rl/weight_sync/nccl_reshard_weight_synchronizer.py b/nemo_rl/weight_sync/nccl_reshard_weight_synchronizer.py
+index 060d79e82..a1094d159 100644
+--- a/nemo_rl/weight_sync/nccl_reshard_weight_synchronizer.py
++++ b/nemo_rl/weight_sync/nccl_reshard_weight_synchronizer.py
+@@ -299,21 +299,42 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
+         #    model_update_group; the workers run the misc broadcast strictly
+         #    after the bulk reshard (concurrent communicators can deadlock).
+         pp_size = train_parallelism["pp_size"]
++        gen_pp_size = gen_parallelism["pp_size"]
+         train_gpus_per_node = self._train_cluster.num_gpus_per_node
+         train_ranks_per_stage = train_world_size // pp_size
+-        sub_world_size = train_ranks_per_stage + inference_world_size
++        # vLLM PP > 1: one group per (train stage, vLLM stage), holding that train stage
++        # ranks and that vLLM stage ranks, so every rank of a group takes part in every
++        # transfer over it (xferdtensor_python needs that for its replica splits). All
++        # pairs are built, also those that share no layer; those stay idle.
++        sub_world_size = train_ranks_per_stage + inference_world_size // gen_pp_size
+         pp_stages = [r // train_ranks_per_stage for r in range(train_world_size)]
+         ranks_in_group = [r % train_ranks_per_stage for r in range(train_world_size)]
+-        # An IP and free port for each stage's group (one when non-PP).
+-        pp_ips: list[str] = []
+-        pp_ports: list[int] = []
++        # An IP and free port for each stage group (one when non-PP); with vLLM PP a list
++        # per train stage, one entry per vLLM stage, on that train stage first node.
++        pp_ips: list = []
++        pp_ports: list = []
+         for stage in range(pp_size):
+             node_idx = stage * train_ranks_per_stage // train_gpus_per_node
+-            stage_ip, stage_port = self._train_cluster.get_available_address_and_port(
+-                pg_idx=node_idx, bundle_idx=0
+-            )
+-            pp_ips.append(stage_ip)
+-            pp_ports.append(stage_port)
++            if gen_pp_size == 1:
++                stage_ip, stage_port = self._train_cluster.get_available_address_and_port(
++                    pg_idx=node_idx, bundle_idx=0
++                )
++                pp_ips.append(stage_ip)
++                pp_ports.append(stage_port)
++                continue
++            for _attempt in range(5):
++                pairs = self._train_cluster.get_available_addresses_and_ports_batch(
++                    [(node_idx, g % train_gpus_per_node) for g in range(gen_pp_size)]
++                )
++                if len(set(pairs)) == len(pairs):
++                    break
++            else:
++                raise RuntimeError(
++                    f"nccl_reshard: no {gen_pp_size} distinct ports on the node of train "
++                    f"stage {stage}: {pairs}"
++                )
++            pp_ips.append([ip for ip, _ in pairs])
++            pp_ports.append([port for _, port in pairs])
+         print(
+             f"nccl_reshard bulk comm group IPs/ports ({pp_size} stage(s)): "
+             f"{list(zip(pp_ips, pp_ports))}",
+-- 
+2.43.0
+
