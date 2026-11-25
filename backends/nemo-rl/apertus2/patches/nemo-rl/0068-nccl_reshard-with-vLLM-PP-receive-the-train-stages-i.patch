@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 25 Nov 2026 13:21:42 +0100
+Subject: [PATCH] nccl_reshard with vLLM PP: receive the train stages in
+ descending order
+
+A train stage sends its layers in layer order, so a vLLM stage is the first destination of its highest train source and the last one of its lower ones. Received in ascending train-stage order, every vLLM stage waited until the previous one was served and the refit ran one link at a time (Chonk, vLLM TP1 x PP4: 15 s per refit, of which 2.7 s transfer). In descending order the stages are served in parallel; along every wait, vLLM stage minus train stage grows, so there is no cycle.
+---
+ nemo_rl/models/generation/vllm/vllm_backend.py | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/nemo_rl/models/generation/vllm/vllm_backend.py b/nemo_rl/models/generation/vllm/vllm_backend.py
+index 4bc9098e8..4bf89c57a 100644
+--- a/nemo_rl/models/generation/vllm/vllm_backend.py
++++ b/nemo_rl/models/generation/vllm/vllm_backend.py
+@@ -2382,6 +2382,15 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+                 if not self._nccl_reshard_owns(p):
+                     continue
+                 stage_params.setdefault(p.get("pp_stage", 0), []).append(p)
++        # vLLM PP > 1: take the train stages in descending order. A train stage sends its
++        # layers in layer order, so this vLLM stage is the first destination of its
++        # highest train source and the last one of its lower sources; in ascending order
++        # every vLLM stage waited for the previous one to be served and the refit ran one
++        # link at a time (Chonk TP1 x PP4: 15 s against 2.7 s of transfer).
++        if getattr(self, "_nccl_reshard_gen_pp_stage", None) is not None:
++            stage_params = OrderedDict(
++                sorted(stage_params.items(), key=lambda item: -item[0])
++            )
+ 
+         num_streams = max(
+             1,
+-- 
+2.43.0
+
