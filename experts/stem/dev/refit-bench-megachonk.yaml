@@ -1,0 +1,63 @@
+# Refit transport benchmark on MegaChonk SFT 880 with the production vLLM setup (block-FP8 weights, FP8 KV cache with
+# unit scales): trainer as in the recipe (32 nodes, TP4 x PP4 x EP32), one vLLM replica (TP4 x PP4 x EP4, 4 nodes;
+# the command line sets other layouts). Refits without optimizer steps (NeMo-RL patch 0065: forward pass, then every
+# weight scaled by 1.02 and back), sync GRPO, short answers; the transport is chosen on the command line.
+recipe: recipes/megachonk-sft.yaml
+size: 32+4
+context: 4096
+job_time: "01:30:00"
+
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 8
+  max_num_steps: 6
+  max_num_epochs: 1
+  skip_zero_advantage_groups: false
+  val_at_start: false
+  val_at_end: false
+  val_period: 0
+  async_grpo:
+    enabled: false
+
+data:
+  _override_: true
+  max_input_seq_length: 1024
+  drop_long_prompts: true
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: false
+  train:
+    dataset_name: DAPOMath17K
+    deduplicate: true
+  validation: null
+  default:
+    prompt_file: null
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system.json
+    processor: apertus2_math_data_processor
+    env_name: math
+
+env:
+  math:
+    num_workers: 8
+    reward_frame: claim
+
+policy:
+  train_global_batch_size: 64
+  megatron_cfg:
+    env_vars:
+      NRL_DEBUG_REFIT_ONLY: "0.02"
+      NRL_MEGATRON_CHECKPOINT_DIR: /iopsstor/scratch/cscs/dmelikidze/refitfp8-mcore
+      NRL_REFIT_PROBE_DIR: ${logger.log_dir}/refit-probe
+      NRL_XFERDTENSOR_PYTHON: "1"
+  generation:
+    max_new_tokens: 1024
+    vllm_cfg:
+      env_vars:
+        NRL_REFIT_PROBE_DIR: ${logger.log_dir}/refit-probe
+        NRL_XFERDTENSOR_PYTHON: "1"
+
+loss_fn:
+  force_on_policy_ratio: false
+
+checkpointing:
+  enabled: false

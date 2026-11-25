@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Tue, 24 Nov 2026 02:23:24 +0100
+Subject: [PATCH 64/66] Refit probe: NRL_REFIT_PROBE_DIR logs time and peak GPU
+ memory of each refit call
+
+Benchmark aid for the refit transports. With NRL_REFIT_PROBE_DIR set, the trainer refit methods (collective broadcast, nccl_reshard send, sparse stream) and the vLLM ones (collective receive, nccl_reshard receive, sparse payload apply) append one line per call to a per-process file in that directory: seconds, PyTorch memory before the call, its peak during the call, peak reserved, device memory in use. Off when the variable is unset.
+---
+ .../models/generation/vllm/vllm_backend.py    |   4 +
+ .../policy/workers/megatron_policy_worker.py  |   5 +-
+ nemo_rl/utils/refit_probe.py                  | 100 ++++++++++++++++++
+ 3 files changed, 108 insertions(+), 1 deletion(-)
+ create mode 100644 nemo_rl/utils/refit_probe.py
+
+diff --git a/nemo_rl/models/generation/vllm/vllm_backend.py b/nemo_rl/models/generation/vllm/vllm_backend.py
+index 3a2fd2636..091eba622 100644
+--- a/nemo_rl/models/generation/vllm/vllm_backend.py
++++ b/nemo_rl/models/generation/vllm/vllm_backend.py
+@@ -34,6 +34,7 @@ from nemo_rl.models.policy.utils import (
+     calculate_aligned_size,
+     rebuild_cuda_tensor_from_ipc,
+ )
++from nemo_rl.utils import refit_probe
+ from nemo_rl.utils.nsys import wrap_with_nvtx_name
+ from nemo_rl.utils.packed_tensor import packed_broadcast_consumer
+ from nemo_rl.weight_sync.nccl_reshard_utils import (
+@@ -1466,6 +1467,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+     @wrap_with_nvtx_name(
+         "vllm_internal_worker_extension/update_weights_from_collective"
+     )
++    @refit_probe.probe("gen")
+     def update_weights_from_collective(
+         self,
+         refit_timeout_s: float | None = None,
+@@ -1595,6 +1597,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+         torch.cuda.empty_cache()
+         return True
+ 
++    @refit_probe.probe("gen")
+     def update_weights_from_decoded_sparse_payload(
+         self, *payloads: bytes | str
+     ) -> dict[str, Any]:
+@@ -2121,6 +2124,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+ 
+         return mapping
+ 
++    @refit_probe.probe("gen")
+     def nccl_reshard_refit(self, refit_timeout_s: float | None = None) -> bool:
+         """Receive weights from training workers via xferdtensor, under a deadline.
+ 
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 9638075c6..e7b38f4b1 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -141,7 +141,7 @@ from nemo_rl.models.policy.workers.checkpoint_engine import (
+ )
+ from nemo_rl.models.policy.workers.patches import apply_transformer_engine_patch
+ from nemo_rl.telemetry.setup import init_telemetry_worker
+-from nemo_rl.utils import failure_forensics, hbm_spill, nccl_warmup
++from nemo_rl.utils import failure_forensics, hbm_spill, nccl_warmup, refit_probe
+ from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
+ from nemo_rl.utils.nsys import wrap_with_nvtx_name
+ from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
+@@ -3106,6 +3106,7 @@ class MegatronPolicyWorkerImpl(
+         )
+ 
+     @torch.no_grad()
++    @refit_probe.probe("train")
+     @wrap_with_nvtx_name("megatron_policy_worker/stream_remote_sparse_weights")
+     def stream_remote_sparse_weights(
+         self,
+@@ -3621,6 +3622,7 @@ class MegatronPolicyWorkerImpl(
+         )
+ 
+     @torch.no_grad()
++    @refit_probe.probe("train")
+     def broadcast_weights_for_collective(
+         self,
+         kv_scales: Optional[dict[str, float]] = None,
+@@ -4056,6 +4058,7 @@ class MegatronPolicyWorkerImpl(
+             raise ValueError("Source refit does not accept destination_tasks.")
+         return self._build_source_hf_to_local_param_map(refit_info)
+ 
++    @refit_probe.probe("train")
+     async def nccl_reshard_refit(self, kv_scales=None, refit_timeout_s=None):
+         """Run the refit off this actor's event loop; see _nccl_reshard_refit_guarded.
+ 
+diff --git a/nemo_rl/utils/refit_probe.py b/nemo_rl/utils/refit_probe.py
+new file mode 100644
+index 000000000..401677d0a
+--- /dev/null
++++ b/nemo_rl/utils/refit_probe.py
+@@ -0,0 +1,100 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Wall time and peak GPU memory of one refit call on one worker.
++
++``NRL_REFIT_PROBE_DIR=<dir>`` makes every decorated refit method append one line per
++call to ``<dir>/refit-probe-<host>-<pid>.log``: side, method, seconds, PyTorch memory
++allocated before the call, the peak during it (``max_memory_allocated`` after a reset
++at entry), the peak reserved, and the device memory in use at exit. Off when the
++variable is unset. Lines go to a file, not stdout, because Ray folds repeated lines of
++different workers into one.
++"""
++
++import asyncio
++import functools
++import os
++import socket
++import time
++from typing import Any, Callable
++
++import torch
++
++_GIB = float(2**30)
++
++
++def _active() -> bool:
++    return bool(os.environ.get("NRL_REFIT_PROBE_DIR")) and torch.cuda.is_available()
++
++
++def _enter() -> tuple[int, float]:
++    torch.cuda.synchronize()
++    before = torch.cuda.memory_allocated()
++    torch.cuda.reset_peak_memory_stats()
++    return before, time.perf_counter()
++
++
++def _exit(side: str, name: str, state: tuple[int, float]) -> None:
++    before, start = state
++    torch.cuda.synchronize()
++    seconds = time.perf_counter() - start
++    peak = torch.cuda.max_memory_allocated()
++    reserved = torch.cuda.max_memory_reserved()
++    free, total = torch.cuda.mem_get_info()
++    line = (
++        f"{time.time():.3f} side={side} method={name} rank={os.environ.get('RANK', '?')} "
++        f"device={torch.cuda.current_device()} seconds={seconds:.3f} "
++        f"alloc_before_gib={before / _GIB:.2f} peak_alloc_gib={peak / _GIB:.2f} "
++        f"peak_extra_gib={(peak - before) / _GIB:.2f} "
++        f"peak_reserved_gib={reserved / _GIB:.2f} "
++        f"device_used_gib={(total - free) / _GIB:.2f}\n"
++    )
++    out_dir = os.environ["NRL_REFIT_PROBE_DIR"]
++    os.makedirs(out_dir, exist_ok=True)
++    path = os.path.join(out_dir, f"refit-probe-{socket.gethostname()}-{os.getpid()}.log")
++    with open(path, "a") as f:
++        f.write(line)
++
++
++def probe(side: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
++    """Decorate a refit method of a train or generation worker (sync or async)."""
++
++    def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
++        if asyncio.iscoroutinefunction(fn):
++
++            @functools.wraps(fn)
++            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
++                if not _active():
++                    return await fn(*args, **kwargs)
++                state = _enter()
++                try:
++                    return await fn(*args, **kwargs)
++                finally:
++                    _exit(side, fn.__name__, state)
++
++            return async_wrapper
++
++        @functools.wraps(fn)
++        def wrapper(*args: Any, **kwargs: Any) -> Any:
++            if not _active():
++                return fn(*args, **kwargs)
++            state = _enter()
++            try:
++                return fn(*args, **kwargs)
++            finally:
++                _exit(side, fn.__name__, state)
++
++        return wrapper
++
++    return decorate
+-- 
+2.43.0
+

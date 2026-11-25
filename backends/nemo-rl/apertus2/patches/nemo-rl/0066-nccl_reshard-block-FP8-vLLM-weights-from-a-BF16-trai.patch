@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 25 Nov 2026 12:04:33 +0100
+Subject: [PATCH 66/66] nccl_reshard: block-FP8 vLLM weights from a BF16
+ trainer, quantized on receive
+
+A BF16 Megatron trainer into a vLLM engine with block-FP8 weights (precision fp8, 128 x 128 blocks, not MXFP8) was refused: the reshard byte-copies, and only blockwise-FP8 trainer storage or MXFP8 receive were supported. The vLLM receive map now takes a block-FP8 target (a parameter with a _scale_inv sibling) like the MXFP8 one: the shard arrives in a BF16 buffer and is quantized into the FP8 parameter and its scale, expert by expert for grouped experts, with the quantizers the collective FP8 path already uses; slices of fused w13 / gate_up_proj map to whole blocks of the scale, and a shard not aligned to the blocks is refused. The config check accepts precision fp8 with fp8_param false for a BF16 trainer.
+---
+ .../models/generation/vllm/vllm_backend.py    | 91 +++++++++++++++++++
+ nemo_rl/weight_sync/nccl_reshard_utils.py     | 10 +-
+ 2 files changed, 97 insertions(+), 4 deletions(-)
+
+diff --git a/nemo_rl/models/generation/vllm/vllm_backend.py b/nemo_rl/models/generation/vllm/vllm_backend.py
+index 091eba622..957434d82 100644
+--- a/nemo_rl/models/generation/vllm/vllm_backend.py
++++ b/nemo_rl/models/generation/vllm/vllm_backend.py
+@@ -1884,6 +1884,89 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+ 
+             return LocalParamSpec(base=value_param.data, pre=pre, post=post)
+ 
++        def _bf16_to_block_fp8_receiver_quant_spec(
++            value_param: torch.Tensor,
++            scale_param: torch.Tensor,
++            merged_slice: tuple[slice, ...] | None,
++        ) -> LocalParamSpec:
++            """Receive a BF16 shard and store it as block FP8 (weight + scale_inv).
++
++            ``merged_slice`` selects the gate or up rows of a fused ``w13`` or dense
++            ``gate_up_proj``; the scale region is the same slice in units of blocks.
++            Grouped experts ``[E, out, in]`` are quantized expert by expert, dense
++            weights as one 2D tensor. Every dimension of the region must be a
++            multiple of the block size, so no block spans two shards or two experts.
++            """
++            from nemo_rl.models.generation.vllm.quantization.fp8 import (
++                FP8_BLOCK_QUANT_KWARGS,
++            )
++
++            block0, block1 = FP8_BLOCK_QUANT_KWARGS["weight_block_size"]
++            lead = 1 if value_param.dim() == 3 else 0
++
++            def _scale_slice(sl):
++                if sl is None:
++                    return None
++                out = []
++                for i, s in enumerate(sl):
++                    if i < lead or s == slice(None):
++                        out.append(s)
++                    else:
++                        block = block0 if i == lead else block1
++                        assert s.start % block == 0 and s.stop % block == 0, (
++                            f"block FP8 refit: slice {s} is not aligned to {block}"
++                        )
++                        out.append(slice(s.start // block, s.stop // block))
++                return tuple(out)
++
++            scale_slice = _scale_slice(merged_slice)
++
++            def pre(_base: torch.Tensor) -> RefitCtx:
++                value_region = (
++                    value_param.data
++                    if merged_slice is None
++                    else value_param.data[merged_slice]
++                )
++                scale_region = (
++                    scale_param.data
++                    if scale_slice is None
++                    else scale_param.data[scale_slice]
++                )
++                out_f, in_f = value_region.shape[-2], value_region.shape[-1]
++                expected = (*value_region.shape[:-2], out_f // block0, in_f // block1)
++                if (
++                    out_f % block0
++                    or in_f % block1
++                    or tuple(scale_region.shape) != expected
++                ):
++                    raise ValueError(
++                        f"block FP8 refit: target {tuple(value_region.shape)} with scale "
++                        f"{tuple(scale_region.shape)} is not {block0} x {block1} blocks"
++                    )
++                return RefitCtx(
++                    buf=torch.empty_like(value_region, dtype=torch.bfloat16),
++                    extra={"value_region": value_region, "scale_region": scale_region},
++                )
++
++            def post(ctx: RefitCtx) -> None:
++                from nemo_rl.models.generation.vllm.quantization.fp8 import (
++                    _quantize_grouped_experts_blockwise,
++                    cast_tensor_to_fp8_blockwise,
++                )
++
++                if ctx.buf.dim() == 3:
++                    value, scale = _quantize_grouped_experts_blockwise(ctx.buf)
++                else:
++                    value, scale = cast_tensor_to_fp8_blockwise(
++                        ctx.buf.to(torch.float),
++                        weight_block_size=FP8_BLOCK_QUANT_KWARGS["weight_block_size"],
++                    )
++                    scale = torch.squeeze(scale, dim=-1)
++                ctx.extra["value_region"].copy_(value)
++                ctx.extra["scale_region"].copy_(scale.to(ctx.extra["scale_region"].dtype))
++
++            return LocalParamSpec(base=value_param.data, pre=pre, post=post)
++
+         # Get dict of vllm_param and merged_slice for each hf_name
+         vllm_param_map_and_slices = self._build_hf_to_gen_backend_mapping(refit_info)
+         param_info_by_name = {
+@@ -1921,6 +2004,14 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+                         f"build_hf_to_local_param_map: resolved vLLM target for "
+                         f"{hf_name!r} is not a registered model parameter"
+                     )
++                # Block FP8 (128 x 128 blocks, scale_inv sibling): quantize each received
++                # BF16 shard on this rank, with the quantizers the collective FP8 path uses.
++                block_scale_param = vllm_params.get(vllm_name + "_scale_inv")
++                if block_scale_param is not None:
++                    specs[hf_name] = _bf16_to_block_fp8_receiver_quant_spec(
++                        vllm_param, block_scale_param, merged_slice
++                    )
++                    continue
+                 scale_names = (
+                     vllm_name + "_scale_from_checkpoint",
+                     vllm_name + "_scale",
+diff --git a/nemo_rl/weight_sync/nccl_reshard_utils.py b/nemo_rl/weight_sync/nccl_reshard_utils.py
+index 4b5f62881..db005d7a5 100644
+--- a/nemo_rl/weight_sync/nccl_reshard_utils.py
++++ b/nemo_rl/weight_sync/nccl_reshard_utils.py
+@@ -741,11 +741,13 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
+                             "policy.precision='bfloat16' for receiver-side MXFP8 "
+                             f"quantization (got {trainer_precision!r})."
+                         )
+-                else:
++                elif trainer_precision != "bfloat16":
++                    # BF16 training storage into block-FP8 vLLM: the receiver quantizes
++                    # each resharded BF16 shard to 128 x 128 blocks.
+                     violations.append(
+-                        "policy.generation.vllm_cfg.precision='fp8' requires "
+-                        "policy.megatron_cfg.fp8_cfg.fp8_param=True, or "
+-                        "is_mx=True for BF16-to-MXFP8 refit."
++                        "policy.generation.vllm_cfg.precision=fp8 with BF16 training "
++                        "storage (fp8_param=False) quantizes to block FP8 on receive "
++                        f"and requires policy.precision=bfloat16 (got {trainer_precision!r})."
+                     )
+             elif fp8_param:
+                 violations.append(
+-- 
+2.43.0
+

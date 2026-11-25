@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Tue, 24 Nov 2026 02:23:24 +0100
+Subject: [PATCH 63/66] nccl_reshard: vLLM expert parallelism over DP ranks (EP
+ a multiple of TP)
+
+The vLLM check required expert_parallel_size 1 or equal to tensor_parallel_size. Chonk runs vLLM at TP1 x EP4 (EP over four DP ranks of one engine), which the destination expert mesh already describes: EP innermost over the rollout ranks, ETP 1. The check now accepts EP a multiple of TP, and the generation worker verifies at prepare time that the experts the mesh sends to each rank are the ones vLLM placed on it (its FusedMoE expert maps), so a mismatch fails instead of writing other experts weights.
+---
+ .../models/generation/vllm/vllm_backend.py    | 79 +++++++++++++++++++
+ nemo_rl/weight_sync/nccl_reshard_utils.py     |  9 ++-
+ 2 files changed, 86 insertions(+), 2 deletions(-)
+
+diff --git a/nemo_rl/models/generation/vllm/vllm_backend.py b/nemo_rl/models/generation/vllm/vllm_backend.py
+index d42f71129..3a2fd2636 100644
+--- a/nemo_rl/models/generation/vllm/vllm_backend.py
++++ b/nemo_rl/models/generation/vllm/vllm_backend.py
+@@ -563,6 +563,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+         gen_rank_in_group = train_ranks_per_stage + resolve_rollout_rank(
+             rank_prefix, sub_world_size - train_ranks_per_stage
+         )
++        # For the expert-ownership check in prepare_nccl_reshard_refit_info.
++        self._nccl_reshard_rank_in_group = gen_rank_in_group
+ 
+         # Free cached blocks so NCCL P2P buffers have headroom (see init_collective).
+         torch.cuda.empty_cache()
+@@ -1629,6 +1631,83 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+             self.hf_to_local_param_map = self.build_hf_to_local_param_map(
+                 self.nccl_reshard_refit_info
+             )
++        self._check_nccl_reshard_expert_ownership(self.nccl_reshard_refit_info)
++
++    def _check_nccl_reshard_expert_ownership(self, refit_info: dict) -> None:
++        """Fail if a grouped expert slice of the reshard mesh is not this rank's vLLM experts.
++
++        The destination mesh assigns each rank a contiguous block of experts along
++        dim 0 (EP innermost over the rollout ranks). vLLM assigns experts by its own EP
++        rank (DP rank x TP + TP rank inside an engine, linear placement). The two
++        must agree, or the bulk receive writes other experts' weights into this rank's
++        storage without any error. Checked once, against every FusedMoE layer's
++        expert map.
++        """
++        from torch.distributed._tensor import Shard
++
++        rank = getattr(self, "_nccl_reshard_rank_in_group", None)
++        if rank is None:
++            return
++        owners = {}
++        for module in self.model_runner.model.modules():
++            w13 = getattr(module, "w13_weight", None)
++            if isinstance(w13, torch.Tensor):
++                owners[id(w13)] = module
++        vllm_params = dict(self.model_runner.model.named_parameters())
++        checked = 0
++        for layer_name in refit_info["layer_names"]:
++            for p in refit_info["per_layer_params"][layer_name]:
++                if p.get("grouped_expert_proj") != "gate_proj":
++                    continue
++                mesh = p["dst_mesh_info"].mesh
++                coords = (mesh == rank).nonzero()
++                if coords.numel() == 0:
++                    continue
++                coord = coords[0].tolist()
++                num_experts = int(p["global_shape"][0])
++                lo, hi = 0, num_experts
++                for axis, placement in enumerate(p["dst_placements"]):
++                    if isinstance(placement, Shard) and placement.dim == 0:
++                        n = mesh.shape[axis]
++                        size = (hi - lo) // n
++                        lo, hi = lo + coord[axis] * size, lo + (coord[axis] + 1) * size
++                prefix = p["name"].rsplit(".gate_proj.weight", 1)[0]
++                relative = ".layers." + prefix.split("layers.", 1)[-1] + ".w13_weight"
++                target = None
++                for name, param in vllm_params.items():
++                    flat = "." + name.replace(".routed_experts.", ".")
++                    if flat.endswith(relative):
++                        target = param
++                        break
++                module = owners.get(id(target)) if target is not None else None
++                if module is None:
++                    continue
++                expert_map = getattr(module, "expert_map", None)
++                if expert_map is None:
++                    expert_map = getattr(module, "_expert_map", None)
++                if expert_map is None:
++                    if target.shape[0] != num_experts:
++                        raise RuntimeError(
++                            f"nccl_reshard: {p['name']!r} local experts {target.shape[0]} "
++                            f"but vLLM has no expert map to check them against"
++                        )
++                    owned = list(range(num_experts))
++                else:
++                    owned = (
++                        (expert_map.detach().cpu() >= 0).nonzero().flatten().tolist()
++                    )
++                if owned != list(range(lo, hi)):
++                    raise RuntimeError(
++                        f"nccl_reshard: reshard rank {rank} receives experts "
++                        f"[{lo}, {hi}) of {p['name']!r} but vLLM placed experts "
++                        f"{owned[:3]}...{owned[-3:]} ({len(owned)}) on this rank"
++                    )
++                checked += 1
++        print(
++            f"[nccl_reshard] expert ownership matches the reshard mesh on rank {rank} "
++            f"({checked} grouped expert layers checked)",
++            flush=True,
++        )
+ 
+     def build_hf_to_local_param_map(self, refit_info: dict) -> HFToLocalParamMap:
+         """Build the vLLM-backend ``hf_to_local_param_map`` (HFToLocalParamMap).
+diff --git a/nemo_rl/weight_sync/nccl_reshard_utils.py b/nemo_rl/weight_sync/nccl_reshard_utils.py
+index a0e787be9..4b5f62881 100644
+--- a/nemo_rl/weight_sync/nccl_reshard_utils.py
++++ b/nemo_rl/weight_sync/nccl_reshard_utils.py
+@@ -836,10 +836,15 @@ def check_nccl_reshard_refit_support(master_config: Any) -> None:
+                 "for a vLLM destination with nccl_reshard refit "
+                 f"(got {train_etp})."
+             )
+-        if gen_ep != 1 and gen_ep != gen_tp:
++        # EP > TP is vLLM data parallelism inside an engine (EP / TP DP ranks) with the
++        # experts split over all of its TP x DP ranks. The expert mesh of
++        # build_nccl_reshard_refit_info covers it (EP innermost over the rollout ranks,
++        # ETP 1); the generation worker checks at prepare time that each rank's vLLM
++        # expert range is the one the mesh assigns to it.
++        if gen_ep != 1 and gen_ep % gen_tp != 0:
+             violations.append(
+                 "policy.generation.vllm_cfg.expert_parallel_size must be 1 or "
+-                f"equal to tensor_parallel_size (got ep={gen_ep}, tp={gen_tp})."
++                f"a multiple of tensor_parallel_size (got ep={gen_ep}, tp={gen_tp})."
+             )
+         if gen_pp != 1:
+             violations.append(
+-- 
+2.43.0
+
