@@ -32,10 +32,10 @@ if [[ "$(cat "${PYDEPS}/.complete" 2>/dev/null)" != "${STAMP}" ]]; then
     # No uv cache: the overlay is built only when its package list changes, and a scratch purge leaves the cache
     # with entries whose files are gone (uv then fails on a missing METADATA; Clariden 2026-11-20).
     export UV_NO_CACHE=1
-    uv pip install --python /usr/bin/python3.12 --no-deps --target "${tmp}" "${PKGS[@]}"
+    env -u PYTHONPATH uv pip install --python /usr/bin/python3.12 --no-deps --target "${tmp}" "${PKGS[@]}"
     if (( ${#PKGS_PY313[@]} )); then
         # It asks for Python 3.13 and tokenizers 0.23.2, but runs on the image's 3.12 and 0.23.1.
-        uv pip install --python /usr/bin/python3.12 --python-version 3.13 --no-deps --target "${tmp}" "${PKGS_PY313[@]}"
+        env -u PYTHONPATH uv pip install --python /usr/bin/python3.12 --python-version 3.13 --no-deps --target "${tmp}" "${PKGS_PY313[@]}"
     fi
     printf '%s' "${STAMP}" > "${tmp}/.complete"
     rm -rf "${PYDEPS}"
