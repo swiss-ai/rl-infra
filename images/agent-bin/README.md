@@ -1,0 +1,65 @@
+# Agent binaries as image volumes (chisel, OpenCode, pi)
+
+Agentic RL with the agent inside the sandbox needs a few binaries in every OpenSandbox pod on Breithorn:
+chisel (the tunnel from the pod to the model server) and the agent harnesses OpenCode and pi (later Claude
+Code). Uploading them into each pod costs time, gateway traffic and pod memory (the Breithorn nodes have no
+local disk, so every pod's copy sits in RAM). Proposal by the Breithorn admin: one data-only image per binary
+in the registry, mounted read-only by the sandbox pod template as a Kubernetes image volume. The node pulls
+each image once and shares it between its pods; an update is a push of a new image, per binary.
+
+## The images
+
+Built `FROM scratch`: no OS, no shell, no entrypoint, one layer, linux/amd64, all MIT. The image root is the
+mount point; the release's files sit unpacked in a directory named after the version:
+
+| image | content | size (archive) |
+|---|---|---|
+| `chisel:1.12.0` | `/1.12.0/chisel` (static) | 12 MB (4.7 MB) |
+| `opencode:1.17.11` | `/1.17.11/opencode` (glibc, x64 baseline: no AVX2) | 160 MB (56 MB) |
+| `pi:1.5.2` | `/1.5.2/pi/pi` + the release tree it needs (themes, wasm, docs; 208 files) | 125 MB (59 MB) |
+
+Each version directory also holds the upstream `LICENSE` (same tag) and `SHA256SUMS` of all its files.
+Versioned directories let one image carry several versions later, so pushing an update never changes the
+files that a running training uses (it asks for its own version's path).
+
+## Build
+
+```
+WORK=<build dir> bash images/agent-bin/build.sh                 # all three; or name some: chisel pi
+PUSH_TO=<registry>/<project> WORK=... bash images/agent-bin/build.sh   # also push (after skopeo login)
+```
+
+Needs podman (and skopeo for pushing), internet for the GitHub releases. Per binary: downloads the release
+asset into `$WORK/dl` and checks it against the sha256 pinned in `build.sh` (the asset's digest in the GitHub
+release API), adds the licence, builds one squashed layer, then mounts the image read-only into a Debian
+container (`--mount type=image`, the same thing a pod does), checks the sums, runs `--version` and checks that
+the mount is read-only. Writes `$WORK/<name>-<version>.oci.tar`; push by hand with
+`skopeo copy oci-archive:$WORK/<name>-<version>.oci.tar docker://<registry>/<project>/<name>:<version>`.
+
+A new version: add its sha256 to `SHA256` in `build.sh` and run with e.g. `PI_VERSION=<version>`.
+
+## Test on the cluster
+
+`test-pod.yaml`: a Debian pod (runtime class gVisor) with the three images mounted at
+`/opt/agent-bin/<name>`; its log on success:
+
+```
+chisel 1.12.0: checksums OK, version 1.12.0
+opencode 1.17.11: checksums OK, version 1.17.11
+pi 1.5.2: checksums OK, version 1.5.2
+ok: all three image volumes mounted read-only, binaries run
+```
+
+Needs image volume support in the cluster (the Kubernetes `ImageVolume` feature on API server and kubelets,
+and a container runtime that implements it). Whether image volumes work under gVisor is the main thing to
+find out.
+
+## Open points
+
+1. Which sandboxes get the mounts: all on `opensandbox-gvisor`, one tenant, or on request? With all, a
+   registry outage would block every pod start.
+2. Pull policy and moving tags: does a re-pushed tag reach nodes that already hold the old image?
+3. Registry and project, who may push; a public project needs no pull secret.
+4. Mount paths in the pod (proposal: `/opt/agent-bin/<name>/`).
+5. Gym side, not in this repo: the adapters (chisel tunnel, OpenCode, pi) need an install mode that uses the
+   mounted path instead of uploading, with the upload kept as the fallback.
