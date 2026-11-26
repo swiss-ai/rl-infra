@@ -1,0 +1,35 @@
+# Megatron SFT backend
+
+Supervised fine-tuning of Apertus 2 models with the Apertus SFT trainer of Megatron-LM-MoE (`--ap-sft`, branch
+`feat/sft_trainer_ap2`), the trainer of the chonk-sft runs. `run.sh` hands a task to this backend when its recipe
+says `backend: megatron-sft`; the command is the usual one:
+
+```bash
+DRY_RUN=1 bash run.sh experts/stem/sft/kda-5b.yaml   # settings and Megatron arguments, nothing submitted
+DEBUG=1 bash run.sh experts/stem/sft/kda-5b.yaml     # debug partition, 10 steps, no checkpoints
+bash run.sh experts/stem/sft/kda-5b.yaml             # full run (W&B)
+RUN=<name> bash run.sh experts/stem/sft/kda-5b.yaml  # the same name again resumes from its checkpoint
+```
+
+The job (`train.sbatch`) is Raphael Kreft's Apertus 2 SFT launcher (swiss-ai/pretrain, `apertus-2/sft/sft-kda-*.sh`
+on branch `ap2-sft`, 042eb97) with the model taken out: training, optimizer (MD/Muon), learning-rate schedule
+(3 % warm-up, cosine), SFT arguments (BFD packing, per-token loss, loss mask `auto`), resume and auto-requeue are
+his. `preflight.py` is his `sft-preflight.py` (iteration total of a data folder without a job, for
+`AUTO_REQUEUE=1 TOTAL_ITERS=<N>`).
+
+| File | What it holds |
+|---|---|
+| `recipes/sft/<model>.yaml` | base checkpoint, the architecture flags (`model_args`, the checkpoint's own), parallelism, batch, sequence length, learning rates, KDA kernel switches (`kda_env`) |
+| `experts/<expert>/sft/<task>.yaml` | `recipe:`, the data folder (`data.root`, `data.glob`, `data.loss_mask`), `wandb_project`; any recipe key it repeats wins |
+| `env/stack.env` | trainer and tokenizer commits (Megatron-LM-MoE 8983149, `Apertus_2_instruct` b801ff1), the PyTorch 25.12 EDF, FLA 0.5.2 and its KDA gate kernel, `SFT_OUT` |
+| `setup.sh` | blobless clones of the trainer and the tokenizer at those commits (run at every launch) |
+
+Settings can be replaced for one launch from the environment: `BASE_CKPT_DIR`, `BASE_CKPT_ITER`, `NODES`, `JOB_TIME`,
+`SEQ_LEN`, `MBS`, `GBS`, `TP`, `PP`, `EP`, `CP`, `EPOCHS`, `LR`, `MLR`, `GAINS_LR`, `MIN_LR`, `ROUTER_LR`,
+`LR_WARMUP_FRACTION`, `QB_EMA`, `SAVE_INTERVAL`, `SFT_DATA_ROOT`, `SFT_DATA_GLOB`, `LOSS_MASK`, and the launcher's
+own dials (`VALID_PCT`, `EXIT_ITERS`, `LR_DECAY_ITERS`, `NO_SAVE`, `SEED`, `AUTO_REQUEUE`, `TOTAL_ITERS`).
+
+A new model is a recipe: its architecture flags come from the base checkpoint's saved arguments (`common.pt`, or
+`modelopt_run_config.yaml` next to it), not from newer pretraining launch configs. Runs write under `SFT_OUT`
+(`$SCRATCH/megatron-sft`): `configs/<run>/` (frozen task, recipe and flags), `logs/`, `ckpts/<run>/`, `runs/`
+(TensorBoard, W&B) and `cache/` (dataset indices, Python packages, Triton caches).

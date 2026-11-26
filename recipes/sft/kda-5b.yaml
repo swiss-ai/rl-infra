@@ -1,0 +1,77 @@
+# KDA 5B MoE (14 layers, hidden 1280, 256 experts top-8; KDA:softmax 3:1, no RoPE), the 5B rung of the MegaChonk
+# architecture ablations at iteration 41,093 (pretrained at 8,192 tokens), fine-tuned with the Apertus SFT trainer.
+# The architecture flags are the base checkpoint's own (its saved args): Chonk's KDA block (output gates, safe KDA
+# output gate, sandwich norm) without Chonk's legacy KDA gate bias (the checkpoint has none), per-channel A_log, and
+# the quantile-balancing estimator of pretraining (marin_exact; the trainer's default is histogram).
+# Training settings follow the chonk-sft runs (swiss-ai/pretrain apertus-2/sft, branch ap2-sft): one epoch, BFD
+# packing, per-token loss with loss mask auto, MD/Muon, 3 % warm-up and cosine decay to a tenth, QB EMA 0.9.
+# Learning rates: those of pretraining divided by ten (the rule of the KDA ladder SFT launchers), router LR as well.
+backend: megatron-sft
+base_checkpoint: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/megatron/scaling_ladder/kda-5b-moe-256e-latent-kda31-nope-muonmd-lr5.3623e-3-mlr2.6717e-2-latmoe-e256-top8-kda31-nope-rlr3.72e-3-ab0.53763441-sw8219-remaining-mcrouter
+base_iteration: 41093
+nodes: 4
+job_time: "12:00:00"
+seq_len: 16384
+mbs: 1
+gbs: 64
+parallel: {tp: 1, pp: 1, ep: 4, cp: 1}
+epochs: 1
+lr:
+  lr: 5.3623e-4
+  matrix: 2.6717e-3
+  gains: 5.3623e-4
+  min: 5.3623e-5
+  router: 3.72e-4
+  warmup_fraction: 0.03
+qb_ema: 0.9
+save_interval: 250
+kda_env: KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1
+model_args:
+  - --num-layers 14
+  - --hidden-size 1280
+  - --ffn-hidden-size 6336
+  - --num-attention-heads 10
+  - --group-query-attention
+  - --num-query-groups 5
+  - --position-embedding-type rope
+  - --rotary-base 10000
+  - --make-vocab-size-divisible-by 128
+  - --normalization RMSNorm
+  - --qk-layernorm
+  - --untie-embeddings-and-output-weights
+  - --attention-backend auto
+  - --scale-embeddings-by-sqrt-hidden
+  - --residual-output-scaling
+  - --experimental-attention-variant kda
+  - --linear-attention-safe-output-gate
+  - --attention-output-gate
+  - "--linear-attention-freq ([1,1,1,0]*3+[1,0])"
+  - --no-rope-freq 1
+  - --linear-conv-kernel-dim 4
+  - --linear-key-head-dim 128
+  - --linear-value-head-dim 128
+  - --linear-num-key-heads 10
+  - --linear-num-value-heads 10
+  - --sssglu
+  - --sandwich-norm
+  - --enable-experimental
+  - --init-method-std 0.0279508
+  - --num-experts 256
+  - --moe-router-topk 8
+  - --moe-ffn-hidden-size 704
+  - --moe-shared-expert-intermediate-size 704
+  - --moe-latent-size 640
+  - "--moe-layer-freq ([0]*1+[1]*13)"
+  - --expert-tensor-parallel-size 1
+  - --moe-router-score-function sigmoid
+  - --moe-router-topk-scaling-factor 2.5
+  - --moe-router-dtype fp32
+  - --moe-router-load-balancing-type quantile_balancing
+  - --moe-router-quantile-balancing-method marin_exact
+  - --moe-aux-loss-coeff 0.0
+  - --moe-grouped-gemm
+  - --moe-permute-fusion
+  - --moe-token-dispatcher-type alltoall
+  - --moe-per-layer-logging
+  - --moe-router-violation-metrics mbs seq ep
+  - --moe-router-bias-metrics

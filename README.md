@@ -257,3 +257,15 @@ On Alps `launch.sh` renders it into one EDF file per job (`$OUT/edf/`); on pyxis
 file into `ray.sub`'s `CONTAINER`, `MOUNTS` and `PYXIS_EXTRA_ARGS` and exports its `[env]` for
 the job. A new cluster needs a `sites/<name>.env` and, if it cannot be told from its
 filesystems, `SITE=<name>`.
+
+## Supervised fine-tuning
+
+SFT runs go through the same `run.sh`: a recipe with `backend: megatron-sft` is trained with the Apertus SFT trainer
+of the chonk-sft runs (Megatron-LM-MoE `--ap-sft`) instead of NeMo-RL. The task names the recipe and a folder of
+rendered conversations (`data.root`); the recipe holds the base checkpoint, its architecture and the training
+settings. Example: `DEBUG=1 bash run.sh experts/stem/sft/kda-5b.yaml`. Details: `backends/megatron-sft/README.md`.
+
+| SFT recipe | Model |
+|---|---|
+| `recipes/sft/kda-5b.yaml` | KDA 5B MoE (MegaChonk architecture ablation, iteration 41,093), 16,384 tokens, 4 nodes |
+

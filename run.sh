@@ -22,6 +22,7 @@
 # experts/main.yaml, an expert's base.yaml or a dev file (a later file wins, as for any key) and are rl-infra's own:
 # NeMo-RL does not know them, so run.sh turns them into NeMo-RL settings and leaves them out of the job's copies.
 # Defaults: size, job_time and context in experts/main.yaml; recipe (and pydeps, script) in the expert's base.yaml.
+# A recipe with `backend: megatron-sft` is supervised fine-tuning: run.sh hands the task to backends/megatron-sft/launch.sh.
 #   recipe:    model and algorithm, a file under recipes/ (path relative to this repository)
 #   context:   longest prompt + answer in tokens (up to 131072); with the recipe's context_parallel block it sets
 #              CP (context / tokens_per_gpu, rounded up to a power of 2), packing (= context), KCP above CP 4
@@ -67,6 +68,11 @@ export CONFIG_SKIP_MISSING_NEMO_RL=1
 config_resolve "${TASK}" "${TMP}/task.yaml"
 task_key() { local v; v="$(yq r "${TMP}/task.yaml" "$1")"; [[ "${v}" == null ]] && v=""; echo "${v}"; }
 TASK_RECIPE="$(task_key recipe)"
+# A supervised fine-tuning recipe (backend: megatron-sft) goes to that backend's launcher (backends/megatron-sft).
+SFT_RECIPE="${RECIPE:-${TASK_RECIPE}}"; [[ -z "${SFT_RECIPE}" || "${SFT_RECIPE}" == /* ]] || SFT_RECIPE="${ROOT}/${SFT_RECIPE}"
+if [[ -n "${SFT_RECIPE}" && -f "${SFT_RECIPE}" && "$(yq r "${SFT_RECIPE}" backend)" == megatron-sft ]]; then
+    exec bash "${ROOT}/backends/megatron-sft/launch.sh" "${TASK}" "$@"
+fi
 if [[ -n "${TASK_RECIPE}" ]]; then
     printf 'defaults:\n  - %s\n  - %s\n' "${MAIN}" "${TASK}" > "${TMP}/with-main.yaml"
     config_resolve "${TMP}/with-main.yaml" "${TMP}/task.yaml"
