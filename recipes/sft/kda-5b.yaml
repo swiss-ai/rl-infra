@@ -1,7 +1,8 @@
 # KDA 5B MoE (14 layers, hidden 1280, 256 experts top-8; KDA:softmax 3:1, no RoPE), the 5B rung of the MegaChonk
 # architecture ablations at iteration 41,093 (pretrained at 8,192 tokens), fine-tuned with the Apertus SFT trainer.
 # The architecture flags are the base checkpoint's own (its saved args): Chonk's KDA block (output gates, safe KDA
-# output gate, sandwich norm) without Chonk's legacy KDA gate bias (the checkpoint has none), per-channel A_log, and
+# output gate, sandwich norm) without Chonk's legacy KDA gate bias (the checkpoint has none), per-channel A_log
+# (KDA_ALOG_PER_CHANNEL=1: the trainer builds it per head by default), and
 # the quantile-balancing estimator of pretraining (marin_exact; the trainer's default is histogram).
 # Training settings follow the chonk-sft runs (swiss-ai/pretrain apertus-2/sft, branch ap2-sft): one epoch, BFD
 # packing, per-token loss with loss mask auto, MD/Muon, 3 % warm-up and cosine decay to a tenth, QB EMA 0.9.
@@ -25,7 +26,7 @@ lr:
   warmup_fraction: 0.03
 qb_ema: 0.9
 save_interval: 250
-kda_env: KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1
+kda_env: KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1
 model_args:
   - --num-layers 14
   - --hidden-size 1280
