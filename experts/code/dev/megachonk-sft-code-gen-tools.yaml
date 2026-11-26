@@ -31,6 +31,11 @@ grpo:
 
 policy:
   train_global_batch_size: 1024
+  megatron_cfg:
+    env_vars:
+      # As code-gen-osb-sft.yaml (NeMo-RL patch 0033): cap the PyTorch allocator at 78% of the GPU (74 GB); uncapped,
+      # its cache filled the GPU on coding batches and NCCL and Triton allocations failed (Chonk jobs 1216876, 1221319).
+      NRL_CUDA_MEMORY_FRACTION: "0.78"
   generation:
     system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
     stop_strings: null
@@ -77,6 +82,9 @@ env:
     port_range_high: 5999
     is_trajectory_collection: false
     use_absolute_ip: true
+    # As code-gen-osb-sft.yaml (NeMo-RL patch 0030): Gym holds every request in flight in host memory, so it runs
+    # on a generation node; the MegaChonk trainer nodes have little host memory left (7 GB on one socket, job 4014837).
+    place_on_generation_node: true
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/code_gen/configs/code_gen.yaml
