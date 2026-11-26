@@ -1,0 +1,103 @@
+# Apertus 1.5 8B base (pretraining, 256K long context, iteration 7,000; the base of the released v1.5 SFTs) fine-tuned
+# with NeMo-RL's SFT (examples/run_sft.py; DTensor/FSDP2 on the HF checkpoint) in the v1.5 thinking format
+# (apertus15-thinking.jinja). Settings follow the chonk-sft runs (swiss-ai/pretrain apertus-2/sft, branch ap2-sft)
+# where the model allows: one epoch, per-token loss over the whole global batch, 3 % linear warm-up and cosine decay
+# to a tenth of the peak, Adam betas (0.9, 0.95), no weight decay, gradient clipping at 1, seed 42. Not his MD/Muon
+# optimizer: its per-matrix gains need a checkpoint pretrained with them; AdamW at the v1.5 SFT learning rate (6e-5).
+# Batches: 128 conversations per step (~0.46M tokens of math traces), several whole conversations per micro-batch
+# as separate rows up to 16,384 tokens (dynamic batching; each conversation attends only to itself). Conversations
+# longer than 16,384 tokens get zero loss (NeMo-RL's sft_processor); remove them from the data beforehand.
+# rl-infra keys (removed from the job's copy): backend, nodes, job_time, chat_template, lr_warmup_fraction, min_lr.
+# The launcher sets the scheduler's lengths from the data: steps = conversations // batch x epochs.
+backend: nemo-rl-sft
+nodes: 2
+job_time: "02:00:00"
+chat_template: recipes/sft/apertus15-thinking.jinja
+lr_warmup_fraction: 0.03
+min_lr: 6.0e-6
+defaults: /opt/nemo-rl/examples/configs/sft.yaml
+
+sft:
+  max_num_epochs: 1
+  max_num_steps: 1000000
+  val_period: 0
+  val_batches: 1
+  val_global_batch_size: 64
+  val_micro_batch_size: 1
+  val_at_start: false
+  val_at_end: false
+  seed: 42
+
+checkpointing:
+  enabled: true
+  metric_name: null
+  keep_top_k: 1
+  save_period: 1000000
+  save_optimizer: false
+
+policy:
+  model_name: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v1p5/hf/8B/pretraining/longctx_256k_iter_0007000
+  tokenizer:
+    name: ${policy.model_name}
+  train_global_batch_size: 128
+  train_micro_batch_size: 1
+  max_total_sequence_length: 16384
+  precision: bfloat16
+  dtensor_cfg:
+    _v2: true
+    checkpoint:
+      save_consolidated: final
+    activation_checkpointing: true
+    tensor_parallel_size: 1
+    automodel_kwargs:
+      force_hf: true
+      attn_implementation: flash_attention_2
+  sequence_packing:
+    enabled: false
+  dynamic_batching:
+    enabled: true
+    train_mb_tokens: 16384
+  make_sequence_length_divisible_by: 64
+  max_grad_norm: 1.0
+  optimizer:
+    name: torch.optim.AdamW
+    kwargs:
+      lr: 6.0e-5
+      weight_decay: 0.0
+      betas: [0.9, 0.95]
+      eps: 1.0e-8
+      foreach: false
+      fused: false
+  scheduler:
+    - name: torch.optim.lr_scheduler.LinearLR
+      kwargs:
+        start_factor: 1.0
+        end_factor: 1.0
+        total_iters: 1
+    - name: torch.optim.lr_scheduler.CosineAnnealingLR
+      kwargs:
+        T_max: 1
+        eta_min: 6.0e-6
+    - milestones: [1]
+
+data:
+  max_input_seq_length: ${policy.max_total_sequence_length}
+  add_bos: true
+  add_eos: true
+  add_generation_prompt: false
+  shuffle: true
+  num_workers: 8
+  train:
+    dataset_name: openai_format
+    data_path: ???
+    chat_key: messages
+    tool_key: null
+  validation:
+    dataset_name: openai_format
+    data_path: ???
+    chat_key: messages
+    tool_key: null
+  default:
+    prompt_file: null
+    system_prompt_file: null
+    processor: sft_processor

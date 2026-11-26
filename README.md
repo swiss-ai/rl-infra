@@ -260,12 +260,14 @@ filesystems, `SITE=<name>`.
 
 ## Supervised fine-tuning
 
-SFT runs go through the same `run.sh`: a recipe with `backend: megatron-sft` is trained with the Apertus SFT trainer
-of the chonk-sft runs (Megatron-LM-MoE `--ap-sft`) instead of NeMo-RL. The task names the recipe and a folder of
-rendered conversations (`data.root`); the recipe holds the base checkpoint, its architecture and the training
-settings. Example: `DEBUG=1 bash run.sh experts/stem/sft/kda-5b.yaml`. Details: `backends/megatron-sft/README.md`.
+SFT runs go through the same `run.sh`; the recipe's `backend:` picks the trainer. `megatron-sft` is the Apertus SFT
+trainer of the chonk-sft runs (Megatron-LM-MoE `--ap-sft`) for Apertus 2 models, on rendered conversations
+(`data.root`, `backends/megatron-sft/README.md`). `nemo-rl-sft` is NeMo-RL's SFT (`examples/run_sft.py`) for HF
+checkpoints, on a JSONL file of conversations (`sft_data`, `backends/nemo-rl/sft/launch.sh`). Both follow the
+chonk-sft schedule (one epoch, 3 % warm-up, cosine decay to a tenth). Example:
+`DEBUG=1 SFT_DATA=<file.jsonl> bash run.sh experts/stem/sft/apertus15-8b.yaml`.
 
 | SFT recipe | Model |
 |---|---|
-| `recipes/sft/kda-5b.yaml` | KDA 5B MoE (MegaChonk architecture ablation, iteration 41,093), 16,384 tokens, 4 nodes |
-
+| `recipes/sft/apertus15-8b.yaml` | Apertus 1.5 8B base, v1.5 thinking format, AdamW 6e-5, 16,384 tokens, 2 nodes (`nemo-rl-sft`) |
+| `recipes/sft/kda-5b.yaml` | KDA 5B MoE (MegaChonk architecture ablation, iteration 41,093), MD/Muon, 16,384 tokens, 4 nodes (`megatron-sft`) |
