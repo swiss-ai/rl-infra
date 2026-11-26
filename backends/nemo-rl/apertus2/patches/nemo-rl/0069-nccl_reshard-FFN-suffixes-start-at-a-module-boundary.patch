@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Thu, 26 Nov 2026 08:43:23 +0100
+Subject: [PATCH] nccl_reshard: FFN suffixes start at a module boundary
+
+The bulk-path and TP-placement suffixes (gate_proj.weight, up_proj.weight, down_proj.weight) also matched Apertus 2 latent MoE projections, mlp.latent_down_proj and mlp.latent_up_proj, which are not TP-sharded in Megatron. With TP 1 (Chonk) that went unnoticed; with TP 4 (MegaChonk) the plan expected (4096, 2048) shards of a (4096, 8192) tensor and the first refit failed. The suffixes now start with a dot, so the latent projections take the misc path.
+minus train stage grows, so there is no cycle.
+---
+ nemo_rl/weight_sync/nccl_reshard_utils.py | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/nemo_rl/weight_sync/nccl_reshard_utils.py b/nemo_rl/weight_sync/nccl_reshard_utils.py
+index f209571c4..0e3be1bd2 100644
+--- a/nemo_rl/weight_sync/nccl_reshard_utils.py
++++ b/nemo_rl/weight_sync/nccl_reshard_utils.py
+@@ -141,9 +141,12 @@ class RefitBuilderInterface(Protocol):
+ # =========================================================================
+ 
+ # FFN column-parallel suffixes: TP shards along dim 0 (output / intermediate).
+-COLUMN_PARALLEL_SUFFIXES = ("gate_proj.weight", "up_proj.weight")
++# Each suffix starts at a module boundary ("."): Apertus 2 latent MoE projections
++# (mlp.latent_down_proj / mlp.latent_up_proj) end in the same words but are not
++# TP-sharded FFN weights; matching them planned a TP shard Megatron does not have.
++COLUMN_PARALLEL_SUFFIXES = (".gate_proj.weight", ".up_proj.weight")
+ # FFN row-parallel suffix: TP shards along dim 1 (input dimension).
+-ROW_PARALLEL_SUFFIXES = ("down_proj.weight",)
++ROW_PARALLEL_SUFFIXES = (".down_proj.weight",)
+ 
+ 
+ def get_tp_shard_dim(param_name: str) -> Optional[int]:
+@@ -169,9 +172,9 @@ def is_expert_param(param_name: str) -> bool:
+ 
+ # FFN projection weights (dense MLP + per-expert MoE) — bulk xferdtensor path.
+ FFN_PROJ_WEIGHT_SUFFIXES = (
+-    "gate_proj.weight",
+-    "up_proj.weight",
+-    "down_proj.weight",
++    ".gate_proj.weight",
++    ".up_proj.weight",
++    ".down_proj.weight",
+ )
+ # Grouped-GEMM MoE experts (e.g. Qwen3.5-VL) exported as pre-stacked 3D tensors
+ # with gate+up fused: ``experts.gate_up_proj`` [E, 2*inter, hidden] and
+-- 
+2.43.0
+
