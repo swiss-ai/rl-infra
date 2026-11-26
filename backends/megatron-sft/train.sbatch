@@ -381,7 +381,7 @@ MEGATRON_ARGS=(
 
 # Install missing container packages once per allocation, under a lock.
 install_python_deps() {
-    local pkg=$1 marker=$1/.deps_installed_moe_v1 lock=$1/.install.lockdir install="pip install --quiet" waited=0
+    local pkg=$1 marker=$1/.deps_installed_moe_v2 lock=$1/.install.lockdir install="pip install --quiet" waited=0
     mkdir -p "$pkg"
     [ -f "$marker" ] && return 0
     while ! mkdir "$lock" 2>/dev/null; do
@@ -390,7 +390,8 @@ install_python_deps() {
         sleep 5; waited=$((waited + 5))
     done
     [ -f "$marker" ] && { rmdir "$lock"; return 0; }
-    command -v uv >/dev/null 2>&1 && install="uv pip install --quiet"
+    # uv picks its own newest Python unless told: target the container interpreter (else cpython-314 wheels).
+    command -v uv >/dev/null 2>&1 && install="uv pip install --quiet --python $(command -v python3)"
     { $install --target="$pkg" wandb omegaconf \
         && { python3 -c "import emerging_optimizers" 2>/dev/null \
              || $install --no-deps --target="$pkg" 'git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.2.0'; } \
