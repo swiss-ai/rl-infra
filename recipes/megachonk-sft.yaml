@@ -98,12 +98,19 @@ policy:
       async_save: false
     env_vars:
       CUDA_DEVICE_MAX_CONNECTIONS: "1"
+      # Inductor compiles in the rank itself: a compile-worker subprocess left one rank waiting forever in
+      # fused_bias_sssglu (job 4028544, step 1), as in chonk-sftv02.yaml.
+      TORCHINDUCTOR_COMPILE_THREADS: "1"
       UCCL_EP_TRANSPORT: cxi
       UCCL_EP_DISPATCH_CONFIG: "24,40,512,32,512"
       UCCL_EP_COMBINE_CONFIG: "24,7,512,32,512"
       UCCL_EP_CPU_TIMEOUT_SECS: "480"
       NRL_REFIT_BUFFER_MEMORY_RATIO: "0.005"
       NRL_REFIT_NUM_BUFFERS: "1"
+      # Keep the CPU-offloaded optimizer state on the CPU nodes (NeMo-RL hbm_spill), as chonk-sftv02.yaml: without it
+      # the driver migrated 8-13 GB of it per GPU into HBM during the first optimizer step, outside PyTorch, and
+      # every rank ran out of GPU memory (job 4014837).
+      NRL_HBM_BIND_CPU: "1"
       NRL_NCCL_TIMEOUT_MINUTES: "60"
       # Debugging and forensics, as in chonk-sftv02.yaml.
       NRL_LOG_LEVEL: DEBUG

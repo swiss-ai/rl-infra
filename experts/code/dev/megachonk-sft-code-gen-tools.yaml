@@ -37,8 +37,11 @@ policy:
     vllm_cfg:
       max_model_len: ${policy.max_total_sequence_length}
       expose_http_server: true
+      # The Apertus 2 format encodes the prompt itself (output_format apertus2); vLLM still renders a placeholder
+      # message first and needs some template for it (job 4014839: ChatTemplateResolutionError). Pass-through, as
+      # recipes/megachonk.yaml; policy.tokenizer.chat_template stays null.
       http_server_serving_chat_kwargs:
-        chat_template: ${policy.tokenizer.chat_template}
+        chat_template: "{{ bos_token }}{% for message in messages %}{{ message['content'] }}{% endfor %}"
     vllm_kwargs:
       enable_chunked_prefill: true
 

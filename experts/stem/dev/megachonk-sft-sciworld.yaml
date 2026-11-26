@@ -11,7 +11,9 @@ frames:
   scienceworld: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-sciworld-act-high.json
 
 grpo:
-  num_prompts_per_step: 64
+  # 16 prompts x 16 episodes: at 64 x 16 the one vLLM replica (TP4 x PP4) had not finished the first batch after
+  # 4 hours (job 4015118; every turn prefills the whole episode again, the hybrid model runs without prefix caching).
+  num_prompts_per_step: 16
   max_num_steps: 30
   max_num_epochs: 1
   val_period: 10
@@ -22,7 +24,7 @@ grpo:
   max_rollout_turns: 60
 
 policy:
-  train_global_batch_size: 1024
+  train_global_batch_size: 256
 
 checkpointing:
   enabled: false
@@ -35,7 +37,7 @@ data:
   use_multiple_dataloader: true
   custom_dataloader: examples.custom_dataloader.custom_dataloader.example_custom_dataloader
   num_prompts_per_dataloader:
-    scienceworld-sciworld_act_train: 64
+    scienceworld-sciworld_act_train: 16
   train:
     - dataset_name: ResponseDataset
       data_path: ${oc.env:RL_DATA_DIR}/stem-rl/scienceworld/sciworld_act_train.jsonl
@@ -55,9 +57,9 @@ data:
     env_name: scienceworld
 
 env:
-  # One JVM per worker (about 1.3 GB), on the vLLM nodes; 64 workers for 1,024 episodes.
+  # One JVM per worker (about 1.3 GB), on the vLLM nodes; 32 workers for 256 episodes.
   scienceworld:
-    num_workers: 64
+    num_workers: 32
     placement_group_prefix: grpo_inference_cluster
     java_path: ${oc.env:RL_USER_HOME}/sciworld/jre/bin/java
     package_path: ${oc.env:RL_USER_HOME}/sciworld/pydeps
