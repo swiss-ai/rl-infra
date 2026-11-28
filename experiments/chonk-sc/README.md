@@ -19,7 +19,7 @@ i.e. vLLM DP4 per node through NVIDIA-NeMo/RL#2517) trained through
 | `run-v.sh`, `run-v-24k.sh` | run V: Terminus-2 on Kostas' verified tasks, Gym entrypoint (not SC), 24k on 20 nodes; `CTX=65536`: long context |
 | `run-agent-v.sh`, `run-agent-v.yaml`, `run-ov.yaml` | run OV: OpenCode in the pod on run V's verified tasks, SC + token capture, 24k on 20 nodes; `CTX=65536`: long context |
 | `run-pv.yaml` | run PV (`run-agent-v.sh AGENT=pi`): the pi coding agent instead of OpenCode; not run on the cluster yet |
-| `run-cv.yaml` | run CV (`run-agent-v.sh AGENT=claude-code`, Gym 0050-0056): Claude Code instead of OpenCode; probed against a stub (`../claude-code-probe/`), one-node rung, 64K smokes and a 10-step 64K run (job 1064832, trained) |
+| `run-cv.yaml` | run CV (`run-agent-v.sh AGENT=claude-code`, Gym 0050-0056): Claude Code instead of OpenCode; probed against a stub (`../claude-code-probe/`), one-node rung, 64K smokes, a 10-step run and a 20-step A/B against OpenCode |
 | `common.sh` | config composition, the long-context profile of runs V and OV, and the clone / Gym checks, shared by the scripts |
 
 Runs A and B: 3 steps, `async_rl` sampler `in_order` with lookahead 0 (synchronous), one chunk per
@@ -384,6 +384,14 @@ among valid 0.15, 0.13, 0.07, 0.26, 0.17, 0.19, 0.13, 0.45, 0.26, 0.40. Of 640 r
 where 0055 had no non-empty sibling to prefer; Gym 0056 now picks the latest empty leaf when every terminal
 candidate is empty, so the next runs should remove them. The 2 `unresolved_parent` cases are separate and still
 to be identified. Checkpointing was off, so this run validates training, not a saved model.
+The 20-step A/B at 8x8, 64K, 20 nodes (jobs 5476097 Claude Code, 5476106 OpenCode, 2026-11-27/28, 256-row
+validation split, FACET excluded, `data.shuffle=false`, both arms concurrent) finished 20/20 steps: Claude mean
+reward 0.172 and 48.9/64 valid (978 ok, 158 context_overflow, 135 agent_timeout, 9 verifier_timeout, 1
+`unresolved_parent`); OpenCode mean reward 0.168 and 56.0/64 valid (1139 ok, 23 context_overflow, 111
+agent_timeout, 7 verifier_timeout, 19 `unresolved_parent` + 19 `worker_response_missing_commit_coordinates`).
+Reward is comparable; Claude's valid rate is lower because of context overflows (158 vs 23), while OpenCode loses
+38 rollouts to capture failures (Claude: 1). Neither arm had infra/install failures. The arms ran concurrently,
+so step-time comparisons are noisy; the reward/valid comparison is the useful one.
 `run-agent-v.sh` warns when `AGENT=claude-code` runs below `CTX=65536`.
 The v0.1 model often names Claude Code's tools in lowercase (`bash`, `write`), which Claude Code rejects as unknown
 tools; v0.2 does not. The task with `timeout_sec = 120` in its `task.toml` (FACET) times out in all 8 trials.
