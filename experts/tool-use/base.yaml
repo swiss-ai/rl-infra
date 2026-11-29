@@ -4,10 +4,10 @@
 # limit and context are set here; experts/main.yaml sets the rest that every expert shares.
 #   bash run.sh tool-use        full run (W&B); DEBUG=1 for a short debug run, DRY_RUN=1 to see it first
 # A variant goes to dev/ with `defaults: ../base.yaml` and what it changes, for example the task.yaml of another mix.
-defaults: /capstor/store/cscs/swissai/infra01/datasets/tool_use_rl_apertus_v2/mixes/tool_use/v1/task.yaml
+defaults: /capstor/store/cscs/swissai/infra01/datasets/tool_use_rl_apertus_v2/mixes/tool_use/v2/task.yaml
 recipe: recipes/chonk-sftv02.yaml
 script: examples/nemo_gym/run_grpo_nemo_gym.py
-size: lite  # 8 trainer and 4 vLLM nodes
+size: cheap  # 8 trainer and 8 vLLM nodes: generating multi-turn episodes, not training, sets the pace of a step
 job_time: "12:00:00"  # the longest job of the partition normal on Alps
 # Set here, not taken from experts/main.yaml: the profiles and evals of apertus-tool-use let a turn run as long
 context: 32768
