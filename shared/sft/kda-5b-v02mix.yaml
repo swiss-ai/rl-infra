@@ -1,0 +1,12 @@
+# General SFT of the KDA 5B MoE (recipes/sft/kda-5b.yaml) on the chonk-v0.2-kda5b mix (shared/sft/mixes/), one pass at
+# 16,384 tokens on 16 nodes (GBS 64, ~21k steps, ~6 h).
+#   bash backends/megatron-sft/mix.sh shared/sft/mixes/chonk-v0.2-kda5b.yaml   build the data once
+#   DEBUG=1 bash run.sh shared/sft/kda-5b-v02mix.yaml                           debug check
+#   bash run.sh shared/sft/kda-5b-v02mix.yaml                                   full run
+recipe: recipes/sft/kda-5b.yaml
+wandb_project: apertus2-sft-kda5b
+nodes: 16
+data:
+  root: chonk-v0.2-kda5b
+  glob: "*__p[0-9]"
+  loss_mask: auto

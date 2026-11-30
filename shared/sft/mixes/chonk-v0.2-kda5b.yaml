@@ -1,0 +1,19 @@
+# SFT mix for the KDA 5B, from the chonk-sft-v0.2 data (swiss-ai/apertus-program#1321, locked 2026-11-10): code and
+# tool use reduced to the trained tokens of STEM (2 x 2,634,349,600), Lean to 1.5B, every other dataset two passes as
+# in v0.2. About 21.9B trained tokens. Build: bash backends/megatron-sft/mix.sh shared/sft/mixes/chonk-v0.2-kda5b.yaml
+name: chonk-v0.2-kda5b
+source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.2/tokenized
+split: train
+seed: 42
+datasets:
+  stem__cold_start_sft_v2: {passes: 2}
+  code__all_swe_terminal_v1: {tokens: 5268699200, passes: 1}
+  tool_use__cold_start_sft_v1: {tokens: 2634349600, passes: 2}
+  lean__part1_verified_exception_v1: {tokens: 1500000000, passes: 1}
+  chat__personafactory_sft_v1: {passes: 2}
+  medical__cold_start_sft_v1: {passes: 2}
+  instruction_following__if_sft_v2: {passes: 2}
+  instruction_following__ifgym_prefix_30k_v1: {passes: 2}
+  web_search__cold_start_sft_v1: {passes: 2}
+  factuality__cold_start_sft_v1: {passes: 2}
+  safety__safety_sft_30k_v1: {passes: 2}
