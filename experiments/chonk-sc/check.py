@@ -440,8 +440,8 @@ else:
                 f"OpenCode timeout {kw.get('opencode_timeout_sec')} < agent cap {av_cap}")
         if EXPECT == "pv":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "PiNemoGym")
-            expect("pi version (Gym 0048: settings checked against 1.5.2)", kw.get("version"), "1.5.2")
-            expect("pi install / binary (Gym 0049: Breithorn's mount)", (kw.get("pi_install"), kw.get("pi_bin")),
+            expect("pi version (Gym 0049: settings checked against 1.5.2)", kw.get("version"), "1.5.2")
+            expect("pi install / binary (Gym 0050: Breithorn's mount)", (kw.get("pi_install"), kw.get("pi_bin")),
                    ("mounted", "/opt/rl-tools/pi/1.5.2/pi/pi"))
             expect("pi_workdir unset (the task's WORKDIR, run-pv.yaml)", kw.get("pi_workdir"), None)
             expect("pi timeout (PI_TIMEOUT_SEC, default agent cap - 60)", kw.get("pi_timeout_sec"),

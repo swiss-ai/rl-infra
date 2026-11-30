@@ -1,8 +1,8 @@
-From 26d4d9b0801fbfd776b09b32f73c5172ce69ca06 Mon Sep 17 00:00:00 2001
+From ecbd4329f46add7ff90c6fa95a5095082d008dfc Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Fri, 27 Nov 2026 06:31:21 +0000
-Subject: [PATCH] feat(harbor_agent): pi from the release tree the sandbox
- platform mounts
+Subject: [PATCH 50/50] feat(harbor_agent): pi from the release tree the
+ sandbox platform mounts
 
 pi_install: mounted with pi_bin (e.g. /opt/rl-tools/pi/1.5.2/pi/pi on Breithorn, a read-only image
 volume with the release tree, so pi's package.json sits next to the executable): no archive, no

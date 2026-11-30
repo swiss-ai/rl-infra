@@ -500,6 +500,13 @@ check_gym_capture() {
     grep -q "def _create_deadline_stop" "${g}/nemo_gym/sandbox/providers/opensandbox/provider.py" 2>/dev/null \
         && ok "Gym patch 0040: total deadline for a sandbox create (create.deadline_s)" \
         || bad "Gym patch 0040 missing (_create_deadline_stop in sandbox/providers/opensandbox/provider.py)"
+    # 0048: a task limit below sandbox_provider_options.resource_requests is raised to the request (Kubernetes
+    # rejects request > limit, the pod stays Pending until POD_READY_TIMEOUT; run t2-verified-1k-20261127-135337:
+    # memory_mib 3072 vs the 2 GiB tasks). The chonk-sc runs set no resource_requests of their own and keep
+    # Gym's harbor_agent_opensandbox_training.yaml map (cpu 0.5, memory_mib 512): only a task below those changes.
+    grep -q "def _raise_limits_to_requests" "${g}/nemo_gym/sandbox/providers/opensandbox/provider.py" 2>/dev/null \
+        && ok "Gym patch 0048: a task limit below resource_requests is raised to the request" \
+        || bad "Gym patch 0048 missing (_raise_limits_to_requests in sandbox/providers/opensandbox/provider.py)"
     # 0041: infra rollouts are masked also without token capture (job 5365870: 45 verifier-pod failures would
     # have trained as reward 0)
     grep -q "harbor_mask_infra" "${g}/responses_api_agents/harbor_agent/app.py" 2>/dev/null \
@@ -568,15 +575,15 @@ check_gym_agents() {
                 || bad "Gym patch 0045 missing (POD_ARCHIVE in custom_agents/opencode_nemo_gym.py)" ;;
         pi)
             [[ -f "${ca}/pi_pod/install-pi.sh.j2" ]] && grep -q "class PiNemoGym" "${ca}/pi_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0048: PiNemoGym (uploaded release archive, capture-safe settings)" \
-                || bad "Gym patch 0048 missing (PiNemoGym, custom_agents/pi_pod/install-pi.sh.j2)"
+                && ok "Gym patch 0049: PiNemoGym (uploaded release archive, capture-safe settings)" \
+                || bad "Gym patch 0049 missing (PiNemoGym, custom_agents/pi_pod/install-pi.sh.j2)"
             # without it a pi rollout that ran into the context limit reads as ok (pi exits 0 in --mode json)
             grep -q "def pi_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
-                && ok "Gym patch 0048: failure classes from pi's events (agent/pi.txt)" \
-                || bad "Gym patch 0048 missing (pi_end_flags in harbor_agent/failure_classes.py)"
+                && ok "Gym patch 0049: failure classes from pi's events (agent/pi.txt)" \
+                || bad "Gym patch 0049 missing (pi_end_flags in harbor_agent/failure_classes.py)"
             grep -q 'pi_install' "${ca}/pi_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0049: pi from the release tree mounted into the sandbox (pi_install: mounted)" \
-                || bad "Gym patch 0049 missing (pi_install in custom_agents/pi_nemo_gym.py)" ;;
+                && ok "Gym patch 0050: pi from the release tree mounted into the sandbox (pi_install: mounted)" \
+                || bad "Gym patch 0050 missing (pi_install in custom_agents/pi_nemo_gym.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"
