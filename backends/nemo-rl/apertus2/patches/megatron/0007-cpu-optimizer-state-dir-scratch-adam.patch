@@ -102,10 +102,10 @@ index e42947e..0fc5824 100644
          The dummy step can be used to initialize the potential optimizer.state,
 diff --git a/megatron/core/optimizer/cpu_offloading/scratch_adam.py b/megatron/core/optimizer/cpu_offloading/scratch_adam.py
 new file mode 100644
-index 0000000..954cdf161
+index 0000000..567dfc960
 --- /dev/null
 +++ b/megatron/core/optimizer/cpu_offloading/scratch_adam.py
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,573 @@
 +"""AdamW whose moments (m, v) live on scratch, not in host memory: the CPU optimizer for four-node Chonk GRPO.
 +
 +Megatron's HybridDeviceOptimizer runs a torch optimizer over fp32 master copies in host memory. At 4 nodes Adam's m and v
@@ -611,7 +611,11 @@ index 0000000..954cdf161
 +        def __init__(self, params, **kwargs):
 +            super().__init__(params, **{**options, **kwargs, "state_dir": state_dir, "name": name})
 +
-+    BoundScratchAdamW.__name__ = BoundScratchAdamW.__qualname__ = f"ScratchAdamW[{name}]"
++    # Megatron checkpoints pickle the optimizer param_groups, which carry HybridDeviceOptimizer's cpu_optimizer_cls: the
++    # class must be reachable as <module>.<qualname>, so it is registered here under an identifier.
++    ident = "ScratchAdamW_" + "".join(c if c.isalnum() else "_" for c in str(name))
++    BoundScratchAdamW.__name__ = BoundScratchAdamW.__qualname__ = ident
++    globals()[ident] = BoundScratchAdamW
 +    return BoundScratchAdamW
 +
 +

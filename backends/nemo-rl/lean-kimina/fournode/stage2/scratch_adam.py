@@ -503,7 +503,11 @@ def bind(state_root, name, **options):
         def __init__(self, params, **kwargs):
             super().__init__(params, **{**options, **kwargs, "state_dir": state_dir, "name": name})
 
-    BoundScratchAdamW.__name__ = BoundScratchAdamW.__qualname__ = f"ScratchAdamW[{name}]"
+    # Megatron checkpoints pickle the optimizer param_groups, which carry HybridDeviceOptimizer's cpu_optimizer_cls: the
+    # class must be reachable as <module>.<qualname>, so it is registered here under an identifier.
+    ident = "ScratchAdamW_" + "".join(c if c.isalnum() else "_" for c in str(name))
+    BoundScratchAdamW.__name__ = BoundScratchAdamW.__qualname__ = ident
+    globals()[ident] = BoundScratchAdamW
     return BoundScratchAdamW
 
 
