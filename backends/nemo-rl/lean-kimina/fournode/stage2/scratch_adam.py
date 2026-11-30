@@ -40,7 +40,8 @@ from pathlib import Path
 
 import torch
 
-ALIGN = 4096
+# O_DIRECT offsets and lengths: Lustre rejects ones not aligned to the page size (64 KiB on Grace) with EINVAL.
+ALIGN = max(4096, mmap.PAGESIZE)
 CHECKPOINT_SUBDIR = "optimizer-scratch"
 
 
@@ -474,8 +475,12 @@ def scratch_optimizers(optimizer):
         if isinstance(o, ScratchAdamW):
             found.append(o)
             continue
-        todo.extend(getattr(o, "chained_optimizers", None) or [])
-        todo.append(getattr(o, "optimizer", None))
+        chained = getattr(o, "chained_optimizers", None)
+        if chained is not None:
+            # ChainedOptimizer.optimizer asserts a single member; with expert parallelism there are two (dense, expert).
+            todo.extend(chained)
+        else:
+            todo.append(getattr(o, "optimizer", None))
         todo.extend(getattr(o, "cpu_optimizers", None) or [])
     return found
 
