@@ -6,6 +6,8 @@ The trainer has no per-dataset weights, so the mix is made of files. For every d
     tokens.bin/.idx (and tokens.loss_weights.bin/.idx when the dataset stores loss weights);
   - `passes` (default 1): how often it is read; each pass is one prefix `<dataset>__p<k>` in the mix folder,
     linked to the same files.
+A spec-wide `scale` (default 1) multiplies every dataset's tokens (the `tokens` target, else the whole dataset):
+below 1, every dataset becomes a random subset of that share, read the same number of passes.
 Usage: mix.py <spec.yaml> <out_root> [--dry-run]; the mix is written to <out_root>/<spec name>/.
 Read the trainer folder with the glob `*__p[0-9]`.
 """
@@ -90,12 +92,14 @@ def main():
     args = ap.parse_args()
     spec = yaml.safe_load(open(args.spec))
     name, source, seed = spec["name"], spec["source"], int(spec.get("seed", 42))
+    scale = float(spec.get("scale", 1.0))
+    assert 0 < scale <= 1, f"scale must be in (0, 1], got {scale}"
     out = os.path.join(args.out_root, name)
     log = lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
     if not args.dry_run:
         os.makedirs(os.path.join(out, "subsets"), exist_ok=True)
 
-    report = {"name": name, "source": source, "seed": seed, "datasets": {}}
+    report = {"name": name, "source": source, "seed": seed, "scale": scale, "datasets": {}}
     total_trained = 0
     for ds, rule in spec["datasets"].items():
         rule = rule or {}
@@ -107,9 +111,9 @@ def main():
             wcode, wlengths = check_prefix(src + ".loss_weights")
             assert np.array_equal(lengths, wlengths), f"token and weight indices differ: {src}"
         n, tok = len(lengths), int(lengths.astype(np.int64).sum())
-        if "tokens" in rule:
-            target = int(rule["tokens"])
-            assert target < tok, f"{ds}: target {target:,} >= available {tok:,} tokens"
+        target = int(int(rule.get("tokens", tok)) * scale)
+        assert target <= tok, f"{ds}: target {target:,} > available {tok:,} tokens"
+        if target < tok:
             rng = np.random.default_rng(seed)
             perm = rng.permutation(n)
             k = int(np.searchsorted(np.cumsum(lengths[perm].astype(np.int64)), target)) + 1
@@ -136,7 +140,7 @@ def main():
                                link + ext)
         report["datasets"][ds] = {"documents": docs_used, "tokens": tok_used, "passes": passes,
                                   "trained_tokens": tok_used * passes, "loss_weights": has_weights,
-                                  "subset": "tokens" in rule}
+                                  "subset": target < tok}
         total_trained += tok_used * passes
 
     report["trained_tokens"] = total_trained
