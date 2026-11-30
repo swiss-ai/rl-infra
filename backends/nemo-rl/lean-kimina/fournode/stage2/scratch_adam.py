@@ -82,11 +82,38 @@ class ScratchAdamW(torch.optim.Optimizer):
         self.n_writers = int(writers)
         self.direct = bool(direct) and hasattr(os, "O_DIRECT")
         self.stats = []
+        # SCRATCH_ADAM_MASTER=1: the fp32 master weights live on scratch too, chunks hold [master | m | v].
+        self.master_on_scratch = self.wants_meta_master()
+        self._bpe = 12 if self.master_on_scratch else 8      # bytes per element on scratch
+        self._gpu = {}
+        self._gstage = None
         self._layout()
         self.generation = None   # generation holding the current m, v; None: m = v = 0
         self._gen_steps = None   # step count of each parameter's moments in that generation (None: never stepped)
         self._loaded = False
         self._skip_next = False
+
+    @staticmethod
+    def wants_meta_master():
+        """True when HybridDeviceOptimizer should give this optimizer meta placeholders instead of fp32 CPU copies."""
+        return os.environ.get("SCRATCH_ADAM_MASTER", "0") == "1"
+
+    def attach_gpu_params(self, cpu_to_gpu):
+        """Master on scratch: the GPU tensor each placeholder stands for (HybridDeviceOptimizer.cpu_copys_map_gpu_param).
+        step() copies the gradient chunk from it and the updated weights into it."""
+        if self.master_on_scratch:
+            self._gpu = {p: cpu_to_gpu[p] for p in self._params()}
+
+    def _grad(self, p):
+        if self.master_on_scratch:
+            gp = self._gpu[p]
+            return getattr(gp, "decoupled_grad", gp.grad)
+        return p.grad
+
+    def _grad_stage(self, n):
+        if self._gstage is None:
+            self._gstage = torch.empty(self.max_chunk, dtype=torch.float32, pin_memory=True)
+        return self._gstage[:n]
 
     # --- layout: every parameter cut into chunks, chunks spread round-robin over n_files files -------------------
 
@@ -99,18 +126,21 @@ class ScratchAdamW(torch.optim.Optimizer):
         k = 0
         for gi, group in enumerate(self.param_groups):
             for p in group["params"]:
-                if p.device.type != "cpu" or p.dtype != torch.float32:
+                devices = ("cpu", "meta") if self.master_on_scratch else ("cpu",)
+                if p.device.type not in devices or p.dtype != torch.float32:
                     raise ValueError(f"ScratchAdamW needs fp32 CPU parameters, got {p.dtype} on {p.device}")
                 n = p.numel()
                 for start in range(0, n, self.chunk_numel):
                     end = min(n, start + self.chunk_numel)
                     f = k % self.n_files
                     self.items.append((p, gi, start, end, f, offsets[f]))
-                    offsets[f] += _aligned(8 * (end - start))
+                    offsets[f] += _aligned(self._bpe * (end - start))
                     k += 1
         self.file_sizes = offsets
         self.max_chunk = max((e - s for _, _, s, e, _, _ in self.items), default=0)
         self.layout_sig = [list(p.shape) for p in self._params()] + [self.chunk_numel, self.n_files]
+        if self.master_on_scratch:
+            self.layout_sig.append("master")
 
     def _path(self, generation, f):
         return self.state_dir / f"g{generation}" / f"mv-{f:03d}.bin"
@@ -207,9 +237,9 @@ class ScratchAdamW(torch.optim.Optimizer):
             for p, s in zip(self._params(), self._gen_steps):
                 self.state[p].setdefault("step", torch.tensor(float(s or 0.0)))
             return loss
-        if all(it[0].grad is None for it in self.items):
+        if all(self._grad(it[0]) is None for it in self.items):
             return loss
-        self._check_steps({id(p) for p in self._params() if p.grad is not None})
+        self._check_steps({id(p) for p in self._params() if self._grad(p) is not None})
         # every chunk passes through: one without a gradient is carried into the new generation unchanged
         work = self.items
         t0 = time.perf_counter()
@@ -220,11 +250,11 @@ class ScratchAdamW(torch.optim.Optimizer):
         # step counts advance once per parameter (as torch does), before its first chunk is updated
         stepped = {}
         for p, *_ in work:
-            if p.grad is not None and id(p) not in stepped:
+            if self._grad(p) is not None and id(p) not in stepped:
                 stepped[id(p)] = p
                 st = self.state[p]
                 st["step"] = st.get("step", torch.tensor(0.0)) + 1
-        buf_bytes = _aligned(8 * self.max_chunk)
+        buf_bytes = _aligned(self._bpe * self.max_chunk)
         free = queue.Queue()
         for _ in range(min(self.n_buffers, len(work))):
             free.put(mmap.mmap(-1, buf_bytes))
@@ -252,7 +282,7 @@ class ScratchAdamW(torch.optim.Optimizer):
                     continue
                 try:
                     _, _, s, e, f, off = work[k]
-                    nb = _aligned(8 * (e - s))
+                    nb = _aligned(self._bpe * (e - s))
                     if old is None:
                         buf[:nb] = bytes(nb)                      # first step: m = v = 0
                     else:
@@ -270,7 +300,7 @@ class ScratchAdamW(torch.optim.Optimizer):
                 k, buf = item
                 try:
                     _, _, s, e, f, off = work[k]
-                    self._io(write_fds[f], buf, _aligned(8 * (e - s)), off, True)
+                    self._io(write_fds[f], buf, _aligned(self._bpe * (e - s)), off, True)
                 except Exception as error:  # noqa: BLE001
                     errors.append(error)
                 free.put(buf)
@@ -293,9 +323,21 @@ class ScratchAdamW(torch.optim.Optimizer):
                 loaded[k] = None
                 c0 = time.perf_counter()
                 n = e - s
-                if p.grad is not None:
+                if self.master_on_scratch:
+                    gp = self._gpu[p].view(-1)
+                    st = torch.frombuffer(buf, dtype=torch.float32, count=3 * n)
+                    master, m, v = st[:n], st[n:2 * n], st[2 * n:]
+                    if old is None:
+                        master.copy_(gp[s:e])        # first step: the master starts as the GPU weights
+                    grad = self._grad(p)
+                    if grad is not None:
+                        g = self._grad_stage(n)
+                        g.copy_(grad.view(-1)[s:e])
+                        self._update(self.param_groups[gi], p, master, g, m, v)
+                        gp[s:e].copy_(master)
+                elif p.grad is not None:
                     mv = torch.frombuffer(buf, dtype=torch.float32, count=2 * n)
-                    self._update(self.param_groups[gi], p, s, e, mv[:n], mv[n:])
+                    self._update(self.param_groups[gi], p, p.view(-1)[s:e], p.grad.view(-1)[s:e], mv[:n], mv[n:])
                 compute += time.perf_counter() - c0
                 to_write.put((k, buf))
         except Exception as error:  # noqa: BLE001 - e.g. opening a file failed
@@ -324,8 +366,8 @@ class ScratchAdamW(torch.optim.Optimizer):
         self._gen_steps = self._state_steps()
         _write_json_atomic(self.state_dir / "manifest.json", self._manifest(new, self._gen_steps))
         seconds = time.perf_counter() - t0
-        moved = sum(16 * (e - s) for _, _, s, e, _, _ in work) if old is not None else sum(8 * (e - s) for _, _, s, e, _, _ in work)
-        self.stats.append({"seconds": seconds, "compute_seconds": compute, "params": sum(e - s for q, _, s, e, _, _ in work if q.grad is not None),
+        moved = sum((2 if old is not None else 1) * self._bpe * (e - s) for _, _, s, e, _, _ in work)
+        self.stats.append({"seconds": seconds, "compute_seconds": compute, "params": sum(e - s for q, _, s, e, _, _ in work if self._grad(q) is not None),
                            "io_GBps": moved / seconds / 1e9})
         self._log_stats(self.stats[-1])
         return loss
@@ -342,12 +384,11 @@ class ScratchAdamW(torch.optim.Optimizer):
         except OSError:
             pass
 
-    def _update(self, group, p, s, e, m, v):
-        """torch's AdamW on one chunk: the fused CPU kernel, or _single_tensor_adamw's operations in its order."""
+    def _update(self, group, p, param, grad, m, v):
+        """torch's AdamW on one chunk (param, grad, m, v: that chunk's fp32 CPU tensors; p: the parameter, for its step
+        count): the fused CPU kernel, or _single_tensor_adamw's operations in its order."""
         beta1, beta2 = group["betas"]
         lr, wd, eps = group["lr"], group["weight_decay"], group["eps"]
-        param = p.view(-1)[s:e]
-        grad = p.grad.view(-1)[s:e]
         if group.get("fused"):
             torch._fused_adamw_([param], [grad], [m], [v], [], [self.state[p]["step"]], amsgrad=False, lr=lr,
                                 beta1=beta1, beta2=beta2, weight_decay=wd, eps=eps, maximize=False,
@@ -429,7 +470,8 @@ class ScratchAdamW(torch.optim.Optimizer):
         v = torch.zeros(p.numel())
         if self.generation is None:
             return m.view_as(p), v.view_as(p)
-        buf = mmap.mmap(-1, _aligned(8 * self.max_chunk))
+        buf = mmap.mmap(-1, _aligned(self._bpe * self.max_chunk))
+        k0 = 1 if self.master_on_scratch else 0      # [master |] m | v
         fds = {}
         try:
             for q, _, s, e, f, off in self.items:
@@ -437,10 +479,11 @@ class ScratchAdamW(torch.optim.Optimizer):
                     continue
                 if f not in fds:
                     fds[f] = self._open(self._path(self.generation, f), False)
-                self._io(fds[f], buf, _aligned(8 * (e - s)), off, False)
-                mv = torch.frombuffer(buf, dtype=torch.float32, count=2 * (e - s))
-                m[s:e] = mv[: e - s]
-                v[s:e] = mv[e - s:]
+                n = e - s
+                self._io(fds[f], buf, _aligned(self._bpe * n), off, False)
+                mv = torch.frombuffer(buf, dtype=torch.float32, count=(2 + k0) * n)
+                m[s:e] = mv[k0 * n:(k0 + 1) * n]
+                v[s:e] = mv[(k0 + 1) * n:(k0 + 2) * n]
         finally:
             for fd in fds.values():
                 os.close(fd)
