@@ -127,6 +127,6 @@ label) before starting the next run.
   classes are not in TensorBoard on this path (they are on run V's path).
 - **OpenCode and chisel**: Breithorn mounts them read-only into every sandbox (`/opt/rl-tools/<name>/<version>/`,
   since 2026-11-27); the runs use them (Gym 0047) and upload nothing; the trial logs show each binary's `--version`.
-  Not yet run on the cluster.
-- Gym runs at a pinned commit plus 47 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
+  Run on the cluster: job 1070032 (run OV smoke at 32K, 2026-11-30), 31/31 started pods used both mounts.
+- Gym runs at a pinned commit plus 48 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
   their way upstream into swiss-ai/nemo-gym.

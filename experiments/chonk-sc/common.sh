@@ -495,6 +495,13 @@ check_gym_capture() {
     grep -q "def _create_deadline_stop" "${g}/nemo_gym/sandbox/providers/opensandbox/provider.py" 2>/dev/null \
         && ok "Gym patch 0040: total deadline for a sandbox create (create.deadline_s)" \
         || bad "Gym patch 0040 missing (_create_deadline_stop in sandbox/providers/opensandbox/provider.py)"
+    # 0048: a task limit below sandbox_provider_options.resource_requests is raised to the request (Kubernetes
+    # rejects request > limit, the pod stays Pending until POD_READY_TIMEOUT; run t2-verified-1k-20261127-135337:
+    # memory_mib 3072 vs the 2 GiB tasks). The chonk-sc runs set no resource_requests of their own and keep
+    # Gym's harbor_agent_opensandbox_training.yaml map (cpu 0.5, memory_mib 512): only a task below those changes.
+    grep -q "def _raise_limits_to_requests" "${g}/nemo_gym/sandbox/providers/opensandbox/provider.py" 2>/dev/null \
+        && ok "Gym patch 0048: a task limit below resource_requests is raised to the request" \
+        || bad "Gym patch 0048 missing (_raise_limits_to_requests in sandbox/providers/opensandbox/provider.py)"
     # 0041: infra rollouts are masked also without token capture (job 5365870: 45 verifier-pod failures would
     # have trained as reward 0)
     grep -q "harbor_mask_infra" "${g}/responses_api_agents/harbor_agent/app.py" 2>/dev/null \

@@ -27,7 +27,7 @@ Without our launchers, the Gym tree is: `git checkout <GYM_COMMIT>`, then `git a
 | Feature | Patches | Config keys |
 |---|---|---|
 | Rubric judge, code-gen (other recipes) | 0001-0005 | |
-| OpenSandbox provider: API key file, registry credentials file and host, total create deadline | 0006-0010, 0013, 0031, 0040 | `sandbox.opensandbox.connection.api_key_file`, `sandbox_provider_options.image_auth_file` / `image_auth_registry`, `create.deadline_s` |
+| OpenSandbox provider: API key file, registry credentials file and host, total create deadline, a task limit below the request raised to the request | 0006-0010, 0013, 0031, 0040, 0048 | `sandbox.opensandbox.connection.api_key_file`, `sandbox_provider_options.image_auth_file` / `image_auth_registry`, `create.deadline_s`, `sandbox_provider_options.resource_requests` |
 | harbor_agent on Harbor 0.25.0 (separate verifier pods, job options, exec user, preflight), local task by name, build timeout multiplier | 0011, 0012, 0032-0034, 0038, 0039 | `harbor_environment_build_timeout_multiplier` |
 | Token capture for in-sandbox agents (per-rollout URL, fingerprints, stream replay) | 0014, 0021-0025, 0030 | `harbor_model_base_url` |
 | OpenCode adapter | 0015, 0026-0029, 0044, 0045 | `harbor_agent_kwargs.opencode_*` |
