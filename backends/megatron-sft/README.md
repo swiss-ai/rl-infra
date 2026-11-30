@@ -28,6 +28,8 @@ Settings can be replaced for one launch from the environment: `BASE_CKPT_DIR`, `
 `SEQ_LEN`, `MBS`, `GBS`, `TP`, `PP`, `EP`, `CP`, `EPOCHS`, `LR`, `MLR`, `GAINS_LR`, `MIN_LR`, `ROUTER_LR`,
 `LR_WARMUP_FRACTION`, `QB_EMA`, `SAVE_INTERVAL`, `SFT_DATA_ROOT`, `SFT_DATA_GLOB`, `LOSS_MASK`, and the launcher's
 own dials (`VALID_PCT`, `EXIT_ITERS`, `LR_DECAY_ITERS`, `NO_SAVE`, `SEED`, `AUTO_REQUEUE`, `TOTAL_ITERS`).
+`SFT_EXTRA_ARGS` (space-separated Megatron flags, appended last) carries settings of a site or of one launch, such
+as a different `--attention-backend`.
 
 A new model is a recipe: its architecture flags come from the base checkpoint's saved arguments (`common.pt`, or
 `modelopt_run_config.yaml` next to it), not from newer pretraining launch configs. Runs write under `SFT_OUT`

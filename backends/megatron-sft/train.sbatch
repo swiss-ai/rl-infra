@@ -380,6 +380,9 @@ MEGATRON_ARGS=(
     "${DATA_ARGS[@]}"
     "${RUN_ARGS[@]}"
 )
+# Extra Megatron flags of the site or the launch (SFT_EXTRA_ARGS, space-separated), last so that they win.
+read -r -a SFT_EXTRA <<< "${SFT_EXTRA_ARGS:-}"
+MEGATRON_ARGS+=(${SFT_EXTRA[@]+"${SFT_EXTRA[@]}"})
 
 # Install missing container packages once per allocation, under a lock.
 install_python_deps() {

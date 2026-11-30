@@ -90,6 +90,7 @@ fi
 export RUN EXP_NAME="sft/${RUN}" WORK_DIR="${SFT_OUT}" CACHE_DIR="${SFT_OUT}/cache"
 export CKPT_DIR="${CKPT_DIR:-${SFT_OUT}/ckpts/${RUN}}"
 export MEGATRON_LM_DIR="${MEGATRON_SFT_DIR}" CONTAINER_ENV="${SFT_EDF}" TOKENIZER_MODEL FLA_VERSION FLA_GATE_URL
+export SFT_EXTRA_ARGS="${SFT_EXTRA_ARGS:-}"
 CONF="${SFT_OUT}/configs/${RUN}"; mkdir -p "${CONF}" "${SFT_OUT}/logs"
 cp "${TASK}" "${CONF}/task.yaml"; cp "${RECIPE_FILE}" "${CONF}/recipe.yaml"
 yq r "${RECIPE_FILE}" 'model_args[*]' > "${CONF}/model_args.txt"
