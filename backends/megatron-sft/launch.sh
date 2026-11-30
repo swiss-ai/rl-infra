@@ -1,7 +1,7 @@
 #!/bin/bash
 # Submit a Megatron SFT run: called by run.sh when the task's recipe says `backend: megatron-sft`.
 #   bash run.sh <task.yaml>              full run (W&B required)
-#   DEBUG=1 bash run.sh <task.yaml>      debug partition: at most 4 nodes, 22 minutes, 10 steps, no checkpoints
+#   DEBUG=1 bash run.sh <task.yaml>      the site's debug partition (Clariden: at most 4 nodes, 22 minutes), 10 steps, no checkpoints
 #   DRY_RUN=1 bash run.sh <task.yaml>    prints the job settings and the Megatron arguments; no setup, no job
 # The task names the recipe (`recipe:`) and the data (`data.root`, a folder of rendered Apertus 2 conversations,
 # <glob>.bin/.idx as sft-data-apertus2 writes them, or a relative name: a mix built by mix.sh under ${SFT_OUT}/data;
@@ -77,8 +77,10 @@ fi
 PARTITION="${PARTITION:-${DEFAULT_PARTITION}}"
 if [[ "${DEBUG}" == 1 ]]; then
     [[ "${RUN}" == *-DEBUG ]] || RUN="${RUN}-DEBUG"
-    PARTITION=debug; JOB_TIME=00:22:00; (( NODES <= 4 )) || NODES=4
-    export NO_SAVE=1 EXIT_ITERS="${EXIT_ITERS:-10}" EXIT_DURATION_MINS="${EXIT_DURATION_MINS:-15}"
+    PARTITION="${DEBUG_PARTITION:-debug}"; JOB_TIME="${DEBUG_JOB_TIME:-00:22:00}"
+    (( NODES <= ${DEBUG_MAX_NODES:-4} )) || NODES="${DEBUG_MAX_NODES:-4}"
+    IFS=: read -r h m _ <<< "${JOB_TIME}"   # stop training 7 minutes before the limit
+    export NO_SAVE=1 EXIT_ITERS="${EXIT_ITERS:-10}" EXIT_DURATION_MINS="${EXIT_DURATION_MINS:-$(( 10#${h} * 60 + 10#${m} - 7 ))}"
 else
     [[ -n "${WANDB_PROJECT}" ]] || { echo "ERROR: a full run must log to W&B: set wandb_project in the task or WANDB_PROJECT (or DEBUG=1)" >&2; exit 1; }
     [[ -r "${WANDB_KEY_FILE}" ]] || { echo "ERROR: W&B key file ${WANDB_KEY_FILE} not readable (set WANDB_KEY_FILE)" >&2; exit 1; }

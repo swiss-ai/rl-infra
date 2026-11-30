@@ -32,6 +32,15 @@ own dials (`VALID_PCT`, `EXIT_ITERS`, `LR_DECAY_ITERS`, `NO_SAVE`, `SEED`, `AUTO
 as a different `--attention-backend`.
 
 A new model is a recipe: its architecture flags come from the base checkpoint's saved arguments (`common.pt`, or
-`modelopt_run_config.yaml` next to it), not from newer pretraining launch configs. Runs write under `SFT_OUT`
+`modelopt_run_config.yaml` next to it), not from newer pretraining launch configs. The recipe's `model_args` come
+last in the Megatron arguments and can replace a launcher default (`recipes/sft/chonk.yaml`: `--recompute-modules`).
+Runs write under `SFT_OUT`
 (`$SCRATCH/megatron-sft`): `configs/<run>/` (frozen task, recipe and flags), `logs/`, `ckpts/<run>/`, `runs/`
 (TensorBoard, W&B) and `cache/` (dataset indices, Python packages, Triton caches).
+
+## Sites
+
+`DEBUG=1` uses the site's debug settings: `DEBUG_PARTITION`, `DEBUG_MAX_NODES` and `DEBUG_JOB_TIME` (default: `debug`,
+4 nodes, 22 minutes, as on Clariden). A recipe larger than the debug partition is checked with them set, for Chonk
+(16 nodes) on Clariden:
+`DEBUG=1 DEBUG_PARTITION=highprio DEBUG_MAX_NODES=16 DEBUG_JOB_TIME=00:45:00 SBATCH_EXTRA=--qos=highprio2`.

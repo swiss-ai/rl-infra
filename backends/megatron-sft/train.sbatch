@@ -365,7 +365,6 @@ fi
 
 MEGATRON_ARGS=(
     "${TRANSFORMER_ENGINE_ARGS[@]}"
-    "${MODEL_ARGS[@]}"
     "${SEQUENCE_ARGS[@]}"
     "${SFT_ARGS[@]}"
     "${TRAINING_ARGS[@]}"
@@ -379,6 +378,8 @@ MEGATRON_ARGS=(
     "${TOKENIZER_ARGS[@]}"
     "${DATA_ARGS[@]}"
     "${RUN_ARGS[@]}"
+    # The recipe's flags (architecture, and any launcher default it replaces, e.g. --recompute-modules), last.
+    "${MODEL_ARGS[@]}"
 )
 # Extra Megatron flags of the site or the launch (SFT_EXTRA_ARGS, space-separated), last so that they win.
 read -r -a SFT_EXTRA <<< "${SFT_EXTRA_ARGS:-}"
