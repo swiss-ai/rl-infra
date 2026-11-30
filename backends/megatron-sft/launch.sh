@@ -4,7 +4,8 @@
 #   DEBUG=1 bash run.sh <task.yaml>      debug partition: at most 4 nodes, 22 minutes, 10 steps, no checkpoints
 #   DRY_RUN=1 bash run.sh <task.yaml>    prints the job settings and the Megatron arguments; no setup, no job
 # The task names the recipe (`recipe:`) and the data (`data.root`, a folder of rendered Apertus 2 conversations,
-# <glob>.bin/.idx as sft-data-apertus2 writes them; `data.glob`, default tokens). The recipe holds the model (base
+# <glob>.bin/.idx as sft-data-apertus2 writes them, or a relative name: a mix built by mix.sh under ${SFT_OUT}/data;
+# `data.glob`, default tokens). The recipe holds the model (base
 # checkpoint and its architecture flags) and the training settings; a key in the task replaces the recipe's.
 # Every setting can be replaced for one launch by its variable in the environment (table at the end), e.g.
 # GBS=32 LR=3e-4 bash run.sh <task>. RUN names the run; the same RUN again resumes it from its checkpoint.
@@ -62,6 +63,8 @@ SFT_DATA_GLOB data.glob
 LOSS_MASK data.loss_mask
 EOF
 [[ -n "${SFT_DATA_ROOT}" && "${SFT_DATA_ROOT}" != "???" ]] || { echo "ERROR: the task gives no data.root (a folder of <glob>.bin/.idx)" >&2; exit 1; }
+[[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"   # a relative data.root is a mix under SFT_OUT/data (mix.sh)
+export SFT_DATA_ROOT
 SITE_WANDB_PROJECT="${WANDB_PROJECT-}"
 WANDB_PROJECT="${LAUNCH_WANDB_PROJECT:-$(key wandb_project)}"; WANDB_PROJECT="${WANDB_PROJECT:-${SITE_WANDB_PROJECT}}"
 export WANDB_PROJECT WANDB_ENTITY="${WANDB_ENTITY:-apertus}" WANDB_KEY_FILE
