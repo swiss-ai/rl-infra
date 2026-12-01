@@ -322,7 +322,7 @@ else
 fi
 DATA_ARGS+=(
     --data-cache-path "$DATASET_CACHE_DIR"
-    --num-workers 1
+    --num-workers "${NUM_WORKERS:-1}"          # NUM_WORKERS: data-loader processes per rank
 )
 
 RUN_ARGS=(--load "$CKPT_DIR" --exit-on-missing-checkpoint)
@@ -331,6 +331,8 @@ RUN_ARGS+=(
     --ckpt-format torch_dist
     --ckpt-fully-parallel-load          # each rank reads only its own shards on load
 )
+# TIMING_LOG_LEVEL=1|2: per-step timers (batch-generator, forward-backward, optimizer), min/max over ranks.
+[ -z "${TIMING_LOG_LEVEL:-}" ] || RUN_ARGS+=(--timing-log-level "$TIMING_LOG_LEVEL" --timing-log-option minmax)
 if [ -n "$EXIT_ITERS" ]; then
     [ "$AUTO_REQUEUE" = 0 ] || { echo "ERROR: EXIT_ITERS ends the run early; do not combine it with AUTO_REQUEUE=1"; exit 1; }
     RUN_ARGS+=(--exit-interval "$EXIT_ITERS")
