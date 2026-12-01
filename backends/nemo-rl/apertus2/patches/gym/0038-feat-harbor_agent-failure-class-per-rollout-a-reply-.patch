@@ -1,7 +1,7 @@
-From 77c1538c027570906052fd41b37485d85131aee4 Mon Sep 17 00:00:00 2001
+From 58c3a40357e30f79d01ae9dec678debf974a4623 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 16 Nov 2026 08:36:12 +0000
-Subject: [PATCH 37/37] feat(harbor_agent): failure class per rollout; a reply
+Subject: [PATCH 38/51] feat(harbor_agent): failure class per rollout; a reply
  cut by the context ends the episode
 
 Every /run response now says why the rollout ended: failure_class (ok,

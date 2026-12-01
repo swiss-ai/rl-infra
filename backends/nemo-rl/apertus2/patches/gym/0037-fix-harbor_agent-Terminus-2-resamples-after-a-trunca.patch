@@ -1,7 +1,7 @@
-From 96dadd91af7f0f0971056ce152adbfadad493ab8 Mon Sep 17 00:00:00 2001
+From 39ff54a7e6bbe4c7c247c9a5cc648d05b73c8ecb Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Sun, 15 Nov 2026 13:38:45 +0000
-Subject: [PATCH 36/36] fix(harbor_agent): Terminus-2 resamples after a
+Subject: [PATCH 37/51] fix(harbor_agent): Terminus-2 resamples after a
  truncated reply, keeping the observation
 
 On a reply that hits max_tokens with nothing salvageable, Harbor 0.25's

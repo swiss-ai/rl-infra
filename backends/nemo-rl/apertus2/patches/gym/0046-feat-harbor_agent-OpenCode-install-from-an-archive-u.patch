@@ -1,7 +1,7 @@
-From b40c2385ca5f84895a1ad5ac75e95b23f98fba62 Mon Sep 17 00:00:00 2001
+From 370a6458028d19a2364b6c9c53b713a63ba9c6e7 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 23 Nov 2026 06:57:56 +0000
-Subject: [PATCH 45/45] feat(harbor_agent): OpenCode install from an archive
+Subject: [PATCH 46/51] feat(harbor_agent): OpenCode install from an archive
  uploaded by the adapter
 
 opencode_install: upload takes the release archive from opencode_archive_dir/<version>/<asset>

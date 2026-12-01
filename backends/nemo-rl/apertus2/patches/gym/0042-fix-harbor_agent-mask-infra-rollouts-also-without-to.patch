@@ -1,7 +1,7 @@
-From 832faab97116514852198469195076434fdc3512 Mon Sep 17 00:00:00 2001
+From 9d5eb53bd62cc8ceeb4eea5aa3da6075845d8152 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 16 Nov 2026 15:03:23 +0000
-Subject: [PATCH 41/42] fix(harbor_agent): mask infra rollouts also without
+Subject: [PATCH 42/51] fix(harbor_agent): mask infra rollouts also without
  token capture
 
 Without training-token capture _should_mask masked a rollout only when

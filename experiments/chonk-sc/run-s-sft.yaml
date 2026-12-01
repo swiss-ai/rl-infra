@@ -82,7 +82,7 @@ env:
               # swe_lego_v05_1 is no longer public (pull 401 since about 2026-10-29, job 5317993): a robot
               # account's `name:password` file (run-s.sh: RL_REGISTRY_CRED_FILE, default ~/.rl_registry_cred),
               # read by Gym patch 0013 at create time, so the password is not in this config (NeMo-RL prints
-              # and saves it in full). image_auth_registry (Gym patch 0031): only images from there get it,
+              # and saves it in full). image_auth_registry (Gym patch 0032): only images from there get it,
               # not Docker Hub (micro tasks).
               image_auth_file: ${oc.env:RL_REGISTRY_CRED_FILE}
               image_auth_registry: rl-registry.swissai.svc.cscs.ch

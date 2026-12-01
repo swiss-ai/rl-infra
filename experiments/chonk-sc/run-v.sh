@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run V: smoke test of Kostas' verified Harbor tasks on Alps (../../envs/harbor-verified-sft.yaml). It covers
 # what the micro runs cannot: verifier pods of their own ([verifier] environment_mode = "separate", Gym patches
-# 0011-0012) and task images pulled from rl-registry with the credentials file (0013, 0031). Terminus-2, Gym
+# 0011-0012) and task images pulled from rl-registry with the credentials file (0013, 0032). Terminus-2, Gym
 # entrypoint through ../../run.sh as in experiments/runs.md "SFT, Harbor verified tasks" (HANGANG job 1254979),
 # not the Single Controller. One step of 8 x 8 trials, no validation, no checkpoint.
 #   bash experiments/chonk-sc/run-v.sh [overrides...]        DRY_RUN=1 shows the job without submitting it

@@ -10,7 +10,7 @@
 # - Time: Harbor's agent cap is 1800 s (the tasks allow 3000 s); OpenCode is ended at 1740 s so its exit status
 #   and opencode.txt are recorded and the verifier runs (as run-s-swe-lego.yaml). OPENCODE_TIMEOUT_SEC overrides;
 #   at long context (CTX > 24576) run-agent-v.sh sets it to AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
-# - Install: the binary Breithorn mounts into every sandbox (../harbor-capture-sc/opencode-sc.yaml, Gym 0047): nothing
+# - Install: the binary Breithorn mounts into every sandbox (../harbor-capture-sc/opencode-sc.yaml, Gym 0048): nothing
 #   is uploaded or copied into the pod's memory.
 env:
   nemo_gym:

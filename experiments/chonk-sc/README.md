@@ -217,7 +217,7 @@ Research report `2026-11-05-sft-checkpoint-for-harbor-runs.md` (workspace), sect
 OpenCode 1.17.11 runs inside each pod and calls the model through the per-pod tunnel, as in
 `../harbor-capture-sc` (R2 job 5314745 on Qwen3-4B); run-s.sh adds `opencode-sc.yaml`, `tunnel-sc.yaml`
 and `run-s-opencode.yaml` (Gym model-call capture: every request and response body under
-`$HARBOR_ROOT/model-calls/<run>`). Needs Gym patches 0016-0017 and 0023-0029 (setup-gym.sh) and chisel
+`$HARBOR_ROOT/model-calls/<run>`). Needs Gym patches 0016-0017 and 0022-0030 (setup-gym.sh) and chisel
 (fetched to `CHISEL_DIR` on first use). Check B (job 5315873) encoded OpenCode's first request in the
 Apertus 2 format: 5587 tokens, so ~10.8k of 16384 remain for the trajectory.
 
@@ -243,7 +243,7 @@ FAIL_TO_PASS + PASS_TO_PASS tests), instead of the micro tasks. `run-s-swe-lego.
 **Pull credentials.** The image project `swe_lego_v05_1` is no longer public: since about 2026-10-29, every
 anonymous pull gets a 401 (job 5317993: all pods Pending). run-s.sh therefore needs `RL_REGISTRY_CRED_FILE`
 (default `~/.rl_registry_cred`), a Harbor robot account with pull access as a single `name:password` line, chmod 600.
-Gym patch 0013 (`image_auth_file`) reads that file when it creates a sandbox, and 0031 (`image_auth_registry`) sends the credentials only to `rl-registry.swissai.svc.cscs.ch`.
+Gym patch 0013 (`image_auth_file`) reads that file when it creates a sandbox, and 0032 (`image_auth_registry`) sends the credentials only to `rl-registry.swissai.svc.cscs.ch`.
 So the password is neither in the config nor in the logs, and never goes to Docker Hub.
 Check the account first: `bash experiments/osb-reach/registry_check.sh`. Its line `4. C ... manifest with token -> HTTP 200`
 means the account can pull. The token request returns 200 even for wrong credentials.
@@ -277,7 +277,7 @@ has no counterpart here). Config: task copy + `run-b-harbor-sc.yaml` `run-s-sft.
 `agent_v_overlays`), plus the launcher's overrides (`agent_v_args`). OpenCode runs in the task image's WORKDIR
 (`opencode_workdir` unset: the repository lives in `/testbed`, `/workspace/<repo>`, `/app/<repo>`, `/home/<repo>`, ...
 depending on the task), ended at 1740 s under Harbor's 1800 s cap. OpenCode and chisel come from the read-only mounts
-Breithorn puts into every sandbox (`/opt/rl-tools/<name>/<version>/`, Gym 0047): nothing is uploaded, setup only checks
+Breithorn puts into every sandbox (`/opt/rl-tools/<name>/<version>/`, Gym 0048): nothing is uploaded, setup only checks
 that they are there and logs their `--version`. The chisel client on the node is `$CHISEL_DIR`'s linux arm64 binary. Harbor trial dirs and the model-call capture:
 `$SCRATCH/harbor-jobs/<run>/` (`model-calls/`). Another in-pod agent is one more `AGENT` value (`common.sh`
 `agent_v_tag`, `agent_v_overlays`, `check_gym_agents`; its `run-<tag>.yaml`; `check.py`).
@@ -300,8 +300,8 @@ HTTP 400 context-length answers in `model-calls/`; OpenCode exit 124 (1740 s); r
 
 Run OV with the [pi coding agent](https://github.com/earendil-works/pi) (v1.5.2) instead of OpenCode: same tasks,
 layout, tunnel, token capture and long-context profile; config `../harbor-capture-sc/pi-sc.yaml` and `run-pv.yaml`
-in place of `opencode-sc.yaml` and `run-ov.yaml`. Gym patch 0049 (`PiNemoGym`): pi runs from the release tree Breithorn
-mounts into every sandbox (`/opt/rl-tools/pi/1.5.2/pi/pi`, Gym 0050; setup logs its `--version`). pi runs with compaction, retries,
+in place of `opencode-sc.yaml` and `run-ov.yaml`. Gym patch 0050 (`PiNemoGym`): pi runs from the release tree Breithorn
+mounts into every sandbox (`/opt/rl-tools/pi/1.5.2/pi/pi`, Gym 0051; setup logs its `--version`). pi runs with compaction, retries,
 timeouts, extensions, MCP and skills off and only `read`, `bash`, `edit`, `write`; `max_turns` is a pi extension that
 blocks the tool calls of the last allowed turn; the failure classes read pi's events in `agent/pi.txt` (in
 `--mode json` pi exits 0 also after an error). pi is ended at `PI_TIMEOUT_SEC` (1740 s; at long context
@@ -337,7 +337,7 @@ nothing changes; above it the defaults are:
 | `AGENT_CAP` | 1800 | 3000 | `harbor_agent_max_timeout`; OV: OpenCode `AGENT_CAP - 60` (2940), rollout/stall timeout `+4800` / `+5100` (7800/8100) |
 | `TTL` | 3600 | 4800 | `harbor_environment_kwargs.sandbox_ttl_s` |
 | `MASK_AGENT_TIMEOUT` | 0 | 1 | `harbor_mask_agent_timeout` (rule ii; on run V's Gym entrypoint NeMo-RL 0057 keeps masked rows out of the group baseline) |
-| `MASK_OVERFLOW` | 0 | 1 | `harbor_mask_context_overflow` (rule i, Gym 0043); `check_gym_capture` requires Gym 0043 when 1 |
+| `MASK_OVERFLOW` | 0 | 1 | `harbor_mask_context_overflow` (rule i, Gym 0044); `check_gym_capture` requires Gym 0044 when 1 |
 | `HANG_DUMP_AFTER_S` / `HANG_KILL_AFTER_S` | 900 / 2700 | 3600 / 14400 (from 65536) | hang watchdog (exported; reaching the job on Alps UNVERIFIED) |
 | `STEPS` / `JOB_TIME` | 20 (V), 10 (OV) / 08:00:00 | 10 / 12:00:00; `SMOKE=1`: 1 step, 4 x 8, 03:00:00 | Daint's time limit for `normal`: UNVERIFIED |
 

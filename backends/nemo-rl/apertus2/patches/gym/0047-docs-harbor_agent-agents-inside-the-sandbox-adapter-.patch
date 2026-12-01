@@ -1,7 +1,7 @@
-From f6cce371f8b2933fd9c7b6c375dc21645fb8651f Mon Sep 17 00:00:00 2001
+From f90c0150de34115664dbe2fb0773f3e54b473628 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 23 Nov 2026 12:49:22 +0000
-Subject: [PATCH 46/46] docs(harbor_agent): agents inside the sandbox: adapter,
+Subject: [PATCH 47/51] docs(harbor_agent): agents inside the sandbox: adapter,
  model tunnel, token capture
 
 How to run OpenCode or mini-swe-agent inside the task sandbox for training: the adapter, a model

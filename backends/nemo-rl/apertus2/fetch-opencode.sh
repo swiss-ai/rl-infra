@@ -1,7 +1,7 @@
 #!/bin/bash
 # Fetch the OpenCode release archive (github.com/anomalyco/opencode, MIT) into OPENCODE_DIR once per run, checked
 # against the release's published sha256 (pinned here). Run on a login node (needs internet); idempotent. Gym
-# patch 0045 (opencode_install: upload) uploads it from there into every sandbox, so the sandboxes need no
+# patch 0046 (opencode_install: upload) uploads it from there into every sandbox, so the sandboxes need no
 # internet and no python3/curl/wget (job 5427428: 8 of 640 trials failed setup on an image without them).
 #   OPENCODE_DIR=$SCRATCH/opencode bash backends/nemo-rl/apertus2/fetch-opencode.sh
 # Leaves OPENCODE_DIR/<version>/<asset>, the layout harbor_agent_kwargs.opencode_archive_dir expects.

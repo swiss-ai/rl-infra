@@ -5,9 +5,9 @@
 # Env:
 #   AGENT                  terminus (default), mini (mini-swe-agent in the sandbox, implies TUNNEL=1; Gym
 #                          patch 0018, mini-sc.yaml) or opencode (OpenCode in the sandbox, implies TUNNEL=1;
-#                          Gym patches 0024+0029, opencode-sc.yaml)
+#                          Gym patches 0023+0030, opencode-sc.yaml)
 #   MSWEA_VERSION          mini only: li-boxuan/mini-swe-agent git ref (default: the commit pinned in mini-sc.yaml)
-#   OPENCODE_VERSION       opencode only: default 1.17.11 (the version whose keys 0026 was checked against)
+#   OPENCODE_VERSION       opencode only: default 1.17.11 (the version whose keys 0027 was checked against)
 #   OPENCODE_TIMEOUT_SEC   opencode only: OpenCode's own time limit, below the agent timeout (default 870)
 #   OPENCODE_DEBUG         opencode only: true = OpenCode debug logs in agent/opencode.txt (default false)
 #   TUNNEL                 1: per-sandbox reverse tunnel sandbox 127.0.0.1:8000 -> policy_model (Gym patch
@@ -47,12 +47,12 @@ case "${AGENT}" in
     opencode)
         grep -q opencode_workdir \
             "${GYM_DIR}/responses_api_agents/harbor_agent/custom_agents/opencode_nemo_gym.py" 2>/dev/null || {
-            echo "ERROR: AGENT=opencode needs Gym patches 0026-0029 (OpenCode adapter) in ${GYM_DIR}; re-run setup-gym.sh as above" >&2
+            echo "ERROR: AGENT=opencode needs Gym patches 0027-0030 (OpenCode adapter) in ${GYM_DIR}; re-run setup-gym.sh as above" >&2
             exit 1
         }
-        # OpenCode always streams: without 0024 every call gets 422 under token capture
+        # OpenCode always streams: without 0023 every call gets 422 under token capture
         grep -q "def _stream_served_response" "${GYM_DIR}/nemo_gym/base_responses_api_model.py" 2>/dev/null || {
-            echo "ERROR: AGENT=opencode needs Gym patches 0023-0024 (streaming under capture) in ${GYM_DIR}; re-run setup-gym.sh as above" >&2
+            echo "ERROR: AGENT=opencode needs Gym patches 0022-0023 (streaming under capture) in ${GYM_DIR}; re-run setup-gym.sh as above" >&2
             exit 1
         }
         # the agent calls the model from inside the sandbox: only through the tunnel

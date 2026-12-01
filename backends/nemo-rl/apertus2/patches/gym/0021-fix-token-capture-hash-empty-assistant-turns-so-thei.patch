@@ -1,7 +1,7 @@
 From 0528db5e08b3286f565149a3186b03ba48c7c038 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 4 Nov 2026 14:36:57 +0000
-Subject: [PATCH 21/31] fix(token-capture): hash empty assistant turns so their
+Subject: [PATCH 21/51] fix(token-capture): hash empty assistant turns so their
  calls stay resolvable
 
 assistant_fingerprint hashed only the content parts and tool calls of

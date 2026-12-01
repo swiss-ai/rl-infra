@@ -1,10 +1,8 @@
-From 12e23a16faa00c7bc2695e5b33f10a121e8d05c4 Mon Sep 17 00:00:00 2001
+From 2438802560907c7c95904bf647ce90db072eb67d Mon Sep 17 00:00:00 2001
 From: Pranav Prashant Thombre <pthombre@nvidia.com>
 Date: Wed, 16 Sep 2026 23:33:48 +0000
-Subject: [PATCH 24/31] Support buffered SSE with external token staging
+Subject: [PATCH 23/51] Support buffered SSE with external token staging
  (#3382)
-
-## What does this PR do?
 
 Capture-prefixed requests with `stream: true` returned HTTP 422 when
 external token staging was enabled. Allow Chat Completions, Responses,
@@ -24,8 +22,6 @@ on/off, worker request enforcement, response IDs, internal-field
 stripping, token reconstruction, and two-call reasoning/tool
 continuations.
 
-## Validation
-
 - 826 relevant Gym tests passed, including all 27 new integration cases,
 the capture and streaming suites, and the vLLM and compaction adapter
 suites.
@@ -35,8 +31,6 @@ committed calls, answer `4`, reward `1.0`, and reconstruction of 234
 tokens including 27 training tokens with finite logprobs.
 - Full `pre-commit run --all-files` passed.
 - Fern check passed with zero errors and one warning.
-
-## Checklist
 
 - [x] I have read the [contributing
 guidelines](https://docs.nvidia.com/nemo/gym/latest/contribute/development-setup).
@@ -408,19 +402,19 @@ index d58f2a5ef..615b3996e 100644
      yield _sse_event(
          {"type": "response.created", "response": {**response_json, "status": "in_progress", "output": []}}
 diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
-index dd7e200e7..75c1942e7 100644
+index e29937e94..1ddcffab1 100644
 --- a/nemo_gym/token_id_capture/fingerprint.py
 +++ b/nemo_gym/token_id_capture/fingerprint.py
-@@ -42,7 +42,7 @@ import orjson
+@@ -41,7 +41,7 @@ import orjson
  
  # Increment when fingerprint canonicalization or hash layout changes.
  # Resolvers ignore entries stamped with a different version.
--FINGERPRINT_VERSION = 3
-+FINGERPRINT_VERSION = 4
+-FINGERPRINT_VERSION = 2
++FINGERPRINT_VERSION = 3
  
  _FINGERPRINT_DOMAIN = b"nemo-gym-lineage"
  _CONTEXT_DOMAIN = b"nemo-gym-lineage-context"
-@@ -230,10 +230,15 @@ def _tools_of(message: dict) -> list[tuple[str, str, str]]:
+@@ -203,10 +203,15 @@ def _tools_of(message: dict) -> list[tuple[str, str, str]]:
      tools: list[tuple[str, str, str]] = []
      # A Responses item is the tool call.
      if message.get("type") == "function_call":

@@ -50,7 +50,7 @@ SFT_EDF_NAME="${SFT_EDF_NAME:-nemo-rl-apertus2-sft}"
 #   TTL        4800 s sandbox_ttl_s (agent cap + create deadline 1200 + margin)
 #   MASK_AGENT_TIMEOUT  1: harbor_mask_agent_timeout (rule (ii)); NeMo-RL 0057 keeps masked rows out of the group
 #              baseline on the Gym entrypoint (run V)
-#   MASK_OVERFLOW  1: harbor_mask_context_overflow (rule (i)), a key of Gym 0043 (check_gym_capture requires 0043)
+#   MASK_OVERFLOW  1: harbor_mask_context_overflow (rule (i)), a key of Gym 0044 (check_gym_capture requires 0044)
 #   HANG_DUMP_AFTER_S / HANG_KILL_AFTER_S  3600 / 14400 from 65536 on (backends/nemo-rl/hang_watch.sh: 900 / 2700)
 # Every knob can be set at any CTX; empty = the task file's value. JOB_TIME, STEPS, PROMPTS per launcher.
 LONG_CTX_KNOBS="CTX LONG_CTX SFT_CKPT THINKING CP KCP CAP NCCL_MIN MAX_NEW MAX_TURNS AGENT_CAP TTL MASK_AGENT_TIMEOUT MASK_OVERFLOW"
@@ -63,9 +63,9 @@ long_ctx_defaults() {
         LONG_CTX=1
         : "${SFT_CKPT:=v0.2}" "${THINKING:=high}" "${CP:=$(( CTX / 8192 ))}" "${CAP:=0.74}" "${MAX_NEW:=16384}"
         : "${MAX_TURNS:=100}" "${AGENT_CAP:=3000}" "${TTL:=4800}" "${MASK_AGENT_TIMEOUT:=1}"
-        # Rule (i), user 2026-11-17: a rollout that hits the context limit is masked whole (Gym 0043,
-        # harbor_mask_context_overflow). Gym's config is extra="allow", so without 0043 the key would be taken silently
-        # and mask nothing: check_gym_capture requires 0043 when this is 1.
+        # Rule (i), user 2026-11-17: a rollout that hits the context limit is masked whole (Gym 0044,
+        # harbor_mask_context_overflow). Gym's config is extra="allow", so without 0044 the key would be taken silently
+        # and mask nothing: check_gym_capture requires 0044 when this is 1.
         : "${MASK_OVERFLOW:=1}"
         if (( CTX >= 65536 )); then
             : "${NCCL_MIN:=60}" "${HANG_DUMP_AFTER_S:=3600}" "${HANG_KILL_AFTER_S:=14400}"
@@ -431,8 +431,8 @@ check_nemo_rl_clone() {
 # Gym patch 0014 (harbor_agent hands the agent the rollout-prefixed model URL, base_url_for_run;
 # without it capture records nothing and every row is rejected, job 5236016) and 0015
 # (_should_mask: under capture empty output is not masked, failed trials still are). Same marker
-# as ../harbor-capture-sc/run.sh; 0022 (capture ignores think-wrapped reasoning, needed by run S); and
-# 0024 (streaming under capture, needed by OpenCode).
+# as ../harbor-capture-sc/run.sh; 0026 (capture ignores think-wrapped reasoning, needed by run S); and
+# 0023 (streaming under capture, needed by OpenCode).
 # Returns the number of failures.
 check_gym_capture() {
     local g="${NEMO_RL_DIR}/3rdparty/Gym-workspace/Gym" fails=0 stamp
@@ -453,85 +453,94 @@ check_gym_capture() {
         || bad "Gym patch 0015 missing (_should_mask in harbor_agent/app.py)"
     [[ -d "${g}/nemo_gym/token_id_capture" ]] && ok "nemo_gym/token_id_capture present" \
         || bad "nemo_gym/token_id_capture missing from the Gym checkout"
-    # 0022: without it every rollout whose model reasons is rejected unresolved_parent (job 5302914)
+    # 0025 (upstream #4014): a call whose tool arguments the harness rewrote finds its parent by the tool-call ids;
+    # without it pi's echo of unparseable arguments as {} poisons the rest of the rollout (job 1073825: 9 of 32).
+    # 0026 strips the think blocks in that key too (Apertus 2 replies carry them, harnesses may drop them).
+    grep -q "def tool_call_turn_fingerprint" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
+        && ok "Gym patch 0025: capture parent by tool-call ids when a harness rewrites tool arguments (#4014)" \
+        || bad "Gym patch 0025 missing (tool_call_turn_fingerprint in token_id_capture/fingerprint.py)"
+    grep -qF '_strip_leading_reasoning(_content_of(item.get("content")))' "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
+        && ok "Gym patch 0026: the tool-call fallback key ignores think-wrapped reasoning too" \
+        || bad "Gym patch 0026 is the old version (no _strip_leading_reasoning in tool_call_turn_fingerprint)"
+    # 0026: without it every rollout whose model reasons is rejected unresolved_parent (job 5302914)
     grep -q "def _strip_leading_reasoning" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
-        && ok "Gym patch 0022: capture fingerprints ignore think-wrapped reasoning" \
-        || bad "Gym patch 0022 missing (_strip_leading_reasoning in token_id_capture/fingerprint.py)"
-    # 0030: without it a tool call with unparseable arguments (OpenCode echoes it as `invalid`) poisons the
+        && ok "Gym patch 0026: capture fingerprints ignore think-wrapped reasoning" \
+        || bad "Gym patch 0026 missing (_strip_leading_reasoning in token_id_capture/fingerprint.py)"
+    # 0031: without it a tool call with unparseable arguments (OpenCode echoes it as `invalid`) poisons the
     # rest of the rollout (job 5316800)
     grep -q "def _repaired_tool_name" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
-        && ok "Gym patch 0030: capture lineage survives a tool call with unparseable arguments" \
-        || bad "Gym patch 0030 missing (_repaired_tool_name in token_id_capture/fingerprint.py)"
-    # 0032: Harbor 0.25's Job.create preflight accepts the OpenCode/mini adapters' own kwargs; without it no
+        && ok "Gym patch 0031: capture lineage survives a tool call with unparseable arguments" \
+        || bad "Gym patch 0031 missing (_repaired_tool_name in token_id_capture/fingerprint.py)"
+    # 0033: Harbor 0.25's Job.create preflight accepts the OpenCode/mini adapters' own kwargs; without it no
     # trial runs and every rollout is empty (job 5329860)
     grep -q "def kwargs_for_harbor_options" "${g}/responses_api_agents/harbor_agent/custom_agents/installed_compat.py" 2>/dev/null \
-        && ok "Gym patch 0032: Harbor 0.25 preflight accepts our agents' kwargs" \
-        || bad "Gym patch 0032 missing (kwargs_for_harbor_options in harbor_agent/custom_agents/installed_compat.py)"
-    # 0033: OpenCode/mini drop the Terminus-2 kwargs of Gym's training yaml (Harbor 0.25 rejects them, job 5330618)
+        && ok "Gym patch 0033: Harbor 0.25 preflight accepts our agents' kwargs" \
+        || bad "Gym patch 0033 missing (kwargs_for_harbor_options in harbor_agent/custom_agents/installed_compat.py)"
+    # 0034: OpenCode/mini drop the Terminus-2 kwargs of Gym's training yaml (Harbor 0.25 rejects them, job 5330618)
     grep -q '"nemo_model_server_timeout_sec",' "${g}/responses_api_agents/harbor_agent/custom_agents/installed_compat.py" 2>/dev/null \
-        && ok "Gym patch 0033: OpenCode/mini drop the training yaml's Terminus-2 kwargs" \
-        || bad "Gym patch 0033 missing (nemo_model_server_timeout_sec in SHARED_AGENT_KWARGS, custom_agents/installed_compat.py)"
-    # 0035: Terminus-2 ends the episode after max_consecutive_truncations replies in a row that hit max_tokens
+        && ok "Gym patch 0034: OpenCode/mini drop the training yaml's Terminus-2 kwargs" \
+        || bad "Gym patch 0034 missing (nemo_model_server_timeout_sec in SHARED_AGENT_KWARGS, custom_agents/installed_compat.py)"
+    # 0036: Terminus-2 ends the episode after max_consecutive_truncations replies in a row that hit max_tokens
     # (it looped 320x, jobs 5350472/5355345); envs/harbor-verified-sft.yaml sets it, which Harbor 0.25 rejects
     # without the patch (no trial runs)
     grep -q "class TruncationLoopError" "${g}/responses_api_agents/harbor_agent/custom_agents/terminus_2_nemo_gym.py" 2>/dev/null \
-        && ok "Gym patch 0035: Terminus-2 stops after max_consecutive_truncations" \
-        || bad "Gym patch 0035 missing (TruncationLoopError in harbor_agent/custom_agents/terminus_2_nemo_gym.py)"
-    # 0036: after such a reply Terminus-2 asks again with the same prompt; its own re-ask dropped the observation of
+        && ok "Gym patch 0036: Terminus-2 stops after max_consecutive_truncations" \
+        || bad "Gym patch 0036 missing (TruncationLoopError in harbor_agent/custom_agents/terminus_2_nemo_gym.py)"
+    # 0037: after such a reply Terminus-2 asks again with the same prompt; its own re-ask dropped the observation of
     # the commands that did run (job 5356101); envs/harbor-verified-sft.yaml sets truncation_retry, which Harbor 0.25
     # rejects without the patch (no trial runs)
     grep -q "def _take_back_truncated_exchange" "${g}/responses_api_agents/harbor_agent/custom_agents/terminus_2_nemo_gym.py" 2>/dev/null \
-        && ok "Gym patch 0036: Terminus-2 resamples after a truncated reply" \
-        || bad "Gym patch 0036 missing (_take_back_truncated_exchange in harbor_agent/custom_agents/terminus_2_nemo_gym.py)"
-    # 0037: failure class per rollout (train/harbor_agent/failure_<class>/mean) and a reply cut by the context ends
+        && ok "Gym patch 0037: Terminus-2 resamples after a truncated reply" \
+        || bad "Gym patch 0037 missing (_take_back_truncated_exchange in harbor_agent/custom_agents/terminus_2_nemo_gym.py)"
+    # 0038: failure class per rollout (train/harbor_agent/failure_<class>/mean) and a reply cut by the context ends
     # the episode as an overflow; envs/harbor-verified-sft.yaml sets context_limit_truncation, which Harbor 0.25
     # rejects without the patch (no trial runs)
     grep -q "def classify_rollout" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
-        && ok "Gym patch 0037: failure classes per rollout, context-limit truncation ends the episode" \
-        || bad "Gym patch 0037 missing (classify_rollout in harbor_agent/failure_classes.py)"
-    # 0038, 0039 (Kostas, from main's 0014/0015): a local task is named directly (no dataset scan per trial);
+        && ok "Gym patch 0038: failure classes per rollout, context-limit truncation ends the episode" \
+        || bad "Gym patch 0038 missing (classify_rollout in harbor_agent/failure_classes.py)"
+    # 0039, 0040 (Kostas, from main's 0014/0015): a local task is named directly (no dataset scan per trial);
     # harbor_environment_build_timeout_multiplier, which envs/harbor-verified-sft.yaml sets
     grep -q "harbor_environment_build_timeout_multiplier" "${g}/responses_api_agents/harbor_agent/app.py" 2>/dev/null \
-        && ok "Gym patches 0038/0039: local task named directly, environment build timeout multiplier" \
-        || bad "Gym patch 0039 missing (harbor_environment_build_timeout_multiplier in harbor_agent/app.py)"
-    # 0040: create.deadline_s, a total deadline for a sandbox create (job 5365870: 10 retries x 600 s pod-ready
+        && ok "Gym patches 0039/0040: local task named directly, environment build timeout multiplier" \
+        || bad "Gym patch 0040 missing (harbor_environment_build_timeout_multiplier in harbor_agent/app.py)"
+    # 0041: create.deadline_s, a total deadline for a sandbox create (job 5365870: 10 retries x 600 s pod-ready
     # wait held one create ~6900 s); envs/harbor-verified-sft.yaml sets it, which the provider rejects without
     # the patch (unexpected keyword)
     grep -q "def _create_deadline_stop" "${g}/nemo_gym/sandbox/providers/opensandbox/provider.py" 2>/dev/null \
-        && ok "Gym patch 0040: total deadline for a sandbox create (create.deadline_s)" \
-        || bad "Gym patch 0040 missing (_create_deadline_stop in sandbox/providers/opensandbox/provider.py)"
-    # 0048: a task limit below sandbox_provider_options.resource_requests is raised to the request (Kubernetes
+        && ok "Gym patch 0041: total deadline for a sandbox create (create.deadline_s)" \
+        || bad "Gym patch 0041 missing (_create_deadline_stop in sandbox/providers/opensandbox/provider.py)"
+    # 0049: a task limit below sandbox_provider_options.resource_requests is raised to the request (Kubernetes
     # rejects request > limit, the pod stays Pending until POD_READY_TIMEOUT; run t2-verified-1k-20261127-135337:
     # memory_mib 3072 vs the 2 GiB tasks). The chonk-sc runs set no resource_requests of their own and keep
     # Gym's harbor_agent_opensandbox_training.yaml map (cpu 0.5, memory_mib 512): only a task below those changes.
     grep -q "def _raise_limits_to_requests" "${g}/nemo_gym/sandbox/providers/opensandbox/provider.py" 2>/dev/null \
-        && ok "Gym patch 0048: a task limit below resource_requests is raised to the request" \
-        || bad "Gym patch 0048 missing (_raise_limits_to_requests in sandbox/providers/opensandbox/provider.py)"
-    # 0041: infra rollouts are masked also without token capture (job 5365870: 45 verifier-pod failures would
+        && ok "Gym patch 0049: a task limit below resource_requests is raised to the request" \
+        || bad "Gym patch 0049 missing (_raise_limits_to_requests in sandbox/providers/opensandbox/provider.py)"
+    # 0042: infra rollouts are masked also without token capture (job 5365870: 45 verifier-pod failures would
     # have trained as reward 0)
     grep -q "harbor_mask_infra" "${g}/responses_api_agents/harbor_agent/app.py" 2>/dev/null \
-        && ok "Gym patch 0041: infra rollouts masked (harbor_mask_infra)" \
-        || bad "Gym patch 0041 missing (harbor_mask_infra in harbor_agent/app.py)"
-    # 0042: a length reply is cut by the context only within max(256, 1%) of the limit (job 5365870: 22+ of 73
+        && ok "Gym patch 0042: infra rollouts masked (harbor_mask_infra)" \
+        || bad "Gym patch 0042 missing (harbor_mask_infra in harbor_agent/app.py)"
+    # 0043: a length reply is cut by the context only within max(256, 1%) of the limit (job 5365870: 22+ of 73
     # "cuts" had room left); "prompt does not fit" only for a rejected first prompt
     grep -q "def context_cut_margin" "${g}/responses_api_agents/harbor_agent/custom_agents/llms/nemo_gym_llm.py" 2>/dev/null \
-        && ok "Gym patch 0042: context cut only near the context limit" \
-        || bad "Gym patch 0042 missing (context_cut_margin in harbor_agent/custom_agents/llms/nemo_gym_llm.py)"
-    # 0043: harbor_mask_context_overflow (rule (i)); required when the launchers set it (MASK_OVERFLOW=1): without the
+        && ok "Gym patch 0043: context cut only near the context limit" \
+        || bad "Gym patch 0043 missing (context_cut_margin in harbor_agent/custom_agents/llms/nemo_gym_llm.py)"
+    # 0044: harbor_mask_context_overflow (rule (i)); required when the launchers set it (MASK_OVERFLOW=1): without the
     # patch Gym's config takes the key silently (extra="allow") and masks nothing
     if [[ "${MASK_OVERFLOW:-0}" == 1 ]]; then
         grep -q "harbor_mask_context_overflow" "${app}" 2>/dev/null \
-            && ok "Gym patch 0043: context_overflow rollouts masked (harbor_mask_context_overflow)" \
-            || bad "Gym patch 0043 missing (harbor_mask_context_overflow in harbor_agent/app.py), but MASK_OVERFLOW=1 sets it"
+            && ok "Gym patch 0044: context_overflow rollouts masked (harbor_mask_context_overflow)" \
+            || bad "Gym patch 0044 missing (harbor_mask_context_overflow in harbor_agent/app.py), but MASK_OVERFLOW=1 sets it"
     fi
-    # 0031: image_auth (from image_auth_file, Kostas' 0013) only for one registry, not Docker Hub
+    # 0032: image_auth (from image_auth_file, Kostas' 0013) only for one registry, not Docker Hub
     grep -q "def _image_registry" "${g}/nemo_gym/sandbox/providers/opensandbox/provider.py" 2>/dev/null \
-        && ok "Gym patch 0031: image_auth_registry" \
-        || bad "Gym patch 0031 missing (_image_registry in sandbox/providers/opensandbox/provider.py)"
-    # 0024: streaming clients (OpenCode) under worker-owned capture; without it they get 422
+        && ok "Gym patch 0032: image_auth_registry" \
+        || bad "Gym patch 0032 missing (_image_registry in sandbox/providers/opensandbox/provider.py)"
+    # 0023: streaming clients (OpenCode) under worker-owned capture; without it they get 422
     grep -q "def _stream_served_response" "${g}/nemo_gym/base_responses_api_model.py" 2>/dev/null \
-        && ok "Gym patch 0024: streaming requests are replayed as SSE under capture" \
-        || bad "Gym patch 0024 missing (_stream_served_response in nemo_gym/base_responses_api_model.py)"
+        && ok "Gym patch 0023: streaming requests are replayed as SSE under capture" \
+        || bad "Gym patch 0023 missing (_stream_served_response in nemo_gym/base_responses_api_model.py)"
     for f in nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
              responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml; do
         [[ -f "${g}/${f}" ]] && ok "${f} present" || bad "${f} missing (OpenSandbox commits, setup-gym.sh)"
@@ -552,38 +561,38 @@ check_gym_agents() {
     grep -q server_start_script "${g}/responses_api_agents/harbor_agent/custom_envs/nemo_gym_sandbox/model_tunnel.py" 2>/dev/null \
         && ok "Gym patches 0016/0017: per-pod model tunnel (chisel), server started through exec" \
         || bad "Gym patches 0016/0017 missing (server_start_script in custom_envs/nemo_gym_sandbox/model_tunnel.py)"
-    # 0047: tunnel-sc.yaml / opencode-sc.yaml use the binaries Breithorn mounts into every sandbox (/opt/rl-tools)
+    # 0048: tunnel-sc.yaml / opencode-sc.yaml use the binaries Breithorn mounts into every sandbox (/opt/rl-tools)
     grep -q POD_INSTALL_METHODS "${g}/responses_api_agents/harbor_agent/custom_envs/nemo_gym_sandbox/model_tunnel.py" 2>/dev/null \
         && grep -q "def check_mounted_binary" "${ca}/installed_compat.py" 2>/dev/null \
-        && ok "Gym patch 0047: chisel and the agent from the binaries mounted into the sandbox (/opt/rl-tools)" \
-        || bad "Gym patch 0047 missing (pod_install in model_tunnel.py, check_mounted_binary in installed_compat.py)"
+        && ok "Gym patch 0048: chisel and the agent from the binaries mounted into the sandbox (/opt/rl-tools)" \
+        || bad "Gym patch 0048 missing (pod_install in model_tunnel.py, check_mounted_binary in installed_compat.py)"
     case "$1" in
         opencode)
             [[ -f "${ca}/opencode_pod/install-opencode-binary.sh.j2" ]] && grep -q "class OpenCodeNemoGym" "${ca}/opencode_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0026: OpenCodeNemoGym with the pinned binary install" \
-                || bad "Gym patch 0026 missing (OpenCodeNemoGym, opencode_pod/install-opencode-binary.sh.j2)"
+                && ok "Gym patch 0027: OpenCodeNemoGym with the pinned binary install" \
+                || bad "Gym patch 0027 missing (OpenCodeNemoGym, opencode_pod/install-opencode-binary.sh.j2)"
             grep -q opencode_workdir "${ca}/opencode_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0029: opencode_workdir (unset: the task's WORKDIR)" \
-                || bad "Gym patch 0029 missing (opencode_workdir in custom_agents/opencode_nemo_gym.py)"
-            # 0044 (job 5425513: 64 of 640 trials failed the install on images with python3 < 3.8)
+                && ok "Gym patch 0030: opencode_workdir (unset: the task's WORKDIR)" \
+                || bad "Gym patch 0030 missing (opencode_workdir in custom_agents/opencode_nemo_gym.py)"
+            # 0045 (job 5425513: 64 of 640 trials failed the install on images with python3 < 3.8)
             grep -q download_wget "${ca}/opencode_pod/install-opencode-binary.sh.j2" 2>/dev/null \
-                && ok "Gym patch 0044: OpenCode install with any python3, curl or wget; setup failures are infra" \
-                || bad "Gym patch 0044 missing (download_wget in opencode_pod/install-opencode-binary.sh.j2)"
-            # 0045: opencode_install: upload (not used by our overlays since 0047; other clusters)
+                && ok "Gym patch 0045: OpenCode install with any python3, curl or wget; setup failures are infra" \
+                || bad "Gym patch 0045 missing (download_wget in opencode_pod/install-opencode-binary.sh.j2)"
+            # 0046: opencode_install: upload (not used by our overlays since 0048; other clusters)
             grep -q POD_ARCHIVE "${ca}/opencode_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0045: OpenCode archive uploaded by the adapter (opencode_install: upload)" \
-                || bad "Gym patch 0045 missing (POD_ARCHIVE in custom_agents/opencode_nemo_gym.py)" ;;
+                && ok "Gym patch 0046: OpenCode archive uploaded by the adapter (opencode_install: upload)" \
+                || bad "Gym patch 0046 missing (POD_ARCHIVE in custom_agents/opencode_nemo_gym.py)" ;;
         pi)
             [[ -f "${ca}/pi_pod/install-pi.sh.j2" ]] && grep -q "class PiNemoGym" "${ca}/pi_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0049: PiNemoGym (uploaded release archive, capture-safe settings)" \
-                || bad "Gym patch 0049 missing (PiNemoGym, custom_agents/pi_pod/install-pi.sh.j2)"
+                && ok "Gym patch 0050: PiNemoGym (uploaded release archive, capture-safe settings)" \
+                || bad "Gym patch 0050 missing (PiNemoGym, custom_agents/pi_pod/install-pi.sh.j2)"
             # without it a pi rollout that ran into the context limit reads as ok (pi exits 0 in --mode json)
             grep -q "def pi_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
-                && ok "Gym patch 0049: failure classes from pi's events (agent/pi.txt)" \
-                || bad "Gym patch 0049 missing (pi_end_flags in harbor_agent/failure_classes.py)"
+                && ok "Gym patch 0050: failure classes from pi's events (agent/pi.txt)" \
+                || bad "Gym patch 0050 missing (pi_end_flags in harbor_agent/failure_classes.py)"
             grep -q 'pi_install' "${ca}/pi_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0050: pi from the release tree mounted into the sandbox (pi_install: mounted)" \
-                || bad "Gym patch 0050 missing (pi_install in custom_agents/pi_nemo_gym.py)" ;;
+                && ok "Gym patch 0051: pi from the release tree mounted into the sandbox (pi_install: mounted)" \
+                || bad "Gym patch 0051 missing (pi_install in custom_agents/pi_nemo_gym.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"

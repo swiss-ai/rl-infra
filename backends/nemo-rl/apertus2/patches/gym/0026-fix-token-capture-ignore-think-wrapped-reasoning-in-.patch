@@ -1,7 +1,7 @@
-From e9c4fe79a11b49618ffd5c7e6cd8c78040e597cc Mon Sep 17 00:00:00 2001
+From 03a469fc0c309896df4999cdcca072b2f1ef2771 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 9 Nov 2026 09:19:12 +0000
-Subject: [PATCH 22/31] fix(token-capture): ignore think-wrapped reasoning in
+Subject: [PATCH 26/51] fix(token-capture): ignore think-wrapped reasoning in
  assistant fingerprints
 
 With uses_reasoning_parser: true the vLLM model server folds the parsed
@@ -34,7 +34,7 @@ the harness sent them (stamp_continuation, FileLineageStore._record and
 _resolve_row digest request_items, never the served reply), so a harness
 that echoes consistently passes it with or without reasoning.
 
-FINGERPRINT_VERSION goes to 3: fingerprints of histories with a
+FINGERPRINT_VERSION goes to 4 (3 after #3382): fingerprints of histories with a
 think-wrapped assistant turn change, so rows stamped by an older server
 are ignored. No existing golden vector changes; new vectors pin a
 think-wrapped reply (equal to the plain vector) and a reasoning-only
@@ -53,16 +53,21 @@ the think block echoed. 4 rollouts could not be reconstructed.
 Tests: test_token_capture_think_reasoning.py (33 cases, 23 fail without
 the fix), golden vectors.
 
+The fallback key of #4014 (tool_call_turn_fingerprint) strips the leading
+think blocks the same way: a harness that drops the reasoning and rewrites a
+tool call's arguments (pi echoes arguments that failed to parse as "{}")
+resolves through the tool-call turn instead of matching neither key.
+
 Signed-off-by: Philip Mueller <claude@philipmueller.ch>
 ---
- nemo_gym/token_id_capture/fingerprint.py      |  31 +-
+ nemo_gym/token_id_capture/fingerprint.py      |  35 +-
  .../test_token_capture_golden_vectors.py      |  20 ++
- .../test_token_capture_think_reasoning.py     | 273 ++++++++++++++++++
- 3 files changed, 322 insertions(+), 2 deletions(-)
+ .../test_token_capture_think_reasoning.py     | 308 ++++++++++++++++++
+ 3 files changed, 360 insertions(+), 3 deletions(-)
  create mode 100644 tests/unit_tests/test_token_capture_think_reasoning.py
 
 diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
-index e29937e94..dd7e200e7 100644
+index 2faf973e6..aab23b315 100644
 --- a/nemo_gym/token_id_capture/fingerprint.py
 +++ b/nemo_gym/token_id_capture/fingerprint.py
 @@ -34,6 +34,7 @@ from __future__ import annotations
@@ -77,8 +82,8 @@ index e29937e94..dd7e200e7 100644
  
  # Increment when fingerprint canonicalization or hash layout changes.
  # Resolvers ignore entries stamped with a different version.
--FINGERPRINT_VERSION = 2
-+FINGERPRINT_VERSION = 3
+-FINGERPRINT_VERSION = 3
++FINGERPRINT_VERSION = 4
  
  _FINGERPRINT_DOMAIN = b"nemo-gym-lineage"
  _CONTEXT_DOMAIN = b"nemo-gym-lineage-context"
@@ -135,6 +140,24 @@ index e29937e94..dd7e200e7 100644
  def _tools_of(message: dict) -> list[tuple[str, str, str]]:
      """Return tool calls as ``(id, name, canonical arguments)`` tuples.
  
+@@ -297,6 +324,8 @@ def tool_call_turn_fingerprint(items: list[dict]) -> str:
+     fields as the strict fingerprint. Empty assistant items remain accounted for.
+     This fallback key supplements the versioned content fingerprint and the
+     request-context digest in both in-memory and durable lineage indexes.
++    Leading think blocks are stripped from the text as in ``assistant_fingerprint``,
++    so a harness that drops the reasoning and rewrites arguments still resolves.
+     """
+     hasher = hashlib.sha256(b"nemo-gym-tool-call-turn")
+     seen_ids: set[str] = set()
+@@ -305,7 +334,7 @@ def tool_call_turn_fingerprint(items: list[dict]) -> str:
+             raise ValueError(f"request item is not an object: {type(item).__name__}")
+         if not _is_assistant_authored(item):
+             continue
+-        content = _content_of(item.get("content"))
++        content = _strip_leading_reasoning(_content_of(item.get("content")))
+         tools = _tools_of(item)
+         if not content and not tools:
+             _update_field(hasher, b"\x05", "empty-assistant")
 diff --git a/tests/unit_tests/test_token_capture_golden_vectors.py b/tests/unit_tests/test_token_capture_golden_vectors.py
 index 49e8c522b..6831d7e9e 100644
 --- a/tests/unit_tests/test_token_capture_golden_vectors.py
@@ -175,10 +198,10 @@ index 49e8c522b..6831d7e9e 100644
          assert conversation_digest(vector["input"]) == vector["expected"], name
 diff --git a/tests/unit_tests/test_token_capture_think_reasoning.py b/tests/unit_tests/test_token_capture_think_reasoning.py
 new file mode 100644
-index 000000000..52542df4d
+index 000000000..344ea54b0
 --- /dev/null
 +++ b/tests/unit_tests/test_token_capture_think_reasoning.py
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,308 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -212,7 +235,11 @@ index 000000000..52542df4d
 +
 +import pytest
 +
-+from nemo_gym.token_id_capture.fingerprint import assistant_fingerprint, conversation_digest
++from nemo_gym.token_id_capture.fingerprint import (
++    assistant_fingerprint,
++    conversation_digest,
++    tool_call_turn_fingerprint,
++)
 +from nemo_gym.token_id_capture.lineage import FileLineageStore, InMemoryLineageStore
 +from nemo_gym.token_id_capture.records import ParentResolutionStatus
 +from nemo_gym.token_id_capture.staging.records import RolloutManifest
@@ -241,6 +268,9 @@ index 000000000..52542df4d
 +ASSISTANT_THINK_ONLY = _think(REASONING, "")
 +ASSISTANT_TOOL_THINKING = {**_think(REASONING, None), "tool_calls": TOOL_CALLS}
 +ASSISTANT_TOOL_ONLY = {"role": "assistant", "content": None, "tool_calls": TOOL_CALLS}
++# pi echoes a call whose arguments failed to parse with "{}" (same id and name), and drops nothing else.
++BROKEN_CALLS = [{"id": "call_e", "type": "function", "function": {"name": "edit", "arguments": '{"path": "a.py"}]}'}}]
++EMPTIED_CALLS = [{"id": "call_e", "type": "function", "function": {"name": "edit", "arguments": "{}"}}]
 +
 +
 +async def _replay(store, turns: list[tuple[dict, dict, dict]]) -> tuple[_Ledger, list[dict]]:
@@ -452,6 +482,34 @@ index 000000000..52542df4d
 +    assert context.capture_admission is not None
 +    assert context.capture_admission.mode == "token_in"
 +    assert context.capture_admission.parent_call_id == "c1"
++
++
++# --- the tool-call turn key (#4014) ---------------------------------------------
++
++
++@pytest.mark.parametrize("content", [None, "I will edit a.py."])
++def test_tool_call_turn_key_strips_reasoning_like_the_strict_key(content):
++    served = {**_think(REASONING, content), "tool_calls": BROKEN_CALLS}
++    echoed = {"role": "assistant", "content": content, "tool_calls": EMPTIED_CALLS}
++    # The strict key differs: the arguments were rewritten.
++    assert assistant_fingerprint([served]) != assistant_fingerprint([echoed])
++    # The fallback key ignores the arguments and, like the strict key, the leading think block.
++    assert tool_call_turn_fingerprint([served]) == tool_call_turn_fingerprint([echoed]) != ""
++    # Visible text still counts.
++    other = {"role": "assistant", "content": "something else", "tool_calls": EMPTIED_CALLS}
++    assert tool_call_turn_fingerprint([served]) != tool_call_turn_fingerprint([other])
++
++
++@pytest.mark.parametrize("content", [None, "I will edit a.py."])
++async def test_reasoning_reply_with_rewritten_arguments_resolves_through_the_tool_call_turn(store, content):
++    """A harness that drops the reasoning and echoes broken arguments as "{}" keeps its lineage."""
++    served = {**_think(REASONING, content), "tool_calls": BROKEN_CALLS}
++    echoed = {"role": "assistant", "content": content, "tool_calls": EMPTIED_CALLS}
++    ledger, history = await _replay(store, [(SYSTEM_TASK, served, echoed)])
++    resolution = await store.resolve("r1", history + [TOOL_RESULT])
++    assert resolution.status == ParentResolutionStatus.RESOLVED, resolution.reason
++    assert resolution.match.model_call_id == ledger.calls[-1]
++    assert resolution.reason == "tool_call_turn"
 -- 
 2.56.0
 

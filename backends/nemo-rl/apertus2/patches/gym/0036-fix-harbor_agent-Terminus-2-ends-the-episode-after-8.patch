@@ -1,7 +1,7 @@
-From 1045ea22ffc35d68521c40febe28fe5f235a2457 Mon Sep 17 00:00:00 2001
+From 7da19418c527cd19f179b64370ec7b9fbfef15df Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Sun, 15 Nov 2026 06:24:14 +0000
-Subject: [PATCH 35/35] fix(harbor_agent): Terminus-2 ends the episode after 8
+Subject: [PATCH 36/51] fix(harbor_agent): Terminus-2 ends the episode after 8
  consecutive truncations
 
 On a reply that hits max_tokens with nothing salvageable (always, with the

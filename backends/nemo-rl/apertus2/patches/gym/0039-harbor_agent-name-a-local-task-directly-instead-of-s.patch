@@ -1,7 +1,7 @@
-From 966564a6cb097bbc03dd3c63ecec8754bb242a97 Mon Sep 17 00:00:00 2001
+From a99445383ddc6be2032e73d6b7ae2b7ca869561b Mon Sep 17 00:00:00 2001
 From: Konstantinos Pitas <kostasp210@gmail.com>
 Date: Sat, 14 Nov 2026 18:02:23 +0900
-Subject: [PATCH 38/39] harbor_agent: name a local task directly instead of
+Subject: [PATCH 39/51] harbor_agent: name a local task directly instead of
  scanning its dataset
 
 harbor_agent: a trial on a local dataset names its task directly (JobConfig.tasks) instead of a

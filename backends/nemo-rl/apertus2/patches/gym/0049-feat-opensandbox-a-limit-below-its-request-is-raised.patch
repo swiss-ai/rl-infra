@@ -1,8 +1,8 @@
-From 921c26172b5ec70b550ea07dc6aef298ea454134 Mon Sep 17 00:00:00 2001
+From 7a04ee30f41c8f606017440c6ef47751919c1961 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 30 Nov 2026 08:29:02 +0000
-Subject: [PATCH] feat(opensandbox): a limit below its request is raised to the
- request
+Subject: [PATCH 49/51] feat(opensandbox): a limit below its request is raised
+ to the request
 
 resource_requests is one map for every sandbox, the limits come from each task.toml, and
 Kubernetes rejects a pod whose request exceeds its limit ("spec.containers[0].resources.requests:

@@ -1,7 +1,7 @@
-From 47ce26bb9b8614317faed1cfa0502b91b2c5762a Mon Sep 17 00:00:00 2001
+From e5cd2b250f6027804da3f13e905a4ae70f545006 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Fri, 13 Nov 2026 06:30:44 +0000
-Subject: [PATCH 34/34] fix(harbor_agent): report a failed Harbor job on stderr
+Subject: [PATCH 35/51] fix(harbor_agent): report a failed Harbor job on stderr
  at once
 
 The error of a failed Harbor job went to buffered stdout and was lost when

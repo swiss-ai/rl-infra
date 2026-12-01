@@ -402,7 +402,7 @@ else:
                ENV.get("RL_REGISTRY_CRED_FILE"))
         expect("OpenSandbox key only as a file path (api_key null)", (osb["connection"].get("api_key"), bool(osb["connection"].get("api_key_file"))), (None, True))
         expect("use_server_proxy (GATEWAY_PROXY)", osb["connection"].get("use_server_proxy"), ENV.get("GATEWAY_PROXY") == "1")
-        expect("create.deadline_s (Gym 0040)", (osb.get("create") or {}).get("deadline_s"), 1200)
+        expect("create.deadline_s (Gym 0041)", (osb.get("create") or {}).get("deadline_s"), 1200)
         expect("pod label run = NEMO_GYM_RUN_ID (the reaper's filter)", osb["attribution"].get("run"), ENV.get("NEMO_GYM_RUN_ID"))
         expect("pod label harbor-dataset", (hcfg["harbor_environment_kwargs"].get("sandbox_metadata") or {}).get("harbor-dataset"), "verified")
         expect("harbor concurrency = SANDBOXES", hcfg["concurrency"], int(ENV["SANDBOXES"]))
@@ -412,16 +412,16 @@ else:
         expect("sandbox_ttl_s (TTL)", ttl, av_ttl)
         (ok if ttl >= av_cap + 1200 else fail)(f"sandbox_ttl_s {ttl} >= agent cap + verifier cap {av_cap + 1200}")
         expect("harbor_environment_build_timeout_multiplier", hcfg.get("harbor_environment_build_timeout_multiplier"), 5.0)
-        expect("harbor_mask_infra (Gym 0041)", hcfg.get("harbor_mask_infra"), True)
+        expect("harbor_mask_infra (Gym 0042)", hcfg.get("harbor_mask_infra"), True)
         expect("harbor_mask_agent_timeout (MASK_AGENT_TIMEOUT, rule ii)", bool(hcfg.get("harbor_mask_agent_timeout")),
                ENV.get("MASK_AGENT_TIMEOUT") == "1")
-        expect("harbor_mask_context_overflow (MASK_OVERFLOW, rule i, Gym 0043)", bool(hcfg.get("harbor_mask_context_overflow")),
+        expect("harbor_mask_context_overflow (MASK_OVERFLOW, rule i, Gym 0044)", bool(hcfg.get("harbor_mask_context_overflow")),
                ENV.get("MASK_OVERFLOW") == "1")
         expect("harbor_jobs_dir", hcfg.get("harbor_jobs_dir"), ENV.get("AGENT_V_JOBS"))
         expect("model URL is the tunnel's pod end", (hcfg.get("harbor_model_base_url"), tun.get("pod_port")),
                ("http://127.0.0.1:8000", 8000))
         expect("chisel dir", tun.get("chisel_dir"), ENV.get("CHISEL_DIR"))
-        expect("chisel in the pod: Breithorn's mount (Gym 0047)", (tun.get("pod_install"), tun.get("pod_binary")),
+        expect("chisel in the pod: Breithorn's mount (Gym 0048)", (tun.get("pod_install"), tun.get("pod_binary")),
                ("mounted", f"/opt/rl-tools/chisel/{ENV.get('CHISEL_VERSION') or '1.12.0'}/chisel"))
         expect("harbor_agent_name null", hcfg.get("harbor_agent_name"), None)
         expect("max_turns (MAX_TURNS)", kw.get("max_turns"), av_turns)
@@ -430,7 +430,7 @@ else:
                (kw["model_info"]["max_input_tokens"], kw["model_info"]["max_output_tokens"]), (av_ctx, av_max_new))
         if EXPECT == "ov":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenCodeNemoGym")
-            expect("OpenCode version / install / binary (Gym 0047: Breithorn's mount)",
+            expect("OpenCode version / install / binary (Gym 0048: Breithorn's mount)",
                    (kw.get("version"), kw.get("opencode_install"), kw.get("opencode_bin")),
                    ("1.17.11", "mounted", "/opt/rl-tools/opencode/1.17.11/opencode"))
             expect("opencode_workdir unset (the task's WORKDIR, run-ov.yaml)", kw.get("opencode_workdir"), None)
@@ -440,8 +440,8 @@ else:
                 f"OpenCode timeout {kw.get('opencode_timeout_sec')} < agent cap {av_cap}")
         if EXPECT == "pv":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "PiNemoGym")
-            expect("pi version (Gym 0049: settings checked against 1.5.2)", kw.get("version"), "1.5.2")
-            expect("pi install / binary (Gym 0050: Breithorn's mount)", (kw.get("pi_install"), kw.get("pi_bin")),
+            expect("pi version (Gym 0050: settings checked against 1.5.2)", kw.get("version"), "1.5.2")
+            expect("pi install / binary (Gym 0051: Breithorn's mount)", (kw.get("pi_install"), kw.get("pi_bin")),
                    ("mounted", "/opt/rl-tools/pi/1.5.2/pi/pi"))
             expect("pi_workdir unset (the task's WORKDIR, run-pv.yaml)", kw.get("pi_workdir"), None)
             expect("pi timeout (PI_TIMEOUT_SEC, default agent cap - 60)", kw.get("pi_timeout_sec"),
@@ -494,7 +494,7 @@ else:
             expect("harbor_agent_name null", hcfg.get("harbor_agent_name"), None)
             expect("model URL is the tunnel's pod end", (hcfg.get("harbor_model_base_url"), tun.get("pod_port")),
                    ("http://127.0.0.1:8000", 8000))
-            expect("OpenCode version / install / binary (Gym 0047: Breithorn's mount)",
+            expect("OpenCode version / install / binary (Gym 0048: Breithorn's mount)",
                    (kw.get("version"), kw.get("opencode_install"), kw.get("opencode_bin")),
                    ("1.17.11", "mounted", "/opt/rl-tools/opencode/1.17.11/opencode"))
             expect("opencode_workdir", kw.get("opencode_workdir"), "/testbed" if swe else "/app")

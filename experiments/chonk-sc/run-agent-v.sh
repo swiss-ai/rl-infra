@@ -2,9 +2,9 @@
 # In-pod agent runs on run V's verified Harbor tasks (../../envs/harbor-verified-sft.yaml, Kostas' tasks from
 # several campaigns, separate verifier pods, images from rl-registry) with an agent inside each pod instead of
 # Terminus-2:
-#   AGENT=opencode  run OV: OpenCode 1.17.11 (as runs O / R2), the binary Breithorn mounts into each pod (Gym 0047)
-#   AGENT=pi        run PV: the pi coding agent 1.5.2 (Gym 0049), the release tree Breithorn mounts into each pod
-#                   (Gym 0050); untested on the cluster
+#   AGENT=opencode  run OV: OpenCode 1.17.11 (as runs O / R2), the binary Breithorn mounts into each pod (Gym 0048)
+#   AGENT=pi        run PV: the pi coding agent 1.5.2 (Gym 0050), the release tree Breithorn mounts into each pod
+#                   (Gym 0051); first cluster run: job 1073825 (2026-12-01)
 # (another agent = a new AGENT value: common.sh agent_v_tag / agent_v_agent / agent_v_overlays / check_gym_agents,
 # its overlay run-<tag>.yaml, check.py)
 # The agent calls the model through the per-pod chisel tunnel (pod 127.0.0.1:8000 -> policy_model), and the token
@@ -31,7 +31,7 @@
 # OpenSandbox server proxy, the path the tunnel was tested on in runs S/O: use it if the gymtunnel gateway test
 # fails), MODEL_CALLS (1: Gym model-call capture under $SCRATCH/harbor-jobs/<run>/model-calls; 0 off),
 # OPENCODE_TIMEOUT_SEC (1740; AGENT_CAP - 60 when AGENT_CAP is set), OPENCODE_VERSION, OPENCODE_DEBUG, CHISEL_DIR,
-# (chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools, Gym 0047/0050); for
+# (chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools, Gym 0048/0051); for
 # AGENT=pi: PI_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), PI_VERSION
 # ($SCRATCH/chisel), the long-context knobs (common.sh: SFT_CKPT, THINKING, CP, KCP, CAP, NCCL_MIN, MAX_NEW, MAX_TURNS,
 # AGENT_CAP, TTL, MASK_AGENT_TIMEOUT, MASK_OVERFLOW, KCP_MEGATRON_DIR, KCP_FLA_DIR, KCP_EDF_NAME, HANG_*),
@@ -136,7 +136,7 @@ STAGE=(CHONK_MODEL_STAGE=copy STAGE_SHARDS=link)
     || { tail -n 20 "${LOG}"; echo "ERROR: setup or model staging failed, see ${LOG}" >&2; exit 1; }
 grep -E '^== (EDF|done|image)|^WARNING' "${LOG}" || true
 
-# fail before the queue wait: capture patches incl. 0035-0042, the agent and the tunnel, the NeMo-RL clone
+# fail before the queue wait: capture patches incl. 0036-0043, the agent and the tunnel, the NeMo-RL clone
 for chk in check_gym_capture "check_gym_agents ${AGENT}" check_nemo_rl_clone; do
     if ! out="$(${chk})"; then
         grep -v '^  ok' <<< "${out}" >&2

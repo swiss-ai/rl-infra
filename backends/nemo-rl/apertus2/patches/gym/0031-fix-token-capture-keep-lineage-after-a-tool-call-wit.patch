@@ -1,7 +1,7 @@
-From 51d6a0759debc0e819f1583b690e0f2c4f22e0bd Mon Sep 17 00:00:00 2001
+From e250ca8a8eef1c12b8aa18b34a89d7778bb83665 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Tue, 10 Nov 2026 13:52:45 +0000
-Subject: [PATCH 30/31] fix(token-capture): keep lineage after a tool call with
+Subject: [PATCH 31/51] fix(token-capture): keep lineage after a tool call with
  unparseable arguments
 
 OpenCode (AI SDK tool-call repair) does not echo a tool call whose
@@ -32,7 +32,7 @@ Signed-off-by: Philip Mueller <claude@philipmueller.ch>
  create mode 100644 tests/unit_tests/test_token_capture_invalid_tool_echo.py
 
 diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
-index 75c1942e7..23ebbdcca 100644
+index aab23b315..8a2737671 100644
 --- a/nemo_gym/token_id_capture/fingerprint.py
 +++ b/nemo_gym/token_id_capture/fingerprint.py
 @@ -42,7 +42,7 @@ import orjson

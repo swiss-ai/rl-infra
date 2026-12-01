@@ -1,7 +1,7 @@
-From 9fff3ae6421a283771e87c69f215dd1d767af76b Mon Sep 17 00:00:00 2001
+From 311b63c6248df2a2f7b94f69f6de236cd461216c Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Tue, 10 Nov 2026 07:24:45 +0000
-Subject: [PATCH 27/31] feat(harbor_agent): opt-in masking of agent-timeout
+Subject: [PATCH 28/51] feat(harbor_agent): opt-in masking of agent-timeout
  rollouts
 
 New config field harbor_mask_agent_timeout (default false): when set,

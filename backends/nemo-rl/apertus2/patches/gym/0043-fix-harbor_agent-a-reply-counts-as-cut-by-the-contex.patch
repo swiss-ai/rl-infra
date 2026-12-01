@@ -1,7 +1,7 @@
-From 2e67d0a83a56d817b3e2650b64743edb85b0061e Mon Sep 17 00:00:00 2001
+From 316a042e6da5f2d2e5abc9697cae03516a4cbb19 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 16 Nov 2026 15:10:09 +0000
-Subject: [PATCH 42/42] fix(harbor_agent): a reply counts as cut by the context
+Subject: [PATCH 43/51] fix(harbor_agent): a reply counts as cut by the context
  only near the context limit
 
 0037 counted a reply with finish_reason length as cut by the context

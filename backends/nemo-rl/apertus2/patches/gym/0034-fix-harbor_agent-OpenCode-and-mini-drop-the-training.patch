@@ -1,7 +1,7 @@
-From 0bbf8eb76e6b56f6aaca0c4b92a6f14512b95236 Mon Sep 17 00:00:00 2001
+From a73ceb000b0208383d5e47f53c47239dbad578cd Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Fri, 13 Nov 2026 06:30:44 +0000
-Subject: [PATCH 33/34] fix(harbor_agent): OpenCode and mini drop the training
+Subject: [PATCH 34/51] fix(harbor_agent): OpenCode and mini drop the training
  yaml's Terminus-2 kwargs
 
 configs/harbor_agent_opensandbox_training.yaml, which every run loads, sets

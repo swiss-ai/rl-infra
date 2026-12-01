@@ -2,8 +2,8 @@
 # (run-agent-v.sh AGENT=pi, always together with tunnel-sc.yaml). pi calls the model through the per-sandbox reverse
 # tunnel, sandbox 127.0.0.1:8000 -> policy_model (Gym patches 0016+0017), like opencode-sc.yaml.
 #
-# Gym patch 0049 (PiNemoGym, custom_agents/pi_nemo_gym.py), checked against the pi v1.5.2 source; keep that version:
-#   - install (Gym 0050): the release tree Breithorn mounts read-only into every sandbox
+# Gym patch 0050 (PiNemoGym, custom_agents/pi_nemo_gym.py), checked against the pi v1.5.2 source; keep that version:
+#   - install (Gym 0051): the release tree Breithorn mounts read-only into every sandbox
 #     (/opt/rl-tools/pi/<version>/pi/pi, its package.json next to it; since 2026-11-27); setup only checks that it
 #     is there and logs its --version. (pi_install: upload, the archive from fetch-pi.sh, is for other clusters.)
 #   - capture: no compaction, auto-retry, cache warming, HTTP timeouts, extensions, MCP, skills or project .pi/
