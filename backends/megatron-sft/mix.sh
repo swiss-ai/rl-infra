@@ -17,5 +17,5 @@ sbatch --nodes=1 --time="${MIX_TIME:-01:30:00}" --account="${ACCOUNT}" --partiti
     --job-name="sft-mix-${NAME}" --output="${SFT_OUT}/logs/%x-%j.out" --chdir="${SFT_OUT}/logs" <<SBATCH
 #!/bin/bash
 set -euo pipefail
-srun --ntasks=1 --environment="${SFT_EDF}" python3 "${HERE}/mix.py" "${SPEC}" "${OUT}" ${DRY}
+srun --ntasks=1 --cpus-per-task=\${SLURM_CPUS_ON_NODE} --environment="${SFT_EDF}" python3 "${HERE}/mix.py" "${SPEC}" "${OUT}" ${DRY}
 SBATCH

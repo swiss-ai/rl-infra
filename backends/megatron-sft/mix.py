@@ -54,22 +54,65 @@ def write_index(path, code, lengths):
         f.write(np.arange(len(lengths) + 1, dtype=np.int64).tobytes(order="C"))
 
 
-def copy_subset(src_prefix, dst_prefix, sel, log):
-    """Copy the selected sequences (sorted indices) of an indexed prefix; returns the new lengths."""
+_JOB = {}  # shared with the forked copy workers
+
+
+def _copy_chunk(bounds):
+    """Copy documents [a, b) of the selection: read each at its source offset, write it at its output offset."""
+    a, b = bounds
+    j = _JOB
+    src = os.open(j["src"], os.O_RDONLY)
+    dst = os.open(j["dst"], os.O_WRONLY)
+    try:
+        for k in range(a, b):
+            n = int(j["nbytes"][k])
+            data = os.pread(src, n, int(j["src_off"][k]))
+            assert len(data) == n, f"short read in {j['src']}"
+            os.pwrite(dst, data, int(j["dst_off"][k]))
+    finally:
+        os.close(src)
+        os.close(dst)
+    return b - a
+
+
+def subset_done(dst_prefix, code, sub_lengths):
+    """A finished subset from an earlier attempt: index and .bin match the selection exactly."""
+    if not (os.path.exists(dst_prefix + ".bin") and os.path.exists(dst_prefix + ".idx")):
+        return False
+    dcode, dlengths, _, _ = read_index(dst_prefix + ".idx")
+    size = int(sub_lengths.astype(np.int64).sum()) * np.dtype(DTYPES[code]).itemsize
+    return dcode == code and np.array_equal(dlengths, sub_lengths) and os.path.getsize(dst_prefix + ".bin") == size
+
+
+def copy_subset(src_prefix, dst_prefix, sel, log, workers):
+    """Copy the selected sequences (sorted indices) of an indexed prefix with parallel positioned reads and writes."""
+    import multiprocessing as mp
     code, lengths, pointers, docs = read_index(src_prefix + ".idx")
     itemsize = np.dtype(DTYPES[code]).itemsize
-    src = np.memmap(src_prefix + ".bin", dtype=np.uint8, mode="r")
     sub_lengths = lengths[sel]
+    name = os.path.basename(os.path.dirname(dst_prefix)) + "/" + os.path.basename(dst_prefix)
+    if subset_done(dst_prefix, code, sub_lengths):
+        log(f"  {name}: already built, kept")
+        return sub_lengths
+    nbytes = sub_lengths.astype(np.int64) * itemsize
+    dst_off = np.zeros(len(sel), dtype=np.int64)
+    np.cumsum(nbytes[:-1], out=dst_off[1:])
     tmp = dst_prefix + ".bin.part"
-    t0 = time.time()
-    with open(tmp, "wb", buffering=64 << 20) as out:
-        for j, i in enumerate(sel):
-            start = int(pointers[i])
-            out.write(src[start:start + int(lengths[i]) * itemsize])
-            if j and j % 200000 == 0:
-                log(f"  {os.path.basename(dst_prefix)}: {j:,}/{len(sel):,} documents, {time.time() - t0:.0f} s")
+    with open(tmp, "wb") as f:
+        f.truncate(int(nbytes.sum()))
+    _JOB.update(src=src_prefix + ".bin", dst=tmp, nbytes=nbytes, src_off=pointers[sel], dst_off=dst_off)
+    edges = np.linspace(0, len(sel), workers * 8 + 1, dtype=np.int64)
+    chunks = [(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+    t0, done, last = time.time(), 0, 0
+    with mp.get_context("fork").Pool(workers) as pool:
+        for n in pool.imap_unordered(_copy_chunk, chunks):
+            done += n
+            if done - last >= len(sel) // 10:
+                last = done
+                log(f"  {name}: {done:,}/{len(sel):,} documents, {time.time() - t0:.0f} s")
     os.replace(tmp, dst_prefix + ".bin")
     write_index(dst_prefix + ".idx", code, sub_lengths)
+    log(f"  {name}: {len(sel):,} documents, {int(nbytes.sum()) / 1e9:.1f} GB in {time.time() - t0:.0f} s")
     return sub_lengths
 
 
@@ -89,6 +132,7 @@ def main():
     ap.add_argument("spec")
     ap.add_argument("out_root")
     ap.add_argument("--dry-run", action="store_true", help="select and report, write nothing")
+    ap.add_argument("--workers", type=int, default=64, help="parallel copy processes per subset")
     args = ap.parse_args()
     spec = yaml.safe_load(open(args.spec))
     name, source, seed = spec["name"], spec["source"], int(spec.get("seed", 42))
@@ -123,9 +167,9 @@ def main():
             prefix = os.path.join(out, "subsets", ds, "tokens")
             if not args.dry_run:
                 os.makedirs(os.path.dirname(prefix), exist_ok=True)
-                copy_subset(src, prefix, sel, log)
+                copy_subset(src, prefix, sel, log, args.workers)
                 if has_weights:
-                    copy_subset(src + ".loss_weights", prefix + ".loss_weights", sel, log)
+                    copy_subset(src + ".loss_weights", prefix + ".loss_weights", sel, log, args.workers)
             docs_used, tok_used = k, sub_tok
         else:
             log(f"{ds}: all {n:,} documents, {tok:,} tokens, x{passes}")
