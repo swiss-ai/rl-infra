@@ -4,9 +4,21 @@ GRPO on the Harbor verified tasks: SWE and terminal tasks from 15 validation cam
 against its own solution. The agent is Terminus-2 through Gym's `harbor_agent`. Every trial runs in a
 fresh OpenSandbox pod, and the task's tests, run in a second pod, give the reward. The task file is
 `envs/harbor-verified-sft.yaml`, and the starting point is the SFT checkpoint in
-`recipes/apertus2-chonk-sft18315-v0.2-vllm-adamw-tools.yaml`, the task file's recipe.
+`recipes/apertus2-chonk-sft17903-v0.3-vllm-adamw-tools.yaml` (chonk-lc-131k-v0.3 `iter_0017903`), the
+task file's recipe. `envs/harbor-verified-sft-128K-context.yaml` is the same task at 128K context on 32 nodes.
 
-The commands below are for HANGANG and run from the repository root on a login node.
+The commands below run from the repository root on a login node, on Clariden (Alps) or HANGANG.
+
+On Clariden, runs go to the high-priority partition with QoS `highprio2` (account `infra01`). Put
+this in `site.env` (gitignored), or prefix the launch with the same variables:
+
+```bash
+: "${RUN_PARTITION:=highprio}"
+: "${SBATCH_EXTRA=--qos=highprio2}"
+# The default image master (MLLM/containers) is not readable by everyone in infra01; this is the same
+# image (28,438,298,624 bytes). setup.sh copies it to scratch.
+: "${APERTUS2_IMAGE_MASTER:=/capstor/store/cscs/swissai/infra01/lean_apertus_v2/lean-rl-multiturn/images/nemo-rl-apertus2-cfcfede4-ucclfix.aarch64.sqsh}"
+```
 
 ## 1. Prerequisites
 
@@ -127,7 +139,7 @@ The task file also sets the recipe and where your credentials are read from:
 
 | Setting | Default | To change |
 |---|---|---|
-| Recipe | `defaults: ../recipes/apertus2-chonk-sft18315-v0.2-vllm-adamw-tools.yaml`, SFT checkpoint chonk-lc-16k-v0.2 `iter_0018315` | `RECIPE=recipes/<recipe>.yaml` at launch, e.g. `apertus2-chonk-sft19374-vllm-adamw-tools.yaml` for v0.1 `iter_0019374` |
+| Recipe | `defaults: ../recipes/apertus2-chonk-sft17903-v0.3-vllm-adamw-tools.yaml`, SFT checkpoint chonk-lc-131k-v0.3 `iter_0017903` | `RECIPE=recipes/<recipe>.yaml` at launch, e.g. `apertus2-chonk-sft18315-v0.2-vllm-adamw-tools.yaml` for v0.2 `iter_0018315` |
 | Registry credentials | `registry_cred_file: ${oc.env:RL_USER_HOME}/.rl_registry_cred` | `registry_cred_file=<path>` |
 | OpenSandbox API key | `…connection.api_key_file: ${oc.env:RL_USER_HOME}/.opensandbox_token` | `env.nemo_gym.sandbox.opensandbox.connection.api_key_file=<path>` |
 

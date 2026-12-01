@@ -12,9 +12,10 @@
 #       ~/projects/task_datasets/harbor_verified
 #   RUN=<run> bash run.sh envs/harbor-verified-sft.yaml \
 #       harbor_data_dir=$HOME/projects/task_datasets/harbor_verified
-# Harbor's trial directories go next to the checkpoints in /scratch. The recipe is the SFT checkpoint
-# chonk-lc-16k-v0.2 iter_0018315; RECIPE=recipes/apertus2-chonk-sft19374-vllm-adamw-tools.yaml starts
-# from v0.1 iter_0019374.
+# Harbor's trial directories go next to the checkpoints in SCRATCH. The recipe is the SFT checkpoint
+# chonk-lc-131k-v0.3 iter_0017903; RECIPE=recipes/apertus2-chonk-sft18315-v0.2-vllm-adamw-tools.yaml
+# starts from v0.2 iter_0018315.
+# On Clariden: PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 (or the same in site.env).
 # A recipe on an SFT checkpoint needs swiss-ai/apertus-common, a private repository that setup.sh
 # clones over HTTPS when its checkout is missing or behind the pin. Without HTTPS credentials for
 # GitHub on the login node that fails with "could not read Username". Either run `gh auth setup-git`
@@ -23,7 +24,7 @@
 #       GIT_CONFIG_VALUE_0=https://github.com/swiss-ai/apertus-common.git
 # The pods of a run carry the labels user=rl-infra and run=<run name> and live at most sandbox_ttl_s;
 # to delete the ones a run leaves behind, see experiments/runs.md.
-defaults: ../recipes/apertus2-chonk-sft18315-v0.2-vllm-adamw-tools.yaml
+defaults: ../recipes/apertus2-chonk-sft17903-v0.3-vllm-adamw-tools.yaml
 script: examples/nemo_gym/run_grpo_nemo_gym.py
 
 # train.jsonl, validation.jsonl and tasks/, as envs/prepare_harbor_verified_tasks.sh writes them.
@@ -81,7 +82,8 @@ policy:
     # logprob 0, which blows up train/policy_kl_error, and a budget slows generation).
     thinking_token_budget: null
     output_format: apertus2
-    system_prompt_file: ${oc.env:RL_INFRA_DIR}/envs/apertus2-system.json
+    # Thinking high, as every Apertus 2 run since 2026-11-19.
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/envs/apertus2-system-high.json
     stop_token_ids: [12]
     stop_strings: null
     vllm_cfg:

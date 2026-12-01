@@ -1,5 +1,5 @@
 # The verified Harbor tasks (envs/harbor-verified-sft.yaml) with a 128K-token context on 32 nodes
-# (experiments/long-context/recipes/code-sftv02-32n.yaml: 16 trainer + 16 vLLM nodes) and the trainer
+# (experiments/long-context/recipes/code-sftv03-32n.yaml: 16 trainer + 16 vLLM nodes, SFT v0.3) and the trainer
 # layout of the long-context runs (experiments/long-context/README.md): context parallelism 16 with the
 # KCP scheme, a PyTorch cap of 0.74, a 60-minute collective timeout, the trainer off the driver's node.
 # Everything else is as in envs/harbor-verified-sft.yaml. One-time setup: backends/nemo-rl/apertus2/setup.sh
@@ -14,9 +14,10 @@
 #   HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 \
 #   RUN=<run> bash run.sh envs/harbor-verified-sft-128K-context.yaml \
 #       harbor_data_dir=$HOME/projects/task_datasets/harbor_verified
-# run.sh reads sft_export from the recipe: $SCRATCH/chonk-sft/models/chonk-lc-16k-v0.2-iter_0018315 must
-# exist (a link to the export).
-defaults: ../experiments/long-context/recipes/code-sftv02-32n.yaml
+# On Clariden add PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 (or set them in site.env).
+# run.sh stages the recipe's sft_export (chonk-lc-131k-v0.3 iter_0017903, in the store) to
+# $SCRATCH/models. RECIPE=experiments/long-context/recipes/code-sftv02-32n.yaml runs on v0.2.
+defaults: ../experiments/long-context/recipes/code-sftv03-32n.yaml
 script: examples/nemo_gym/run_grpo_nemo_gym.py
 
 # train.jsonl, validation.jsonl and tasks/, as envs/prepare_harbor_verified_tasks.sh writes them.
@@ -86,7 +87,8 @@ policy:
     # logprob 0, which blows up train/policy_kl_error, and a budget slows generation).
     thinking_token_budget: null
     output_format: apertus2
-    system_prompt_file: ${oc.env:RL_INFRA_DIR}/envs/apertus2-system.json
+    # Thinking high, as every Apertus 2 run since 2026-11-19.
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/envs/apertus2-system-high.json
     stop_token_ids: [12]
     stop_strings: null
     vllm_cfg:
@@ -98,8 +100,8 @@ policy:
       http_server_serving_chat_kwargs:
         chat_template: ${policy.tokenizer.chat_template}
       env_vars:
-        # vLLM refuses a limit above the export's max_position_embeddings (16,384) without it; the model
-        # has no position table, so the value is only that check.
+        # vLLM refuses a limit above the export's max_position_embeddings without it: 16,384 on v0.2, 131,072
+        # on v0.3, where it is a no-op. The model has no position table, so the value is only that check.
         VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
     vllm_kwargs:
       # Chonk's hybrid Mamba layers need it.

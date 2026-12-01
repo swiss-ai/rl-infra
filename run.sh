@@ -43,7 +43,9 @@ if [[ -n "${SFT_EXPORT}" ]]; then
     source "${PIN_FILE}"
     export PYDEPS_APERTUS2="${SCRATCH}/nemo-rl-apertus2/apertus-common-${APERTUS_COMMON_COMMIT:0:9}"
     export PYDEPS="${PYDEPS}-apertus2"
-    export SRC="${SCRATCH}/${SFT_EXPORT}" DST="${SCRATCH}/models/$(basename "${SFT_EXPORT}")"
+    # Relative to SCRATCH, or absolute for an export that stays where it is (e.g. in the store).
+    [[ "${SFT_EXPORT}" == /* ]] && SRC="${SFT_EXPORT}" || SRC="${SCRATCH}/${SFT_EXPORT}"
+    export SRC DST="${SCRATCH}/models/$(basename "${SFT_EXPORT}")"
     # An export that already carries the modeling code (MODELING_SOURCE) is linked whole and only read;
     # stage_model.sh checks its hfconverter commit and auto_map.
     if [[ -f "${SRC}/MODELING_SOURCE" ]]; then
