@@ -35,7 +35,7 @@ image set can already be trained on; the counts are reported.
 
 Usage:
     python3.12 envs/prepare_harbor_osb_dataset.py \\
-        --tasks-dir "$HARBOR_TASKS_DIR" \\
+        --tasks-dir "$HARBOR_ROOT/tasks" \\
         --output-dir "$HARBOR_ROOT" \\
         --limit 64 --num-validation 8
 """
@@ -178,11 +178,17 @@ def main() -> None:
     task_list = args.output_dir / "task_names.txt"
     task_list.write_text("".join(f"{name}\n" for name in selected))
     print(f"Wrote {len(selected)} task names -> {task_list}", flush=True)
-    print(
-        f"\nLaunch with HARBOR_TASKS_DIR={tasks_dir}: the recipe resolves "
-        f"harbor_datasets.{args.alias}.local_dataset_path from it.",
-        flush=True,
-    )
+    # The harbor task files build every path from harbor_data_dir: the two JSONL files and
+    # harbor_datasets.<alias>.local_dataset_path = ${harbor_data_dir}/tasks.
+    if tasks_dir.resolve() == (args.output_dir / "tasks").resolve():
+        hint = f"harbor_data_dir={args.output_dir}"
+    else:
+        hint = (
+            f"harbor_data_dir={args.output_dir} and "
+            f"env.nemo_gym.harbor_agent.responses_api_agents.harbor_agent."
+            f"harbor_datasets.{args.alias}.local_dataset_path={tasks_dir}"
+        )
+    print(f"\nLaunch with {hint} after the task file.", flush=True)
 
 
 if __name__ == "__main__":
