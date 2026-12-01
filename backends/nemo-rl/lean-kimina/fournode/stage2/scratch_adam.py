@@ -511,6 +511,20 @@ def bind(state_root, name, **options):
     return BoundScratchAdamW
 
 
+def __getattr__(attr):
+    """Resolve bound class names that this process has not created.
+
+    Megatron checkpoints keep HybridDeviceOptimizer's param_groups in the common state written by rank 0, so they name
+    rank 0's bound class (ScratchAdamW_rank00000_hdo0); the other ranks never create it and fail to unpickle it. In the
+    restored param_groups the class is metadata only (HybridDeviceOptimizer builds and tests against its own
+    cpu_optimizer_cls), so an unknown bound name resolves to a ScratchAdamW subclass registered under that name."""
+    if attr.startswith("ScratchAdamW_"):
+        cls = type(attr, (ScratchAdamW,), {"__module__": __name__, "__qualname__": attr})
+        globals()[attr] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {attr!r}")
+
+
 def scratch_optimizers(optimizer):
     """Every ScratchAdamW inside a Megatron optimizer (ChainedOptimizer -> DistributedOptimizer -> HDO -> CPU)."""
     found, seen, todo = [], set(), [optimizer]
