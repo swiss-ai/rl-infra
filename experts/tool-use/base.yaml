@@ -37,6 +37,9 @@ policy:
     val_top_p: 0.95
     # Thinking level high: the SFT data has high where a sample thinks and low where it does not
     system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+    # A task that starts within a conversation gets its history as the SFT data write it: a think at the start of
+    # each burst, reasoning as thinking, compact arguments
+    apertus2_history_as_sft: true
     vllm_cfg:
       # Gym's servers call vLLM's HTTP server, which needs the tokenizer. NeMo-RL starts vLLM without one unless this is
       # set in the config: the Gym entry point sets it only after that choice.
@@ -63,6 +66,8 @@ env:
   should_mask_flagged_samples: true  # a rollout that its gym could not score (mask_sample) leaves the loss
   # Every rollout in full, in the store: rollouts are data, and scratch deletes old files
   rollout_dir: /capstor/store/cscs/swissai/infra01/datasets/tool_use_rl_apertus_v2/runs/${oc.env:RUN}/rollouts
+  # Each start of the driver writes to an exp_<n> folder of its own: the steps a restart repeats stay apart
+  rollout_dir_per_start: true
   nemo_gym:
     use_absolute_ip: true  # Gym's servers live on several Ray nodes
     place_on_generation_node: true  # the memory of the servers stays off the trainer's nodes

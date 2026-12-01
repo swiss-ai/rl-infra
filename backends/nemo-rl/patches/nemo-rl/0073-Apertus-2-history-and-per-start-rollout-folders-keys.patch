@@ -1,0 +1,211 @@
+From 75027c3c54924fb610beb174cf5699b31653a76c Mon Sep 17 00:00:00 2001
+From: Ramon Kaspar <ramonkaspar@gmail.com>
+Date: Tue, 1 Dec 2026 15:08:37 +0100
+Subject: [PATCH] Apertus 2 history and per-start rollout folders: keys, off by
+ default
+
+Patch 0068 encodes the history of an Apertus 2 chat request without a
+token prefix as the SFT data write it, and patch 0071 gives each start of
+the driver its own exp_<n> folder of env.rollout_dir. Both apply to every
+run on NeMo Gym, not only the tool-use runs they were written for. Each
+now needs a key, which is off by default:
+
+- policy.generation.apertus2_history_as_sft: the vLLM worker passes it to
+  encode_chat_prompt as history_as_sft. Off, the history goes to
+  from_openai as it is, as before 0068. The function's own default stays
+  on, so a caller of the function, such as an eval server, keeps the SFT
+  encoding.
+- env.rollout_dir_per_start: off, every start writes to env.rollout_dir,
+  as before 0071.
+---
+ examples/nemo_gym/run_grpo_nemo_gym.py        |  4 +++-
+ nemo_rl/data/apertus2_format.py               | 18 ++++++++++-----
+ nemo_rl/models/generation/interfaces.py       |  4 ++++
+ nemo_rl/models/generation/vllm/vllm_worker.py |  1 +
+ .../generation/vllm/vllm_worker_async.py      |  1 +
+ tests/unit/data/test_apertus2_format.py       | 21 +++++++++++++++++
+ .../models/generation/test_vllm_generation.py | 23 +++++++++++++++++++
+ 7 files changed, 65 insertions(+), 7 deletions(-)
+
+diff --git a/examples/nemo_gym/run_grpo_nemo_gym.py b/examples/nemo_gym/run_grpo_nemo_gym.py
+index 43aead9ab..98e6e57a9 100644
+--- a/examples/nemo_gym/run_grpo_nemo_gym.py
++++ b/examples/nemo_gym/run_grpo_nemo_gym.py
+@@ -154,7 +154,9 @@ def main() -> None:
+     # Get the next experiment directory with incremented ID
+     config.logger["log_dir"] = get_next_experiment_dir(config.logger["log_dir"])
+     print(f"📊 Using log directory: {config.logger['log_dir']}")
+-    if config.env.get("rollout_dir"):
++    # env.rollout_dir_per_start: each start of the driver writes its rollouts to the
++    # next exp_<n> folder of env.rollout_dir; off, all starts write to env.rollout_dir.
++    if config.env.get("rollout_dir") and config.env.get("rollout_dir_per_start"):
+         config.env["rollout_dir"] = get_next_experiment_dir(config.env["rollout_dir"])
+     if config.checkpointing["enabled"]:
+         print(
+diff --git a/nemo_rl/data/apertus2_format.py b/nemo_rl/data/apertus2_format.py
+index e40561a75..9f0711a87 100644
+--- a/nemo_rl/data/apertus2_format.py
++++ b/nemo_rl/data/apertus2_format.py
+@@ -169,6 +169,7 @@ def encode_chat_prompt(
+     system_prompt: str,
+     messages: list[dict[str, Any]],
+     tools: list[dict[str, Any]] | None,
++    history_as_sft: bool = True,
+ ) -> list[int]:
+     """Encode OpenAI-style chat messages, ending at ``<|/in|>``.
+ 
+@@ -178,6 +179,9 @@ def encode_chat_prompt(
+             ``{"thinking":"medium","tools":[]}``.
+         messages: The request's messages.
+         tools: The request's OpenAI tool definitions, or None if it has none.
++        history_as_sft: Write the assistant turns of the history as the SFT data
++            write them (``_history_message``); False gives them to from_openai as
++            they are.
+ 
+     Returns:
+         The prompt's token IDs.
+@@ -193,14 +197,16 @@ def encode_chat_prompt(
+     defaults = json.loads(system_prompt)
+     if tools and defaults.get("tools") == []:
+         del defaults["tools"]
++    if history_as_sft:
++        messages = [
++            _history_message(
++                message, index == 0 or messages[index - 1]["role"] != "assistant"
++            )
++            for index, message in enumerate(messages)
++        ]
+     try:
+         mapped = from_openai(
+-            [
+-                _history_message(
+-                    message, index == 0 or messages[index - 1]["role"] != "assistant"
+-                )
+-                for index, message in enumerate(messages)
+-            ],
++            messages,
+             # vLLM's request model adds fields of its own, which from_openai refuses.
+             tools=[
+                 {"type": tool["type"], "function": tool["function"]} for tool in tools
+diff --git a/nemo_rl/models/generation/interfaces.py b/nemo_rl/models/generation/interfaces.py
+index 84a29ab51..383c0918e 100644
+--- a/nemo_rl/models/generation/interfaces.py
++++ b/nemo_rl/models/generation/interfaces.py
+@@ -237,6 +237,10 @@ class GenerationConfig(TypedDict):
+     # Apertus 2 on the chat endpoint: file with the system frame's JSON object. Gym
+     # requests carry only chat messages, so the frame comes from here.
+     system_prompt_file: NotRequired[str | None]
++    # Apertus 2 on the chat endpoint: encode a request's history as the SFT data write
++    # it (a think at the start of each burst, reasoning fields as thinking, compact
++    # arguments). Off, the history goes to apertus-common's from_openai as it is.
++    apertus2_history_as_sft: NotRequired[bool]
+     # Apertus 2: tokens a think frame may take before vLLM closes it, so that a reply
+     # always has room within max_new_tokens. None leaves thinking unlimited.
+     thinking_token_budget: NotRequired[int | None]
+diff --git a/nemo_rl/models/generation/vllm/vllm_worker.py b/nemo_rl/models/generation/vllm/vllm_worker.py
+index 4c6f1a41e..3b4f8f5f6 100644
+--- a/nemo_rl/models/generation/vllm/vllm_worker.py
++++ b/nemo_rl/models/generation/vllm/vllm_worker.py
+@@ -473,6 +473,7 @@ class BaseVllmGenerationWorker:
+                 f"{APERTUS2_OUTPUT_FORMAT}, which defines where thinking starts and ends."
+             )
+         self.apertus2_system_prompt: Optional[str] = None
++        self.apertus2_history_as_sft = bool(self.cfg.get("apertus2_history_as_sft"))
+         if self.is_apertus2 and self.cfg["vllm_cfg"].get("expose_http_server"):
+             with open(self.cfg["system_prompt_file"], encoding="utf-8") as prompt_file:
+                 self.apertus2_system_prompt = prompt_file.read()
+diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+index e4a15b496..198b1d489 100644
+--- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
++++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+@@ -980,6 +980,7 @@ class VllmAsyncGenerationWorkerImpl(
+                                 system_prompt=worker_self.apertus2_system_prompt,
+                                 messages=messages_for_replace_prefix_tokens,
+                                 tools=apertus2_tool_dicts,
++                                history_as_sft=worker_self.apertus2_history_as_sft,
+                             )
+                         except ValueError as error:
+                             raise _invalid_apertus2_history(
+diff --git a/tests/unit/data/test_apertus2_format.py b/tests/unit/data/test_apertus2_format.py
+index 7f42fd56c..dfab910ba 100644
+--- a/tests/unit/data/test_apertus2_format.py
++++ b/tests/unit/data/test_apertus2_format.py
+@@ -284,6 +284,26 @@ def test_chat_prompt_writes_past_arguments_compact(encoding):
+     assert '<|hdr|>{"city":"Zürich"}<|/out|>' in encoding.decode_text(prompt)
+ 
+ 
++def test_chat_prompt_without_history_as_sft_gives_the_history_as_it_is(encoding):
++    call = {
++        "id": "call_1",
++        "type": "function",
++        "function": {"name": "get_weather", "arguments": '{"city": "Zürich"}'},
++    }
++    request = dict(
++        system_prompt=SYSTEM_PROMPT,
++        messages=[
++            {"role": "user", "content": "Weather?"},
++            {"role": "assistant", "content": "", "tool_calls": [call]},
++            {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
++        ],
++        tools=[WEATHER_TOOL],
++    )
++    prompt = encode_chat_prompt(TOKENIZER, **request, history_as_sft=False)
++    assert '<|hdr|>{"city": "Zürich"}<|/out|>' in encoding.decode_text(prompt)
++    assert prompt != encode_chat_prompt(TOKENIZER, **request)
++
++
+ def test_chat_prompt_keeps_past_arguments_that_are_not_json(encoding):
+     call = {
+         "id": "call_1",
+@@ -328,6 +348,7 @@ def test_a_message_apertus_common_refuses_fails_with_a_value_error():
+                 {"role": "user", "content": "Weather?"},
+             ],
+             tools=None,
++            history_as_sft=False,
+         )
+ 
+ 
+diff --git a/tests/unit/models/generation/test_vllm_generation.py b/tests/unit/models/generation/test_vllm_generation.py
+index b0c9a68a7..9a7762e92 100644
+--- a/tests/unit/models/generation/test_vllm_generation.py
++++ b/tests/unit/models/generation/test_vllm_generation.py
+@@ -1078,6 +1078,7 @@ def _apertus2_http_worker(monkeypatch, *, max_model_len):
+     worker.is_apertus2 = True
+     worker.model_name = "apertus2-tokenizer"
+     worker.apertus2_system_prompt = '{"thinking":"medium","tools":[]}'
++    worker.apertus2_history_as_sft = False
+     worker.allowed_token_ids = None
+     worker.thinking_token_budget = None
+     # Token capture in token-in mode: the ledger admitted the call with the prefix.
+@@ -1247,6 +1248,28 @@ async def test_apertus2_history_without_prefix_is_encoded_again(monkeypatch):
+     worker.token_capture.begin_call.assert_called_once()
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("history_as_sft", [False, True])
++async def test_apertus2_history_without_prefix_follows_history_as_sft(
++    monkeypatch, history_as_sft
++):
++    """policy.generation.apertus2_history_as_sft reaches the encoder of the history."""
++    worker, served, post = _apertus2_http_worker_without_prefix(monkeypatch)
++    worker.apertus2_history_as_sft = history_as_sft
++    calls = []
++
++    def encode(tokenizer_path, **kwargs):
++        calls.append(kwargs)
++        return list(_APERTUS2_PROMPT)
++
++    monkeypatch.setattr(
++        "nemo_rl.models.generation.vllm.vllm_worker_async.encode_chat_prompt", encode
++    )
++    await post(None)
++    assert [call["history_as_sft"] for call in calls] == [history_as_sft]
++    assert served["prompt_token_ids"] == _APERTUS2_PROMPT
++
++
+ @pytest.mark.asyncio
+ async def test_apertus2_history_that_cannot_be_encoded_returns_http_400(
+     monkeypatch,
+-- 
+2.43.0
+
