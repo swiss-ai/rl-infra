@@ -54,6 +54,9 @@ bash envs/prepare_harbor_verified_tasks.sh \
     ~/projects/task_datasets/harbor_verified
 ```
 
+On Clariden the store is `/capstor/store/cscs/swissai/infra01/datasets/swe_and_agentic_gym_datasets/harbor_verified_tasks`
+itself, and the script needs a `python3.12` on `PATH` (`uv python install 3.12`).
+
 This writes `tasks/<campaign>__<task>/`, `train.jsonl`, `validation.jsonl` and `task_names.txt` under
 `~/projects/task_datasets/harbor_verified`. It runs on the login node and needs only the standard
 library; nothing is pulled, because every `task.toml` names digest-pinned images.

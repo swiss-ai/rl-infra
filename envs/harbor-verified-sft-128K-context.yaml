@@ -5,15 +5,16 @@
 # Everything else is as in envs/harbor-verified-sft.yaml. One-time setup: backends/nemo-rl/apertus2/setup.sh
 # (NeMo-RL patches 0040-0042) and experiments/long-context/setup-kcp.sh. KCP needs its Megatron commit and
 # flash-linear-attention 0.5.2 at launch, as launch-code-ctx.sh sets them with KCP=1:
-#   KCP_DIR=$HOME/projects/megatron-lm-moe-apertus2-kcp; L=$SCRATCH/long-context/launch; mkdir -p $L
+#   P=$HOME/projects   # where setup-kcp.sh and the data preparation wrote; on Clariden /capstor/store/cscs/swissai/infra01/$USER/projects
+#   KCP_DIR=$P/megatron-lm-moe-apertus2-kcp; L=$SCRATCH/long-context/launch; mkdir -p $L
 #   sed "s/^MEGATRON_COMMIT=.*/MEGATRON_COMMIT=$(git -C $KCP_DIR rev-parse rl-kcp)/" \
 #       backends/nemo-rl/apertus2/pin > $L/pin-kcp-main
-#   sed "s|:@@MEGATRON_DIR@@:|:@@MEGATRON_DIR@@:$HOME/projects/fla-0.5.2:|" \
+#   sed "s|:@@MEGATRON_DIR@@:|:@@MEGATRON_DIR@@:$P/fla-0.5.2:|" \
 #       backends/nemo-rl/apertus2/edf.toml.template > $L/edf-kcp-main.toml.template
 #   MEGATRON_DIR=$KCP_DIR PIN_FILE=$L/pin-kcp-main CONTAINER_SPEC=$L/edf-kcp-main.toml.template \
 #   HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 \
 #   RUN=<run> bash run.sh envs/harbor-verified-sft-128K-context.yaml \
-#       harbor_data_dir=$HOME/projects/task_datasets/harbor_verified
+#       harbor_data_dir=$P/task_datasets/harbor_verified
 # On Clariden add PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 (or set them in site.env).
 # run.sh stages the recipe's sft_export (chonk-lc-131k-v0.3 iter_0017903, in the store) to
 # $SCRATCH/models. RECIPE=experiments/long-context/recipes/code-sftv02-32n.yaml runs on v0.2.
