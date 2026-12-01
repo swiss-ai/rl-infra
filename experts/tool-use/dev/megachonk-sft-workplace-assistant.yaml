@@ -1,0 +1,86 @@
+# Tool calls on MegaChonk SFT (recipes/megachonk-sft.yaml), on Gym's workplace assistant: 27 simulated tools, no real
+# code run; a rollout ends at the model's answer or at the sequence limit, over as many turns as it takes. NeMo-RL's chat
+# server encodes the request's tools into the system frame, returns call frames as tool calls and extends the exact
+# tokens of the last turn with each result. Written from experts/tool-use/archive/workplace-assistant-sft.yaml (Chonk),
+# with the MegaChonk settings of experts/code/dev/megachonk-sft-code-gen-tools.yaml. Data:
+# $SCRATCH/tool-test/workplace_assistant (nvidia/Nemotron-RL-agent-workplace_assistant).
+#   DEBUG=1 SIZE=32+4 bash run.sh experts/tool-use/dev/megachonk-sft-workplace-assistant.yaml
+recipe: recipes/megachonk-sft.yaml
+script: examples/nemo_gym/run_grpo_nemo_gym.py
+size: cheap
+context: 32768
+job_time: 04:00:00
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 16
+  max_num_steps: 3
+  max_num_epochs: 10
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+  max_val_samples: null
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  reward_shaping:
+    enabled: false
+  skip_zero_advantage_groups: false
+policy:
+  train_global_batch_size: 512
+  megatron_cfg:
+    env_vars:
+      NRL_CUDA_MEMORY_FRACTION: "0.78"
+  generation:
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+    stop_strings: null
+    vllm_cfg:
+      max_model_len: ${policy.max_total_sequence_length}
+      expose_http_server: true
+      http_server_serving_chat_kwargs:
+        chat_template: "{{ bos_token }}{% for message in messages %}{{ message['content'] }}{% endfor %}"
+    vllm_kwargs:
+      enable_chunked_prefill: true
+checkpointing:
+  enabled: false
+data:
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/tool-test/workplace_assistant/train.jsonl
+  validation:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/tool-test/workplace_assistant/validation.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+  _override_: true
+env:
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  rollout_dir: ${logger.log_dir}/rollouts
+  nemo_gym:
+    skip_venv_if_present: true
+    port_range_low: 5000
+    port_range_high: 5999
+    is_trajectory_collection: false
+    use_absolute_ip: true
+    place_on_generation_node: true
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          extra_body:
+            stop: []
+            stop_token_ids: [12]
+    workplace_assistant_simple_agent:
+      responses_api_agents:
+        simple_agent:
+          max_steps: 1000000
+  _override_: true
