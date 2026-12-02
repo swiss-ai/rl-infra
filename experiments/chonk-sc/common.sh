@@ -1,6 +1,6 @@
-# Shared by check.sh, run-a.sh, run-b.sh, run-s.sh, run-agent-v.sh and run-v-24k.sh (sourced, not run). Defines how runs
-# A, B, S and OV compose their configs (the same files, in the same order, as ../../run.sh and ../../run-harbor-osb.sh
-# write them), the long-context profile of runs V and OV, and the static checks of the NeMo-RL clone and the Gym checkout.
+# Shared by check.sh, run-agent-v.sh and run-v-24k.sh (sourced, not run). Defines how run OV composes its config (the
+# same files, in the same order, as ../../run-harbor-osb.sh writes them), the long-context profile of runs V and OV, and
+# the static checks of the NeMo-RL clone and the Gym checkout.
 # Needs HERE (this directory) and ROOT (the rl-infra checkout) set by the caller.
 
 APERTUS2_DIR="${ROOT}/backends/nemo-rl/apertus2"
@@ -9,7 +9,7 @@ CHONK_RECIPE="${ROOT}/recipes/apertus2-chonk-vllm-adamw.yaml"
 SC_SCRIPT=examples/run_grpo_single_controller.py
 # Run S (run B on the SFT checkpoint): main's SFT tool-call recipe (12 nodes: 8 trainer Megatron PP2
 # EP16 + 4 vLLM TP1 EP4 FP8, 16384 tokens) and SFT Harbor task, Rob's HF export of the last SFT save
-# (SFT_MODEL_SRC, staged to SFT_MODEL_DIR by run-s.sh; run-s-sft.yaml names the same directory).
+# (SFT_MODEL_SRC, staged to SFT_MODEL_DIR by run-agent-v.sh; run-s-sft.yaml names the same directory).
 SFT_RECIPE="${ROOT}/recipes/apertus2-chonk-sft-vllm-adamw-tools.yaml"
 SFT_TASK="${ROOT}/envs/harbor-osb-sft.yaml"
 # The SFT exports on /capstor and the names they are staged under in $SCRATCH/models (run.sh: sft_stage_as).
@@ -305,30 +305,9 @@ agent_v_args() {
     [[ "${MODEL_CALLS}" == 1 ]] || AGENT_V_ARGS+=(env.nemo_gym.observability_enabled=false)
 }
 
-# compose_cfg <a|b> <out.yaml>: the top-level config the launcher writes.
-#   A: ../../run.sh writes   defaults: [RECIPE, TASK]           with TASK = run-a-gsm8k.yaml
-#   B: ../../run-harbor-osb.sh writes defaults: [RECIPE, TASK, OVERLAY...]
-#      with TASK = envs/harbor-osb.yaml, OVERLAY = run-b-harbor-sc.yaml
-#   S: the same with RECIPE = SFT_RECIPE, TASK = sft_task_copy (written next to out.yaml as
-#      <out>-task.yaml), OVERLAY = run-b-harbor-sc.yaml run-s-sft.yaml
-#   O: S + ../harbor-capture-sc/opencode-sc.yaml tunnel-sc.yaml run-s-opencode.yaml (run-s.sh AGENT=opencode)
+# compose_cfg <run> <out.yaml>: the top-level config the launcher writes.
 compose_cfg() {
     case "$1" in
-        a) printf 'defaults:\n  - %s\n  - %s\n' "$(realpath "${CHONK_RECIPE}")" "$(realpath "${HERE}/run-a-gsm8k.yaml")" > "$2" ;;
-        b) printf 'defaults:\n  - %s\n  - %s\n  - %s\n' "$(realpath "${CHONK_RECIPE}")" \
-               "$(realpath "${ROOT}/envs/harbor-osb.yaml")" "$(realpath "${HERE}/run-b-harbor-sc.yaml")" > "$2" ;;
-        s) sft_task_copy "${2%.yaml}-task.yaml" || return 1
-           printf 'defaults:\n  - %s\n  - %s\n  - %s\n  - %s\n' "$(realpath "${SFT_RECIPE}")" \
-               "$(realpath "${2%.yaml}-task.yaml")" "$(realpath "${HERE}/run-b-harbor-sc.yaml")" \
-               "$(realpath "${HERE}/run-s-sft.yaml")" > "$2" ;;
-        # O: run S with AGENT=opencode (run-s.sh): + opencode-sc.yaml tunnel-sc.yaml run-s-opencode.yaml
-        o) compose_cfg s "$2" || return 1
-           printf '  - %s\n' "$(realpath "${ROOT}/experiments/harbor-capture-sc/opencode-sc.yaml")" \
-               "$(realpath "${ROOT}/experiments/harbor-capture-sc/tunnel-sc.yaml")" \
-               "$(realpath "${HERE}/run-s-opencode.yaml")" >> "$2" ;;
-        # W: run O on SWE-Lego (run-s.sh AGENT=opencode TASKS=swe-lego): + run-s-swe-lego.yaml
-        w) compose_cfg o "$2" || return 1
-           printf '  - %s\n' "$(realpath "${HERE}/run-s-swe-lego.yaml")" >> "$2" ;;
         # OV: run-agent-v.sh AGENT=opencode (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs
         # agent_v_defaults first (the recipe follows CTX)
         ov) local o agent
@@ -336,7 +315,7 @@ compose_cfg() {
            verified_task_copy "${2%.yaml}-task.yaml" || return 1
            printf 'defaults:\n  - %s\n  - %s\n' "${AGENT_V_RECIPE}" "$(realpath "${2%.yaml}-task.yaml")" > "$2"
            while read -r o; do printf '  - %s\n' "$(realpath "${o}")" >> "$2"; done < <(agent_v_overlays "${agent}") ;;
-        *) echo "compose_cfg: run must be a, b, s, o, w or ov" >&2; return 1 ;;
+        *) echo "compose_cfg: run must be ov" >&2; return 1 ;;
     esac
 }
 
@@ -386,7 +365,7 @@ check_nemo_rl_clone() {
     grep -q "class TruncatedBurstError" "${d}/nemo_rl/data/apertus2_format.py" 2>/dev/null \
         && ok "NeMo-RL patch 0052: TruncatedBurstError in apertus2_format.py" \
         || bad "NeMo-RL patch 0052 missing (TruncatedBurstError in nemo_rl/data/apertus2_format.py); run backends/nemo-rl/apertus2/setup.sh"
-    # NeMo-RL patch 0053: logprob outlier dump (off unless run-s-lpdump.yaml sets NRL_LOGPROB_DUMP_DIR)
+    # NeMo-RL patch 0053: logprob outlier dump (off unless NRL_LOGPROB_DUMP_DIR is set)
     grep -q "NRL_LOGPROB_DUMP_DIR" "${d}/nemo_rl/algorithms/loss/logprob_dump.py" 2>/dev/null \
         && ok "NeMo-RL patch 0053: nemo_rl/algorithms/loss/logprob_dump.py" \
         || bad "NeMo-RL patch 0053 missing (nemo_rl/algorithms/loss/logprob_dump.py); run backends/nemo-rl/apertus2/setup.sh"
@@ -421,12 +400,12 @@ check_nemo_rl_clone() {
     return "${fails}"
 }
 
-# check_gym_capture: the shared Gym checkout of this clone has what run B needs: setup-gym.sh
+# check_gym_capture: the shared Gym checkout of this clone has what runs V and OV need: setup-gym.sh
 # applied the current patches/gym set (its stamp, a hash of all patches, matches), with rl-infra
 # Gym patch 0014 (harbor_agent hands the agent the rollout-prefixed model URL, base_url_for_run;
 # without it capture records nothing and every row is rejected, job 5236016) and 0015
-# (_should_mask: under capture empty output is not masked, failed trials still are). Same marker
-# as ../harbor-capture-sc/run.sh; 0022 (capture ignores think-wrapped reasoning, needed by run S); and
+# (_should_mask: under capture empty output is not masked, failed trials still are);
+# 0022 (capture ignores think-wrapped reasoning, needed by the SFT checkpoint); and
 # 0024 (streaming under capture, needed by OpenCode).
 # Returns the number of failures.
 check_gym_capture() {

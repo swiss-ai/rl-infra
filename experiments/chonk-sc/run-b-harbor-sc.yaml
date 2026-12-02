@@ -2,10 +2,11 @@
 # ../../run-harbor-osb.sh over ../../recipes/apertus2-chonk-vllm-adamw.yaml (12 nodes: 8 trainer
 # EP32 + 4 vLLM EP4) and ../../envs/harbor-osb.yaml (Harbor micro-tasks under $HARBOR_ROOT,
 # Terminus-2, 8 prompts x 8 generations = 64 sandboxes, 4096 tokens total, 1024 new tokens per
-# turn, train_global_batch_size 64). Launched by run-b.sh.
+# turn, train_global_batch_size 64). Run OV (run-agent-v.sh) merges it after the recipe and the task copy
+# (common.sh agent_v_overlays); the later overlays and the launcher's overrides set run OV's own values.
 #
 # Adds what SC needs and turns on token capture at the model endpoint (needs the Gym checkout
-# the current patches/gym set incl. rl-infra Gym patches 0014 + 0015; run-b.sh checks it). Plan: research
+# the current patches/gym set incl. rl-infra Gym patches 0014 + 0015; common.sh check_gym_capture checks it). Plan: research
 # report 2026-11-04-chonk-single-controller-feasibility.md, sections 1 and 5 (run 2).
 
 grpo:
@@ -22,8 +23,7 @@ grpo:
 # 4096 (8192 OOMs on 12 nodes, job 5186694)
 
 # TransferQueue data plane, mandatory for SC. impl transfer_queue, backend simple and
-# num_storage_units ${mul:2, ${cluster.num_nodes}} (= 24 on 12 nodes) come from grpo_math_1B.yaml;
-# do not copy the 1-node value 2 from ../harbor-capture-sc/terminus-sc.yaml.
+# num_storage_units ${mul:2, ${cluster.num_nodes}} (= 24 on 12 nodes) come from grpo_math_1B.yaml.
 data_plane:
   enabled: true
 
@@ -33,7 +33,8 @@ async_rl:
     # 0 = synchronous. 5184052 used max_trajectory_age_steps 1, which is lookahead 1 here (run C)
     max_lookahead_versions: 0
   recompute_kv_cache_after_weight_updates: true
-  # one chunk per step (memory: see run-a-gsm8k.yaml)
+  # one chunk per step: with streaming SC keeps the train grad buffers resident during the next
+  # chunk's log-prob pass, and Chonk on 12 nodes has no memory to spare
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   # 8 prompt groups x 8 = 64 rollouts in flight; the harbor concurrency (64, derived in
   # harbor-osb.yaml) must be >= max_inflight_prompts x generations or rollouts queue inside Gym

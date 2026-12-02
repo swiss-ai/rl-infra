@@ -10,7 +10,7 @@
 # Env: VERIFIED_STORE (default the capstor store HANGANG mirrors), HARBOR_ROOT ($SCRATCH/osb/harbor_verified),
 # COLLECT_ARGS (default --include-unverified when the store has no tasks.csv, as on HANGANG), RUN, JOB_TIME
 # (02:00:00), PARTITION (normal), DRIVER_RETRIES (0), RL_REGISTRY_CRED_FILE (~/.rl_registry_cred), OPENSANDBOX_API_KEY_FILE (~/.opensandbox_token),
-# APERTUS_COMMON_URL (SSH, as run-s.sh), EXCLUDE_CAMPAIGNS (regex, default swe-rebench-v2\.1-rl; empty = all),
+# APERTUS_COMMON_URL (SSH, as run-agent-v.sh), EXCLUDE_CAMPAIGNS (regex, default swe-rebench-v2\.1-rl; empty = all),
 # EXCLUDE_TASKS (regex on the task part after `<campaign>__`, default the 5 tasks whose verifier timed out in
 # job 5356101; empty = none), RECIPE (default recipes/apertus2-chonk-sft19374-alps-vllm-adamw-tools.yaml),
 # REGISTRY_CHECK (1: the first task's images must be pullable before submitting; pod: plus one test pod; 0: skip).
@@ -74,7 +74,7 @@ bash "${ROOT}/experiments/osb-reach/registry_precheck.sh" "${TRAIN}" "${HARBOR_R
 # exported before use: in `RUN=x bash run.sh ... $RUN` the argument's $RUN is expanded by the calling shell first
 export RUN="${RUN:-sft19374-harbor-verified-$(date +%Y%m%d-%H%M%S)}"
 export JOB_TIME="${JOB_TIME:-02:00:00}"
-# as run-s.sh: run.sh's default is sites/alps.env's RUN_PARTITION=preemptable, which exists on Clariden only
+# as run-agent-v.sh: run.sh's default is sites/alps.env's RUN_PARTITION=preemptable, which exists on Clariden only
 # (Daint: normal); one attempt, so a failed smoke test leaves one set of trial dirs
 export PARTITION="${PARTITION:-normal}" DRIVER_RETRIES="${DRIVER_RETRIES:-0}"
 export APERTUS_COMMON_URL="${APERTUS_COMMON_URL:-git@github.com:swiss-ai/apertus-common.git}"

@@ -1,24 +1,23 @@
 #!/bin/bash
 # Step 0 for the Chonk Single-Controller runs: static checks on the login node, no GPU, no sbatch.
-#   bash experiments/chonk-sc/check.sh [overrides...]      (overrides as you would pass to run-a/-b/-s.sh)
+#   bash experiments/chonk-sc/check.sh [overrides...]      (overrides as you would pass to run-agent-v.sh)
 #
 #   (b) the merged NeMo-RL clone ($NEMO_RL_DIR): pinned PRs merged, NVIDIA-NeMo/RL#2517 removed the
 #       async_engine assert for vLLM EP != TP, f196's refit/membership/token-capture code survived
 #       the -Xtheirs merge (grep markers, see common.sh)
-#   (c) runs B and S: the Gym checkout carries the current patches/gym set, incl. 0014 + 0015
-#   (a) composes the run A, B and S configs exactly as run-a.sh / run-b.sh / run-s.sh will, then resolves and
-#       validates them with the clone's own NeMo-RL code (check.py: load_config, the launcher's
+#   (c) run OV: the Gym checkout carries the current patches/gym set, incl. 0014 + 0015
+#   (a) composes the run OV config exactly as run-agent-v.sh will, then resolves and
+#       validates it with the clone's own NeMo-RL code (check.py: load_config, the launcher's
 #       overrides, MasterConfig, validate_single_controller_config, setup's config-only checks)
 #       and prints the resolved values that matter; with yq, also launch.sh's preflight.sh.
 # Exits non-zero on any failure.
 #
-# Env: RUNS ("a b s", default; "o" = run S with AGENT=opencode, check it without the smoke overrides; "w" = o with TASKS=swe-lego, on its own;
-# "ov" = run-agent-v.sh AGENT=opencode on the verified tasks, on its own (RUNS=ov), with
+# Env: RUNS ("ov", default: run-agent-v.sh AGENT=opencode on the verified tasks, with
 # run-agent-v.sh's env (SMOKE, STEPS, PROMPTS, SANDBOXES, CTX, GATEWAY_PROXY, MODEL_CALLS, HARBOR_ROOT, the long-context
 # knobs of common.sh: CTX=65536 checks the 64K profile, ...) and its command-line overrides; credential files are only
 # tested for presence), CHECK_PYTHON (a Python >= 3.12 with omegaconf, hydra-core, pydantic;
 # default: a venv in $SCRATCH/chonk-sc-check/venv, created on first use with pip from PyPI),
-# HARBOR_ROOT (default $SCRATCH/osb/harbor_micro). Packages the config code imports but the venv
+# HARBOR_ROOT (default $SCRATCH/osb/harbor_verified). Packages the config code imports but the venv
 # lacks (torch, ray, vllm, ...) are stubbed by check.py and listed; for a check without stubs run
 # it in the job image instead (README.md, "Step 0").
 set -uo pipefail
@@ -28,14 +27,12 @@ ROOT="$(cd "${HERE}/../.." && pwd)"
 APERTUS2_DIR="${ROOT}/backends/nemo-rl/apertus2"
 source "${ROOT}/sites/load.sh" && rl_infra_load "${APERTUS2_DIR}/env" || exit 1
 source "${HERE}/common.sh"
-RUNS="${RUNS:-a b s}"
+RUNS="${RUNS:-ov}"
 WORK="${SCRATCH}/chonk-sc-check"
 mkdir -p "${WORK}"
 # what the driver resolves ${oc.env:...} against: driver.sh exports RL_INFRA_DIR,
 # run-harbor-osb.sh the Harbor paths and the registry placeholders
 export SCRATCH RL_INFRA_DIR="${ROOT}"
-# run W reads the SWE-Lego tasks (run-s.sh TASKS=swe-lego); check it on its own (RUNS=w)
-if [[ " ${RUNS} " == *" w "* ]]; then export HARBOR_ROOT="${HARBOR_ROOT:-${SCRATCH}/osb/swe_lego_v05}"; fi
 # run OV reads the verified tasks (run-agent-v.sh); check it on its own (RUNS=ov)
 AV_RUNS=0
 if [[ " ${RUNS} " == *" ov "* ]]; then
@@ -52,21 +49,21 @@ fi
 export HARBOR_ROOT="${HARBOR_ROOT:-${SCRATCH}/osb/harbor_micro}"
 export HARBOR_TASKS_DIR="${HARBOR_TASKS_DIR:-${HARBOR_ROOT}/tasks}"
 export RL_REGISTRY_USERNAME="${RL_REGISTRY_USERNAME:-anonymous}" RL_REGISTRY_PASSWORD="${RL_REGISTRY_PASSWORD:-unused}"
-# run S: run-s.sh exports the path (never read here)
+# run-agent-v.sh exports the path (never read here)
 export RL_REGISTRY_CRED_FILE="$(realpath -m "${RL_REGISTRY_CRED_FILE:-${HOME}/.rl_registry_cred}")"
-# run S: what run-s.sh and run-harbor-osb.sh export (paths and labels only; the key is never read here)
+# what run-agent-v.sh and run-harbor-osb.sh export (paths and labels only; the key is never read here)
 export OPENSANDBOX_API_KEY_FILE="${OPENSANDBOX_API_KEY_FILE:-${HOME}/.opensandbox_token}"
 export NEMO_GYM_USER="${NEMO_GYM_USER:-${USER}}" NEMO_GYM_WORKLOAD="${NEMO_GYM_WORKLOAD:-chonk-harbor-sft-sc}"
 export NEMO_GYM_RUN_ID="${NEMO_GYM_RUN_ID:-chonk-sc-check-s}"
-# run O (run S with AGENT=opencode): what run-s.sh exports for tunnel-sc.yaml
+# what run-agent-v.sh exports for tunnel-sc.yaml
 export CHISEL_DIR="${CHISEL_DIR:-${SCRATCH}/chisel}"
 total=0
 
 echo "== (b) NeMo-RL clone"
 check_nemo_rl_clone; total=$((total + $?))
 
-if [[ " ${RUNS} " == *" b "* || " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "* || " ${RUNS} " == *" w "* || "${AV_RUNS}" == 1 ]]; then
-    echo "== (c) Gym checkout for runs B and S (token capture)"
+if [[ "${AV_RUNS}" == 1 ]]; then
+    echo "== (c) Gym checkout (token capture)"
     check_gym_capture; total=$((total + $?))
 fi
 for run in ${RUNS}; do
@@ -126,7 +123,7 @@ else
         if command -v yq >/dev/null; then
             echo "   preflight.sh (as launch.sh runs it before sbatch):"
             # as launch.sh: the driver's cluster.* overrides first, the run launcher's JOB_TIME default
-            case "${run}" in a) jt=01:30:00 ;; b) jt=02:30:00 ;; w) jt=04:00:00 ;; ov) jt=08:00:00 ;; *) jt=03:00:00 ;; esac
+            case "${run}" in ov) jt=08:00:00 ;; *) jt=03:00:00 ;; esac
             NEMO_RL_DIR="${NEMO_RL_DIR}" JOB_TIME="${JOB_TIME:-${jt}}" \
                 bash "${ROOT}/backends/nemo-rl/preflight.sh" "${cfg}" "${nodes}" \
                 cluster.num_nodes="${nodes}" cluster.gpus_per_node=4 ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} "$@" | sed 's/^/   | /'
@@ -138,11 +135,9 @@ else
 fi
 
 echo "== inputs on scratch (warnings only)"
-model="${SCRATCH}/models/apertus2-chonk-lc-iter3576"
-[[ -d "${model}" ]] && echo "  ok    model ${model}" || echo "  WARN  model ${model} missing (run.sh, i.e. run A, stages it; run B does not)"
-if [[ " ${RUNS} " == *" b "* || " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "* || " ${RUNS} " == *" w "* || "${AV_RUNS}" == 1 ]]; then
+if [[ "${AV_RUNS}" == 1 ]]; then
     for f in "${HARBOR_ROOT}/train.jsonl" "${HARBOR_ROOT}/validation.jsonl" "${HARBOR_TASKS_DIR}"; do
-        [[ -e "${f}" ]] && echo "  ok    ${f}" || echo "  WARN  ${f} missing (runs B and S need it)"
+        [[ -e "${f}" ]] && echo "  ok    ${f}" || echo "  WARN  ${f} missing (run OV needs it)"
     done
 fi
 if [[ "${AV_RUNS}" == 1 ]]; then
@@ -175,19 +170,19 @@ if [[ "${AV_RUNS}" == 1 ]]; then
             || echo "  note  ${SFT_MODEL_SRC} has no MODELING_SOURCE: staged as a copy of its small files with linked shards"
     fi
 fi
-if [[ " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "* || " ${RUNS} " == *" w "* || "${AV_RUNS}" == 1 ]]; then
+if [[ "${AV_RUNS}" == 1 ]]; then
     [[ -r "${SFT_MODEL_SRC}/config.json" && -r "${SFT_MODEL_SRC}/model.safetensors.index.json" ]] \
         && echo "  ok    SFT export ${SFT_MODEL_SRC}: $(find "${SFT_MODEL_SRC}/" -maxdepth 1 -name '*.safetensors' | wc -l) shards" \
-        || echo "  WARN  SFT export ${SFT_MODEL_SRC}: no readable config.json + model.safetensors.index.json (run S needs it)"
+        || echo "  WARN  SFT export ${SFT_MODEL_SRC}: no readable config.json + model.safetensors.index.json (run OV needs it)"
     [[ -f "${SFT_MODEL_DIR}/MODELING_SOURCE" ]] && echo "  ok    staged ${SFT_MODEL_DIR}" \
-        || echo "  note  ${SFT_MODEL_DIR} not staged yet (run-s.sh stages it)"
+        || echo "  note  ${SFT_MODEL_DIR} not staged yet (run-agent-v.sh stages it)"
     # what a filesystem outage can leave behind (Alps, 2026-11-13) and a presence check misses: shard links
     # that no longer resolve, and a harbor_agent venv an interrupted build left without Harbor, which Gym
     # reuses anyway (skip_venv_if_present, cli/setup_command.py: bin/python + bin/activate suffice)
     if [[ -d "${SFT_MODEL_DIR}" ]]; then
         broken="$(find "${SFT_MODEL_DIR}/" -maxdepth 1 -xtype l | wc -l)"
         (( broken == 0 )) && echo "  ok    staged links resolve" \
-            || echo "  WARN  ${broken} broken link(s) in ${SFT_MODEL_DIR}: delete the directory, run-s.sh stages it again"
+            || echo "  WARN  ${broken} broken link(s) in ${SFT_MODEL_DIR}: delete the directory, run-agent-v.sh stages it again"
     fi
     want="$(sed -nE 's/^harbor @ .*@v([0-9.]+).*/\1/p' \
         "${NEMO_RL_DIR}/3rdparty/Gym-workspace/Gym/responses_api_agents/harbor_agent/requirements.txt" 2>/dev/null)"
@@ -207,7 +202,7 @@ if [[ " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "* || " ${RUNS} " == *" w "*
     done
     [[ -n "${seen}" ]] || echo "  note  no harbor_agent venv yet (the run builds it)"
     [[ -r "${OPENSANDBOX_API_KEY_FILE}" ]] && echo "  ok    key file ${OPENSANDBOX_API_KEY_FILE}" \
-        || echo "  WARN  no OpenSandbox key file ${OPENSANDBOX_API_KEY_FILE} (run S reads it)"
+        || echo "  WARN  no OpenSandbox key file ${OPENSANDBOX_API_KEY_FILE} (run OV reads it)"
 fi
 
 if (( total )); then echo "== step 0: ${total} failure(s)"; exit 1; fi

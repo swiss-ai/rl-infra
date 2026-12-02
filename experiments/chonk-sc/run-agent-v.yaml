@@ -45,7 +45,7 @@ env:
     policy_model:
       responses_api_models:
         vllm_model:
-          # LIMITATION, workaround of job 5316800 (run-s-opencode.yaml header): echoed thinking is dropped instead
+          # LIMITATION, workaround of job 5316800: echoed thinking is dropped instead
           # of sent as `reasoning`, which apertus-common's from_openai refuses when a history is encoded again.
           # The agent echoes the reply with its <think> block; keep until the apertus-common fix is merged.
           uses_interleaved_reasoning: false

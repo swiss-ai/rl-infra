@@ -7,7 +7,7 @@
 # its overlay run-<tag>.yaml, check.py)
 # The agent calls the model through the per-pod chisel tunnel (pod 127.0.0.1:8000 -> policy_model), and the token
 # IDs come from Gym's token capture at the model endpoint, so these runs go through the Single Controller
-# (examples/run_grpo_single_controller.py via ../../run-harbor-osb.sh, as run-s.sh), not run V's Gym entrypoint,
+# (examples/run_grpo_single_controller.py via ../../run-harbor-osb.sh), not run V's Gym entrypoint,
 # which has no token capture. Layout as run-v-24k.sh: 24576 tokens on 20 nodes (16 trainer EP32 + 4 vLLM).
 # Long context (CTX > 24576, e.g. CTX=65536): run-v-24k.sh's long-context profile (common.sh long_ctx_defaults:
 # SFT v0.2, thinking high, CP8 KCP at 64K, 16384 tokens per turn, 100 turns, agent cap 3000 s, OpenCode 2940 s,
@@ -34,7 +34,7 @@
 # AGENT_CAP, TTL, MASK_AGENT_TIMEOUT, MASK_OVERFLOW, KCP_MEGATRON_DIR, KCP_FLA_DIR, KCP_EDF_NAME, HANG_*),
 # and as run-v.sh: VERIFIED_STORE, HARBOR_ROOT ($SCRATCH/osb/harbor_verified), COLLECT_ARGS, EXCLUDE_CAMPAIGNS,
 # EXCLUDE_TASKS, RL_REGISTRY_CRED_FILE (~/.rl_registry_cred), OPENSANDBOX_API_KEY_FILE (~/.opensandbox_token);
-# as run-s.sh: SFT_MODEL_SRC, SFT_EDF_NAME, ACCOUNT, PARTITION (normal), DRIVER_RETRIES (0), OVERLAY;
+# SFT_MODEL_SRC, SFT_EDF_NAME, ACCOUNT, PARTITION (normal), DRIVER_RETRIES (0), OVERLAY;
 # REGISTRY_CHECK (1: before setup, the robot account must be able to pull the first task's images, else no
 # submission; pod: also one test pod with the task's resources, up to 600 s; 0: skip; ../osb-reach/registry_precheck.sh).
 # Harbor trial dirs: $SCRATCH/harbor-jobs/<RUN> (as run V). Pods carry run=<RUN> (reaper filter).
@@ -111,7 +111,7 @@ export PARTITION="${PARTITION:-normal}" DRIVER_RETRIES="${DRIVER_RETRIES:-0}"
 # below replace both uses, this keeps the config resolvable either way
 export RL_USER_HOME="${HOME}"
 
-# --- setup as run-s.sh: apertus-common overlay in an EDF of its own, the SFT export staged -----------------------
+# --- setup: apertus-common overlay in an EDF of its own, the SFT export staged -----------------------------------
 export APERTUS_COMMON_URL="${APERTUS_COMMON_URL:-git@github.com:swiss-ai/apertus-common.git}"
 source "${PIN_FILE}"
 export EDF_NAME="${SFT_EDF_NAME}"

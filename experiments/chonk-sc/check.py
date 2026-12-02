@@ -1,6 +1,6 @@
-"""Step 0 for runs A and B: resolve a composed config exactly as the SC driver does and validate it.
+"""Step 0 for run OV: resolve a composed config exactly as the SC driver does and validate it.
 
-    python check.py <nemo_rl_dir> <composed.yaml> <expect: a|b> [overrides...]
+    python check.py <nemo_rl_dir> <composed.yaml> <expect: ov> [overrides...]
 
 Mirrors examples/run_grpo_single_controller.py up to setup: load_config, the launcher's
 command-line overrides (parse_hydra_overrides), OmegaConf resolve, MasterConfig(**config) (pydantic
@@ -313,11 +313,15 @@ if AV:
     av_cp, av_kcp = knob("CP", 1), knob("KCP", 0)
     av_max_new, av_turns = knob("MAX_NEW", 6144), knob("MAX_TURNS", 30)
     av_cap, av_ttl = knob("AGENT_CAP", 1800), knob("TTL", 3600)
-expect("cluster.num_nodes", cl["num_nodes"], (20 if av_ctx > 16384 else 12) if AV else 12)
+if not AV:
+    fail(f"no expectations for run {EXPECT!r}: check.sh composes run ov only (common.sh compose_cfg)")
+    print(f"  => {len(failures)} failure(s)")
+    sys.exit(1)
+expect("cluster.num_nodes", cl["num_nodes"], 20 if av_ctx > 16384 else 12)
 expect("vLLM nodes", gen_nodes, 4)
 expect("vLLM TP/EP", (vl["tensor_parallel_size"], vl["expert_parallel_size"]), (1, 4))
 expect("vllm_cfg.async_engine", vl["async_engine"], True)
-expect("grpo.max_num_steps", g.max_num_steps, av_steps if AV else 3)
+expect("grpo.max_num_steps", g.max_num_steps, av_steps)
 expect("sampler", (a.sampler.name, a.sampler.max_lookahead_versions), ("in_order", 0))
 expect("one chunk per step (min_groups_for_streaming_train)", a.min_groups_for_streaming_train, prompts)
 expect("max_inflight_prompts", a.max_inflight_prompts, prompts)
@@ -326,192 +330,116 @@ expect("data_plane num_storage_units", storage_units, 2 * cl["num_nodes"])
 expect("generation_fleet_health.enabled", a.generation_fleet_health.enabled, False)
 expect("checkpointing.enabled", ck["enabled"], False)
 expect("stall_action", a.stall_watchdog.stall_action, "abort")
-if EXPECT in ("a", "b"):
-    expect("trainer PP/EP", (mg.get("pipeline_model_parallel_size"), mg.get("expert_model_parallel_size")), (1, 32))
-if EXPECT == "a":
-    expect("prompts x generations", (prompts, gens), (32, 16))
-    expect("train_global_batch_size", p["train_global_batch_size"], 512)
-    expect("max_total_sequence_length", p["max_total_sequence_length"], 2048)
-    expect("env.should_use_nemo_gym", use_gym, False)
-    expect("token_capture.enabled", mc.token_capture.enabled, False)
-else:
-    hcfg = mc.env["nemo_gym"]["harbor_agent"]["responses_api_agents"]["harbor_agent"]
-    expect("prompts x generations", (prompts, gens), (av_prompts, 8) if AV else (8, 8))
-    expect("train_global_batch_size", p["train_global_batch_size"], av_prompts * 8 if AV else 64)
-    expect("env.should_use_nemo_gym", use_gym, True)
-    expect("token_capture.enabled", mc.token_capture.enabled, True)
-    expect("rollout_failure infra/data attempts", (rf.max_infra_attempts_per_prompt, rf.max_data_attempts_per_prompt), (2, 2))
-    if EXPECT == "b":
-        expect("max_total_sequence_length", p["max_total_sequence_length"], 4096)
-        expect("max_new_tokens", gen["max_new_tokens"], 1024)
-        expect("rollout_timeout_s", rf.nemo_gym.rollout_timeout_s, 1800)
-        expect("stall_timeout_s", a.stall_watchdog.stall_timeout_s, 2100)
-    elif AV:
-        # run OV: the verified task file (run V) on SC with an in-pod agent (run-agent-v.yaml header)
-        osb = mc.env["nemo_gym"]["sandbox"]["opensandbox"]
-        kw = hcfg["harbor_agent_kwargs"]
-        spo = hcfg["harbor_environment_kwargs"]["sandbox_provider_options"]
-        ng = mc.env["nemo_gym"]
-        vm = ng["policy_model"]["responses_api_models"]["vllm_model"]
-        tun = hcfg["harbor_environment_kwargs"].get("model_tunnel") or {}
-        dp = ENV.get("AGENT_V_DP")
-        trainer_gpus = (cl["num_nodes"] - gen_nodes) * cl["gpus_per_node"]
-        pp = mg.get("pipeline_model_parallel_size") or 1
-        tp, cp = mg.get("tensor_model_parallel_size") or 1, mg.get("context_parallel_size") or 1
-        expect("trainer PP/EP", (pp, mg.get("expert_model_parallel_size")), (2, 32 if av_ctx > 16384 else 16))
-        if dp:
-            expect("trainer data-parallel size (GPUs / TP / PP / CP)", trainer_gpus // (tp * pp * cp), int(dp))
-            expect("batch is a multiple of the data-parallel size", p["train_global_batch_size"] % int(dp), 0)
-        expect("max_total_sequence_length = CTX", p["max_total_sequence_length"], av_ctx)
-        expect("packing train/logprob mb tokens = CTX",
-               (p["sequence_packing"].get("train_mb_tokens"), p["sequence_packing"].get("logprob_mb_tokens")), (av_ctx, av_ctx))
-        if av_ctx > 16384:
-            expect("VLLM_ALLOW_LONG_MAX_MODEL_LEN for the vLLM workers (as run-v-24k.sh)",
-                   str((vl.get("env_vars") or {}).get("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "")).strip("'\""), "1")
-        expect("vllm max_model_len follows CTX", vl.get("max_model_len"), av_ctx)
-        expect("max_new_tokens (MAX_NEW)", gen["max_new_tokens"], av_max_new)
-        expect("output_format", gen.get("output_format"), "apertus2")
-        expect("stop_token_ids", gen.get("stop_token_ids"), [12])
-        expect("vllm_cfg.logprobs_mode (see run-s-sft.yaml)", vl.get("logprobs_mode"), "processed_logprobs")
-        # long context (common.sh long_ctx_defaults): thinking, context parallelism, trainer memory and NCCL limits
-        frame = "apertus2-system-high.json" if ENV.get("THINKING") == "high" else "apertus2-system.json"
-        expect(f"system frame (THINKING {ENV.get('THINKING')})", os.path.basename(str(gen.get("system_prompt_file"))), frame)
-        expect("thinking_token_budget (none)", gen.get("thinking_token_budget"), None)
-        expect("trainer context_parallel_size (CP)", cp, av_cp)
-        if av_cp > 1:
-            expect("make_sequence_length_divisible_by = 2 x CP", p.get("make_sequence_length_divisible_by"), 2 * av_cp)
-        expect("linear_attention_cp_impl (KCP)", (mg.get("model_overrides") or {}).get("linear_attention_cp_impl"),
-               "kcp" if av_kcp == 1 else None)
-        mev = mg.get("env_vars") or {}
-        expect("NRL_CUDA_MEMORY_FRACTION (CAP)", str(mev.get("NRL_CUDA_MEMORY_FRACTION", "")).strip("'\""), ENV.get("CAP", ""))
-        expect("NRL_NCCL_TIMEOUT_MINUTES (NCCL_MIN)", str(mev.get("NRL_NCCL_TIMEOUT_MINUTES", "")).strip("'\""), ENV.get("NCCL_MIN", ""))
-        # normpath both: the config concatenates ${oc.env:SCRATCH}/models/..., and CSCS's SCRATCH ends in '/'
-        expect("model is the SFT export staged by the launcher (SFT_CKPT)", os.path.normpath(p["model_name"]),
-               os.path.normpath(os.path.join(ENV.get("SCRATCH", ""), "models", os.path.basename(ENV.get("SFT_MODEL_DIR", "")))))
-        # one prompt group, worst case: two pod creates (<= 1800 s each) + agent cap + verifier cap 1200 s
-        expect("rollout_timeout_s (run-agent-v.yaml; AGENT_CAP + 4800)", rf.nemo_gym.rollout_timeout_s, av_cap + 4800)
-        expect("stall_timeout_s (rollout_timeout_s + 300)", a.stall_watchdog.stall_timeout_s, av_cap + 5100)
-        expect("training rows: the filtered verified rows", mc.data["train"]["data_path"], ENV.get("AGENT_V_TRAIN"))
-        expect("dataset alias verified -> HARBOR_ROOT/tasks",
-               (hcfg["harbor_datasets"].get("verified") or {}).get("local_dataset_path"), f"{ENV.get('HARBOR_ROOT')}/tasks")
-        expect("image_auth: credentials file for rl-registry only, no password in the config",
-               ("image_auth" in spo, spo.get("image_auth_file"), spo.get("image_auth_registry")),
-               (False, ENV.get("RL_REGISTRY_CRED_FILE"), "rl-registry.swissai.svc.cscs.ch"))
-        expect("secure_access", spo.get("secure_access"), True)
-        expect("registry_cred_file", mc.get("registry_cred_file") if isinstance(mc, dict) else getattr(mc, "registry_cred_file", None),
-               ENV.get("RL_REGISTRY_CRED_FILE"))
-        expect("OpenSandbox key only as a file path (api_key null)", (osb["connection"].get("api_key"), bool(osb["connection"].get("api_key_file"))), (None, True))
-        expect("use_server_proxy (GATEWAY_PROXY)", osb["connection"].get("use_server_proxy"), ENV.get("GATEWAY_PROXY") == "1")
-        expect("create.deadline_s (Gym 0040)", (osb.get("create") or {}).get("deadline_s"), 1200)
-        expect("pod label run = NEMO_GYM_RUN_ID (the reaper's filter)", osb["attribution"].get("run"), ENV.get("NEMO_GYM_RUN_ID"))
-        expect("pod label harbor-dataset", (hcfg["harbor_environment_kwargs"].get("sandbox_metadata") or {}).get("harbor-dataset"), "verified")
-        expect("harbor concurrency = SANDBOXES", hcfg["concurrency"], int(ENV["SANDBOXES"]))
-        expect("harbor agent / verifier max timeout (AGENT_CAP)",
-               (hcfg.get("harbor_agent_max_timeout"), hcfg.get("harbor_verifier_max_timeout")), (av_cap, 1200))
-        ttl = hcfg["harbor_environment_kwargs"].get("sandbox_ttl_s")
-        expect("sandbox_ttl_s (TTL)", ttl, av_ttl)
-        (ok if ttl >= av_cap + 1200 else fail)(f"sandbox_ttl_s {ttl} >= agent cap + verifier cap {av_cap + 1200}")
-        expect("harbor_environment_build_timeout_multiplier", hcfg.get("harbor_environment_build_timeout_multiplier"), 5.0)
-        expect("harbor_mask_infra (Gym 0041)", hcfg.get("harbor_mask_infra"), True)
-        expect("harbor_mask_agent_timeout (MASK_AGENT_TIMEOUT, rule ii)", bool(hcfg.get("harbor_mask_agent_timeout")),
-               ENV.get("MASK_AGENT_TIMEOUT") == "1")
-        expect("harbor_mask_context_overflow (MASK_OVERFLOW, rule i, Gym 0043)", bool(hcfg.get("harbor_mask_context_overflow")),
-               ENV.get("MASK_OVERFLOW") == "1")
-        expect("harbor_jobs_dir", hcfg.get("harbor_jobs_dir"), ENV.get("AGENT_V_JOBS"))
-        expect("model URL is the tunnel's pod end", (hcfg.get("harbor_model_base_url"), tun.get("pod_port")),
-               ("http://127.0.0.1:8000", 8000))
-        expect("chisel dir", tun.get("chisel_dir"), ENV.get("CHISEL_DIR"))
-        expect("chisel in the pod: Breithorn's mount (Gym 0047)", (tun.get("pod_install"), tun.get("pod_binary")),
-               ("mounted", f"/opt/rl-tools/chisel/{ENV.get('CHISEL_VERSION') or '1.12.0'}/chisel"))
-        expect("harbor_agent_name null", hcfg.get("harbor_agent_name"), None)
-        expect("max_turns (MAX_TURNS)", kw.get("max_turns"), av_turns)
-        expect("interleaved_thinking", kw.get("interleaved_thinking"), False)
-        expect("model_info (context, per-turn output)",
-               (kw["model_info"]["max_input_tokens"], kw["model_info"]["max_output_tokens"]), (av_ctx, av_max_new))
-        if EXPECT == "ov":
-            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenCodeNemoGym")
-            expect("OpenCode version / install / binary (Gym 0047: Breithorn's mount)",
-                   (kw.get("version"), kw.get("opencode_install"), kw.get("opencode_bin")),
-                   ("1.17.11", "mounted", "/opt/rl-tools/opencode/1.17.11/opencode"))
-            expect("opencode_workdir unset (the task's WORKDIR, run-ov.yaml)", kw.get("opencode_workdir"), None)
-            expect("OpenCode timeout (OPENCODE_TIMEOUT_SEC, default agent cap - 60)", kw.get("opencode_timeout_sec"),
-                   int(ENV.get("OPENCODE_TIMEOUT_SEC") or av_cap - 60))
-            (ok if kw.get("opencode_timeout_sec") < av_cap else fail)(
-                f"OpenCode timeout {kw.get('opencode_timeout_sec')} < agent cap {av_cap}")
-        expect("sampling_overrides = train profile",
-               dict(vm.get("sampling_overrides") or {}),
-               {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})
-        expect("stop_token_ids travel with each request", (vm.get("extra_body") or {}).get("stop_token_ids"), [12])
-        expect("uses_interleaved_reasoning (workaround, job 5316800)", vm.get("uses_interleaved_reasoning"), False)
-        cap = str(ng.get("model_call_capture_dir") or "")
-        expect("Gym model-call capture (MODEL_CALLS), dir next to the trial dirs",
-               (ng.get("observability_enabled"), cap), (ENV.get("MODEL_CALLS") == "1", f"{ENV.get('AGENT_V_JOBS')}/model-calls"))
-    else:
-        # run S: main's SFT layout and format (recipes/apertus2-chonk-sft-vllm-adamw-tools.yaml,
-        # envs/harbor-osb-sft.yaml) with run-s-sft.yaml on top
-        osb = mc.env["nemo_gym"]["sandbox"]["opensandbox"]
-        kw = hcfg["harbor_agent_kwargs"]
-        spo = hcfg["harbor_environment_kwargs"]["sandbox_provider_options"]
-        expect("image_auth: credentials file for rl-registry only, no password in the config",
-               ("image_auth" in spo, spo.get("image_auth_file"), spo.get("image_auth_registry")),
-               (False, os.environ.get("RL_REGISTRY_CRED_FILE"), "rl-registry.swissai.svc.cscs.ch"))
-        expect("trainer PP/EP", (mg.get("pipeline_model_parallel_size"), mg.get("expert_model_parallel_size")), (2, 16))
-        expect("vLLM precision", vl.get("precision"), "fp8")
-        expect("max_total_sequence_length", p["max_total_sequence_length"], 16384)
-        expect("max_new_tokens", gen["max_new_tokens"], 6144)
-        expect("output_format", gen.get("output_format"), "apertus2")
-        expect("stop_token_ids", gen.get("stop_token_ids"), [12])
-        # forced thinking-budget tokens: processed_logprobs keeps them out of the gradient via IS (see run-s-sft.yaml)
-        expect("vllm_cfg.logprobs_mode (see run-s-sft.yaml)", vl.get("logprobs_mode"), "processed_logprobs")
-        expect("loss IS correction (masks forced tokens under processed_logprobs)", _get(mc.loss_fn, "use_importance_sampling_correction"), True)
-        expect("model is the SFT export staged by run-s.sh", p["model_name"].endswith("/models/chonk-lc-16k-v0.1-ep1-iter_0019374"), True)
-        expect("rollout_timeout_s", rf.nemo_gym.rollout_timeout_s, 3000)
-        expect("stall_timeout_s", a.stall_watchdog.stall_timeout_s, 3300)
-        expect("interleaved_thinking", kw.get("interleaved_thinking"), False)
-        expect("OpenSandbox key only as a file path (api_key null)", (osb["connection"].get("api_key"), bool(osb["connection"].get("api_key_file"))), (None, True))
-        expect("pod label run = NEMO_GYM_RUN_ID (the reaper's filter)", osb["attribution"].get("run"), os.environ.get("NEMO_GYM_RUN_ID"))
-        expect("pod label user = NEMO_GYM_USER", osb["attribution"].get("user"), os.environ.get("NEMO_GYM_USER"))
-        expect("dataset alias swe_lego (run B's rows)", "swe_lego" in hcfg["harbor_datasets"], True)
-        if EXPECT in ("o", "w"):
-            # run-s.sh AGENT=opencode: OpenCode in the pod through the tunnel (run-s-opencode.yaml);
-            # w: TASKS=swe-lego (run-s-swe-lego.yaml: /testbed, 1740 s under the 1800 s agent cap)
-            swe = EXPECT == "w"
-            ng = mc.env["nemo_gym"]
-            vm = ng["policy_model"]["responses_api_models"]["vllm_model"]
-            tun = hcfg["harbor_environment_kwargs"].get("model_tunnel") or {}
-            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenCodeNemoGym")
-            expect("harbor_agent_name null", hcfg.get("harbor_agent_name"), None)
-            expect("model URL is the tunnel's pod end", (hcfg.get("harbor_model_base_url"), tun.get("pod_port")),
-                   ("http://127.0.0.1:8000", 8000))
-            expect("OpenCode version / install / binary (Gym 0047: Breithorn's mount)",
-                   (kw.get("version"), kw.get("opencode_install"), kw.get("opencode_bin")),
-                   ("1.17.11", "mounted", "/opt/rl-tools/opencode/1.17.11/opencode"))
-            expect("opencode_workdir", kw.get("opencode_workdir"), "/testbed" if swe else "/app")
-            expect("OpenCode timeout below the agent timeout", kw.get("opencode_timeout_sec"), 1740 if swe else 870)
-            expect("harbor agent / verifier max timeout",
-                   (hcfg.get("harbor_agent_max_timeout"), hcfg.get("harbor_verifier_max_timeout")), (1800, 1200))
-            if swe:
-                expect("tasks are SWE-Lego (HARBOR_ROOT)", "swe_lego_v05" in os.environ.get("HARBOR_ROOT", ""), True)
-                expect("pod label harbor-dataset",
-                       (hcfg["harbor_environment_kwargs"].get("sandbox_metadata") or {}).get("harbor-dataset"),
-                       "swe-lego")
-            expect("model_info (context, per-turn output)",
-                   (kw["model_info"]["max_input_tokens"], kw["model_info"]["max_output_tokens"]), (16384, 6144))
-            # OpenCode sends neither temperature nor top_p for this model id
-            expect("sampling_overrides = train profile",
-                   dict(vm.get("sampling_overrides") or {}),
-                   {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})
-            expect("stop_token_ids travel with each request", (vm.get("extra_body") or {}).get("stop_token_ids"), [12])
-            # LIMITATION (run-s-opencode.yaml header): echoed thinking is dropped, not sent as `reasoning`
-            expect("uses_interleaved_reasoning (workaround, job 5316800)", vm.get("uses_interleaved_reasoning"), False)
-            cap = str(ng.get("model_call_capture_dir") or "")
-            expect("Gym model-call capture on, absolute dir",
-                   (ng.get("observability_enabled"), cap.startswith("/")), (True, True))
-    conc = hcfg["concurrency"]
-    (ok if conc >= a.max_inflight_prompts * gens else fail)(
-        f"harbor concurrency {conc} >= max_inflight_prompts x generations {a.max_inflight_prompts * gens}")
-    print(f"  harbor: max_turns {hcfg['harbor_agent_kwargs']['max_turns']}, agent/verifier max timeout "
-          f"{hcfg['harbor_agent_max_timeout']}/{hcfg['harbor_verifier_max_timeout']}, jobs {hcfg['harbor_jobs_dir']}")
+hcfg = mc.env["nemo_gym"]["harbor_agent"]["responses_api_agents"]["harbor_agent"]
+expect("prompts x generations", (prompts, gens), (av_prompts, 8))
+expect("train_global_batch_size", p["train_global_batch_size"], av_prompts * 8)
+expect("env.should_use_nemo_gym", use_gym, True)
+expect("token_capture.enabled", mc.token_capture.enabled, True)
+expect("rollout_failure infra/data attempts", (rf.max_infra_attempts_per_prompt, rf.max_data_attempts_per_prompt), (2, 2))
+# run OV: the verified task file (run V) on SC with an in-pod agent (run-agent-v.yaml header)
+osb = mc.env["nemo_gym"]["sandbox"]["opensandbox"]
+kw = hcfg["harbor_agent_kwargs"]
+spo = hcfg["harbor_environment_kwargs"]["sandbox_provider_options"]
+ng = mc.env["nemo_gym"]
+vm = ng["policy_model"]["responses_api_models"]["vllm_model"]
+tun = hcfg["harbor_environment_kwargs"].get("model_tunnel") or {}
+dp = ENV.get("AGENT_V_DP")
+trainer_gpus = (cl["num_nodes"] - gen_nodes) * cl["gpus_per_node"]
+pp = mg.get("pipeline_model_parallel_size") or 1
+tp, cp = mg.get("tensor_model_parallel_size") or 1, mg.get("context_parallel_size") or 1
+expect("trainer PP/EP", (pp, mg.get("expert_model_parallel_size")), (2, 32 if av_ctx > 16384 else 16))
+if dp:
+    expect("trainer data-parallel size (GPUs / TP / PP / CP)", trainer_gpus // (tp * pp * cp), int(dp))
+    expect("batch is a multiple of the data-parallel size", p["train_global_batch_size"] % int(dp), 0)
+expect("max_total_sequence_length = CTX", p["max_total_sequence_length"], av_ctx)
+expect("packing train/logprob mb tokens = CTX",
+       (p["sequence_packing"].get("train_mb_tokens"), p["sequence_packing"].get("logprob_mb_tokens")), (av_ctx, av_ctx))
+if av_ctx > 16384:
+    expect("VLLM_ALLOW_LONG_MAX_MODEL_LEN for the vLLM workers (as run-v-24k.sh)",
+           str((vl.get("env_vars") or {}).get("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "")).strip("'\""), "1")
+expect("vllm max_model_len follows CTX", vl.get("max_model_len"), av_ctx)
+expect("max_new_tokens (MAX_NEW)", gen["max_new_tokens"], av_max_new)
+expect("output_format", gen.get("output_format"), "apertus2")
+expect("stop_token_ids", gen.get("stop_token_ids"), [12])
+expect("vllm_cfg.logprobs_mode (see run-s-sft.yaml)", vl.get("logprobs_mode"), "processed_logprobs")
+# long context (common.sh long_ctx_defaults): thinking, context parallelism, trainer memory and NCCL limits
+frame = "apertus2-system-high.json" if ENV.get("THINKING") == "high" else "apertus2-system.json"
+expect(f"system frame (THINKING {ENV.get('THINKING')})", os.path.basename(str(gen.get("system_prompt_file"))), frame)
+expect("thinking_token_budget (none)", gen.get("thinking_token_budget"), None)
+expect("trainer context_parallel_size (CP)", cp, av_cp)
+if av_cp > 1:
+    expect("make_sequence_length_divisible_by = 2 x CP", p.get("make_sequence_length_divisible_by"), 2 * av_cp)
+expect("linear_attention_cp_impl (KCP)", (mg.get("model_overrides") or {}).get("linear_attention_cp_impl"),
+       "kcp" if av_kcp == 1 else None)
+mev = mg.get("env_vars") or {}
+expect("NRL_CUDA_MEMORY_FRACTION (CAP)", str(mev.get("NRL_CUDA_MEMORY_FRACTION", "")).strip("'\""), ENV.get("CAP", ""))
+expect("NRL_NCCL_TIMEOUT_MINUTES (NCCL_MIN)", str(mev.get("NRL_NCCL_TIMEOUT_MINUTES", "")).strip("'\""), ENV.get("NCCL_MIN", ""))
+# normpath both: the config concatenates ${oc.env:SCRATCH}/models/..., and CSCS's SCRATCH ends in '/'
+expect("model is the SFT export staged by the launcher (SFT_CKPT)", os.path.normpath(p["model_name"]),
+       os.path.normpath(os.path.join(ENV.get("SCRATCH", ""), "models", os.path.basename(ENV.get("SFT_MODEL_DIR", "")))))
+# one prompt group, worst case: two pod creates (<= 1800 s each) + agent cap + verifier cap 1200 s
+expect("rollout_timeout_s (run-agent-v.yaml; AGENT_CAP + 4800)", rf.nemo_gym.rollout_timeout_s, av_cap + 4800)
+expect("stall_timeout_s (rollout_timeout_s + 300)", a.stall_watchdog.stall_timeout_s, av_cap + 5100)
+expect("training rows: the filtered verified rows", mc.data["train"]["data_path"], ENV.get("AGENT_V_TRAIN"))
+expect("dataset alias verified -> HARBOR_ROOT/tasks",
+       (hcfg["harbor_datasets"].get("verified") or {}).get("local_dataset_path"), f"{ENV.get('HARBOR_ROOT')}/tasks")
+expect("image_auth: credentials file for rl-registry only, no password in the config",
+       ("image_auth" in spo, spo.get("image_auth_file"), spo.get("image_auth_registry")),
+       (False, ENV.get("RL_REGISTRY_CRED_FILE"), "rl-registry.swissai.svc.cscs.ch"))
+expect("secure_access", spo.get("secure_access"), True)
+expect("registry_cred_file", mc.get("registry_cred_file") if isinstance(mc, dict) else getattr(mc, "registry_cred_file", None),
+       ENV.get("RL_REGISTRY_CRED_FILE"))
+expect("OpenSandbox key only as a file path (api_key null)", (osb["connection"].get("api_key"), bool(osb["connection"].get("api_key_file"))), (None, True))
+expect("use_server_proxy (GATEWAY_PROXY)", osb["connection"].get("use_server_proxy"), ENV.get("GATEWAY_PROXY") == "1")
+expect("create.deadline_s (Gym 0040)", (osb.get("create") or {}).get("deadline_s"), 1200)
+expect("pod label run = NEMO_GYM_RUN_ID (the reaper's filter)", osb["attribution"].get("run"), ENV.get("NEMO_GYM_RUN_ID"))
+expect("pod label harbor-dataset", (hcfg["harbor_environment_kwargs"].get("sandbox_metadata") or {}).get("harbor-dataset"), "verified")
+expect("harbor concurrency = SANDBOXES", hcfg["concurrency"], int(ENV["SANDBOXES"]))
+expect("harbor agent / verifier max timeout (AGENT_CAP)",
+       (hcfg.get("harbor_agent_max_timeout"), hcfg.get("harbor_verifier_max_timeout")), (av_cap, 1200))
+ttl = hcfg["harbor_environment_kwargs"].get("sandbox_ttl_s")
+expect("sandbox_ttl_s (TTL)", ttl, av_ttl)
+(ok if ttl >= av_cap + 1200 else fail)(f"sandbox_ttl_s {ttl} >= agent cap + verifier cap {av_cap + 1200}")
+expect("harbor_environment_build_timeout_multiplier", hcfg.get("harbor_environment_build_timeout_multiplier"), 5.0)
+expect("harbor_mask_infra (Gym 0041)", hcfg.get("harbor_mask_infra"), True)
+expect("harbor_mask_agent_timeout (MASK_AGENT_TIMEOUT, rule ii)", bool(hcfg.get("harbor_mask_agent_timeout")),
+       ENV.get("MASK_AGENT_TIMEOUT") == "1")
+expect("harbor_mask_context_overflow (MASK_OVERFLOW, rule i, Gym 0043)", bool(hcfg.get("harbor_mask_context_overflow")),
+       ENV.get("MASK_OVERFLOW") == "1")
+expect("harbor_jobs_dir", hcfg.get("harbor_jobs_dir"), ENV.get("AGENT_V_JOBS"))
+expect("model URL is the tunnel's pod end", (hcfg.get("harbor_model_base_url"), tun.get("pod_port")),
+       ("http://127.0.0.1:8000", 8000))
+expect("chisel dir", tun.get("chisel_dir"), ENV.get("CHISEL_DIR"))
+expect("chisel in the pod: Breithorn's mount (Gym 0047)", (tun.get("pod_install"), tun.get("pod_binary")),
+       ("mounted", f"/opt/rl-tools/chisel/{ENV.get('CHISEL_VERSION') or '1.12.0'}/chisel"))
+expect("harbor_agent_name null", hcfg.get("harbor_agent_name"), None)
+expect("max_turns (MAX_TURNS)", kw.get("max_turns"), av_turns)
+expect("interleaved_thinking", kw.get("interleaved_thinking"), False)
+expect("model_info (context, per-turn output)",
+       (kw["model_info"]["max_input_tokens"], kw["model_info"]["max_output_tokens"]), (av_ctx, av_max_new))
+if EXPECT == "ov":
+    expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenCodeNemoGym")
+    expect("OpenCode version / install / binary (Gym 0047: Breithorn's mount)",
+           (kw.get("version"), kw.get("opencode_install"), kw.get("opencode_bin")),
+           ("1.17.11", "mounted", "/opt/rl-tools/opencode/1.17.11/opencode"))
+    expect("opencode_workdir unset (the task's WORKDIR, run-ov.yaml)", kw.get("opencode_workdir"), None)
+    expect("OpenCode timeout (OPENCODE_TIMEOUT_SEC, default agent cap - 60)", kw.get("opencode_timeout_sec"),
+           int(ENV.get("OPENCODE_TIMEOUT_SEC") or av_cap - 60))
+    (ok if kw.get("opencode_timeout_sec") < av_cap else fail)(
+        f"OpenCode timeout {kw.get('opencode_timeout_sec')} < agent cap {av_cap}")
+expect("sampling_overrides = train profile",
+       dict(vm.get("sampling_overrides") or {}),
+       {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})
+expect("stop_token_ids travel with each request", (vm.get("extra_body") or {}).get("stop_token_ids"), [12])
+expect("uses_interleaved_reasoning (workaround, job 5316800)", vm.get("uses_interleaved_reasoning"), False)
+cap = str(ng.get("model_call_capture_dir") or "")
+expect("Gym model-call capture (MODEL_CALLS), dir next to the trial dirs",
+       (ng.get("observability_enabled"), cap), (ENV.get("MODEL_CALLS") == "1", f"{ENV.get('AGENT_V_JOBS')}/model-calls"))
+conc = hcfg["concurrency"]
+(ok if conc >= a.max_inflight_prompts * gens else fail)(
+    f"harbor concurrency {conc} >= max_inflight_prompts x generations {a.max_inflight_prompts * gens}")
+print(f"  harbor: max_turns {hcfg['harbor_agent_kwargs']['max_turns']}, agent/verifier max timeout "
+      f"{hcfg['harbor_agent_max_timeout']}/{hcfg['harbor_verifier_max_timeout']}, jobs {hcfg['harbor_jobs_dir']}")
 
 if failures:
     print(f"  => {len(failures)} failure(s)")

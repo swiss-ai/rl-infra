@@ -3,7 +3,7 @@
 # CHISEL_DIR, checked against the release's published sha256 (pinned here). Run on a login node (needs
 # internet); idempotent. Both architectures: arm64 for the GH200 nodes (client; the training runs need only this,
 # the pods' server is Breithorn's mounted amd64 chisel, Gym 0047), amd64 for model_tunnel.pod_install: upload
-# (the osb-reach tests, other clusters).
+# (other clusters).
 #   CHISEL_DIR=$SCRATCH/chisel bash backends/nemo-rl/apertus2/fetch-chisel.sh
 # Leaves chisel_<version>_linux_{amd64,arm64} in CHISEL_DIR, the layout model_tunnel.chisel_dir expects.
 set -euo pipefail

@@ -1,4 +1,5 @@
-# Task overlay (run.sh: TUNNEL=1): a per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model.
+# Task overlay (run OV: ../chonk-sc/common.sh agent_v_overlays): a per-sandbox reverse tunnel, sandbox
+# 127.0.0.1:8000 -> policy_model.
 #
 # OpenSandbox pods cannot open connections to the compute nodes (osb-reach jobs 5238624, 5238974,
 # 5244154), but the node reaches every pod through the OpenSandbox server proxy, WebSocket included
@@ -8,9 +9,7 @@
 # tunnel; a trial whose tunnel fails fails in environment setup (an infra failure, retried).
 # harbor_agent fills model_tunnel.target with policy_model's host:port per run.
 #
-# Step A (with AGENT=terminus): Terminus-2 still calls the model from the node; the tunnel runs
-# alongside to test its lifecycle at training concurrency. In-pod agents would point at
-# http://127.0.0.1:8000 (step B).
+# In-pod agents (opencode-sc.yaml) point their model URL at http://127.0.0.1:8000.
 #
 # Two chisel binaries (Gym 0047, pod_install: mounted):
 #   - in the sandbox (server, linux amd64): the one Breithorn mounts read-only into every new sandbox (since
