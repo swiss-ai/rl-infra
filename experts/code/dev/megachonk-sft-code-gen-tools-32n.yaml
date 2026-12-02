@@ -1,0 +1,12 @@
+# megachonk-sft-code-gen-tools.yaml on 32 trainer nodes: TP4 x PP4 x EP32 x CP8 (the recipe layout, 16/16/16/13 layers) and 70% of the Adam state on
+# the host, with Megatron patch 0008 (offloaded masters and CPU grads in exact-size page-locked buffers; without it the
+# first optimizer step ran 32 trainer nodes out of host memory, job 4085348).
+#   DEBUG=1 SIZE=32+4 bash run.sh experts/code/dev/megachonk-sft-code-gen-tools-32n.yaml
+defaults: megachonk-sft-code-gen-tools.yaml
+policy:
+  megatron_cfg:
+    pipeline_model_parallel_size: 4
+    num_layers_in_first_pipeline_stage: 16
+    num_layers_in_last_pipeline_stage: 13
+    optimizer:
+      optimizer_offload_fraction: 0.7
