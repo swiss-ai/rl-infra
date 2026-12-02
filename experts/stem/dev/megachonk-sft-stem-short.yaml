@@ -22,6 +22,8 @@ policy:
     pipeline_model_parallel_size: 6
     num_layers_in_first_pipeline_stage: 11
     num_layers_in_last_pipeline_stage: 10
+    optimizer:
+      optimizer_offload_fraction: 0.6
 
 checkpointing:
   enabled: false
