@@ -798,3 +798,39 @@ Job 1280697 (`chem-rdkit-sft.yaml` as committed): 14 nodes, 8 trainer + 6 vLLM.
 python3.12 experts/stem/scripts/prepare_chem_rdkit.py /scratch/hanint09/chem/data/faithful-qwen-v1/rows $SCRATCH/chem-rdkit/native --val-rows 512
 RUN=chem-rdkit-run4s100-dapo-dynsamp JOB_TIME=10:00:00 bash run.sh experts/stem/dev/chem-rdkit-sft.yaml
 ```
+
+## KDA 5B SFT, STEM (six single-turn environments), async GRPO on two nodes and on one node
+
+The 5B KDA MoE after SFT (MiniChonk 5B, chonk-sft-v0.2 mix with the v0.3 hyperparameters, iteration 4,440) on
+`recipes/kda5b-sft.yaml`: one trainer node (Megatron EP4, Adam on the GPU) and one vLLM node (4 BF16 replicas),
+staleness 2, 128 prompts x 16 per step, context 16K. Task `experts/stem/dev/kda5b-sft-async.yaml`: base.yaml without
+openqa (its judge needs nodes of its own) and ScienceWorld (the native full-batch barrier makes its episodes set the
+step time). Seed 42 in both runs.
+
+Job 4085989, 2 nodes, lr 2e-6 (3 h 55 with 4 validations):
+
+```bash
+RUN=kda5b-stem-2n-lr2.0e-6 PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 bash run.sh experts/stem/dev/kda5b-sft-async.yaml \
+    policy.megatron_cfg.optimizer.lr=2.0e-6
+```
+
+Job 4085993, 2 nodes, lr 5e-6 (2 h 51 with 4 validations):
+
+```bash
+RUN=kda5b-stem-2n-lr5.0e-6 PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 bash run.sh experts/stem/dev/kda5b-sft-async.yaml \
+    policy.megatron_cfg.optimizer.lr=5.0e-6
+```
+
+- **Validation accuracy** (AIME 2024 x32, GPQA-Diamond x8, chemistry; steps 0, 10, 20, 30):
+  - lr 2e-6: 0.106, 0.132, 0.157, 0.167 (GPQA 0.172 to 0.272, chemistry 0.077 to 0.134);
+  - lr 5e-6: 0.102, 0.175, 0.174, 0.171 (GPQA 0.169 to 0.273, chemistry 0.061 to 0.171).
+- **What changed**: answers that end inside 16K. Truncated rollouts per step (of 2,048) fell from 857 to 167 (2e-6) and
+  from 870 to 1 (5e-6); mean length from 11.3K to 6.6K and from 11.4K to 2.6K tokens. Training reward stayed at
+  0.08-0.14 in both runs. AIME stays at 0.002-0.007.
+- **Speed**: generation-bound; trainer 35-95 s per step, steps 60-650 s; generation KL error 0.0015-0.0024.
+
+Job 4085998, 1 node (trainer 2 GPUs, vLLM 2), 3 debug steps, 365-932 s per step:
+
+```bash
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 DEBUG=1 bash run.sh experts/stem/dev/kda5b-sft-async-1node.yaml
+```
