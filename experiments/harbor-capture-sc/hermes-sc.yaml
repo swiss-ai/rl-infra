@@ -1,0 +1,56 @@
+# Task overlay: Hermes Agent (github.com/NousResearch/hermes-agent, MIT) instead of Terminus-2, inside the task
+# sandbox (run-agent-v.sh AGENT=hermes, always together with tunnel-sc.yaml). Hermes calls the model through the
+# per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model (Gym patches 0016+0017), like pi-sc.yaml.
+#
+# Gym patch 0052 (HermesNemoGym, custom_agents/hermes_nemo_gym.py), checked against the Hermes v0.23.6 source; keep
+# that version:
+#   - install: Breithorn mounts no Hermes, and Hermes has no self-contained release; fetch-hermes.sh builds a bundle
+#     (CPython 3.14, the locked dependencies, the source tree, ripgrep; reproducible, pinned sha256, 112 MB) into
+#     HERMES_DIR on the login node, and the adapter uploads it into every sandbox (~420 MB unpacked; images need tar
+#     and glibc >= 2.28).
+#   - capture: no compression, title generation, background review, memory, curator, checkpoints, model catalog,
+#     tool search, API/stream retries, auto-recovery or turn watchdog; every HTTP/stale timeout a day; no
+#     reasoning_effort; the request carries model, messages, tools, stream, stream_options and max_tokens.
+#     No switch for: Hermes's re-sends after an empty length reply (3) or a cut tool call (4), its reasoning
+#     echo in `reasoning`/`reasoning_content` (dropped by the model server, Gym patch 0053), its tool-argument repair.
+#   - max_turns -> --max-turns max_turns - 1 (Hermes makes one summary call at its limit).
+#   - failure classes from agent/hermes/agent.log (Hermes exits 1 after any failed episode).
+#   - an instruction with an @-reference (@file:, @diff, @url:, ...) fails the trial: Hermes would expand it.
+# Notes: research/reports/2026-12-02-hermes-v0.23.6-source-notes.md (alpernates workspace).
+#
+# Env (run-agent-v.sh exports them when set):
+#   HERMES_VERSION      default 0.23.6; another version needs a new bundle pin and re-checked settings
+#   HERMES_DIR          default $SCRATCH/hermes (run-agent-v.sh runs fetch-hermes.sh into it)
+#   HERMES_TIMEOUT_SEC  default 1740 (run-hv.yaml): Hermes is ended with exit 124 before Harbor's agent timeout
+
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_name: null
+          harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.hermes_nemo_gym:HermesNemoGym"
+          # the tunnel's sandbox end (tunnel-sc.yaml pod_port); harbor_agent appends /ng-rollout/<id>/...
+          harbor_model_base_url: http://127.0.0.1:8000
+          harbor_agent_kwargs:
+            version: ${oc.env:HERMES_VERSION,0.23.6}
+            hermes_install: upload
+            hermes_archive_dir: ${oc.env:HERMES_DIR,${oc.env:SCRATCH}/hermes}
+            # oc.decode: oc.env returns strings
+            hermes_timeout_sec: ${oc.decode:${oc.env:HERMES_TIMEOUT_SEC,1740}}
+            # the task file gives max_output_tokens = the whole context; Hermes's max_tokens should be the per-turn
+            # generation limit (as pi-sc.yaml)
+            model_info:
+              max_input_tokens: ${policy.max_total_sequence_length}
+              max_output_tokens: ${policy.generation.max_new_tokens}
+            # deep-merged last into Hermes's config.yaml
+            hermes_config: {}
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          # REQUIRED: Hermes sends no temperature or top_p; NeMo-RL's HTTP server asserts the train profile
+          # (vllm_worker_async.py). Gym applies these last to every engine request.
+          sampling_overrides:
+            temperature: ${policy.generation.temperature}
+            top_p: ${policy.generation.top_p}
+            max_tokens: ${policy.generation.max_new_tokens}

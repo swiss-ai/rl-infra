@@ -6,9 +6,9 @@ pieces of this branch you need and which settings are specific to Apertus 2 Chon
 only the combination in `TESTING.md`; everything else here is untested.
 
 The Gym side of in-sandbox agents (adapter options, the per-sandbox model tunnel, token capture) is documented in
-Gym's `harbor_agent` README, sections "Agents inside the sandbox (OpenCode, pi, mini-swe-agent)" and "Failure
+Gym's `harbor_agent` README, sections "Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)" and "Failure
 classes". After `setup-gym.sh` it is at `$NEMO_RL_DIR/3rdparty/Gym-workspace/Gym/responses_api_agents/harbor_agent/README.md`;
-it comes from Gym patches 0038, 0042-0044, 0047, 0048, 0050 and 0051.
+it comes from Gym patches 0038, 0042-0044, 0047, 0048, 0050-0053.
 
 ## The stack
 
@@ -37,6 +37,8 @@ Without our launchers, the Gym tree is: `git checkout <GYM_COMMIT>`, then `git a
 | Failure class per rollout and masking | 0038, 0042, 0044 (+ 0028) | `harbor_mask_infra`, `harbor_mask_context_overflow`, `harbor_mask_agent_timeout` |
 | Documentation of the above | 0047 | |
 | pi adapter (uploaded release, capture-safe settings, turn budget, failure classes from `agent/pi.txt`) | 0050 | `harbor_agent_kwargs.pi_*` |
+| Hermes adapter (uploaded bundle from `fetch-hermes.sh`, capture-safe config, failure classes from `agent/hermes/agent.log`) | 0052 | `harbor_agent_kwargs.hermes_*` |
+| Model server drops a client's own `reasoning` / `reasoning_content` when reasoning is not interleaved (Hermes echoes them) | 0053 | `vllm_model.uses_interleaved_reasoning: false` |
 | Binaries the sandbox platform mounts (chisel, OpenCode, pi; nothing uploaded, `--version` logged) | 0048, 0051 | `model_tunnel.pod_install` / `pod_binary`, `opencode_install: mounted` / `opencode_bin`, `pi_install: mounted` / `pi_bin` |
 
 Several are open PRs against swiss-ai/nemo-gym; rl-infra drops a patch once its PR is merged.
@@ -133,7 +135,8 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
   is uploaded. The chisel client runs on the training node, so `CHISEL_DIR` must hold the node's architecture
   (linux arm64 on GH200; `fetch-chisel.sh`). A cluster without these mounts: mount the same images, or override
   those keys with `upload` and the archives that `fetch-chisel.sh` (amd64), `fetch-opencode.sh` and `fetch-pi.sh`
-  fetch.
+  fetch. Hermes (run HV) is not mounted anywhere: `fetch-hermes.sh` builds its bundle and the adapter uploads it
+  (an image volume with the unpacked bundle would allow `hermes_install: mounted`, `hermes_bin: <dir>/bin/hermes`).
 - **Another sandbox backend:** harbor_agent's sandbox environment uses Gym's sandbox providers; the tunnel needs
   the provider's `sandbox.endpoint(port)` to carry WebSockets. Only OpenSandbox has been tried.
 
@@ -143,7 +146,9 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
   call that is not the main loop, or capture masks the rollout; record its log for failure classes). In rl-infra,
   a new `AGENT` value for `run-agent-v.sh`: `common.sh` `agent_v_tag`, `agent_v_agent`, `agent_v_overlays`,
   `check_gym_agents`, an overlay `run-<tag>.yaml`, and the expected values in `check.py`. `AGENT=pi` (run PV, Gym 0050,
-  `pi-sc.yaml`, `run-pv.yaml`) is the complete set of these changes for one agent; for a new agent,
+  `pi-sc.yaml`, `run-pv.yaml`) is the complete set of these changes for one agent; `AGENT=hermes` (run HV, Gym
+  0052/0053, `hermes-sc.yaml`, `run-hv.yaml`) adds an agent with no release to mount: `fetch-hermes.sh` builds a bundle
+  that the adapter uploads (`hermes_install: upload`); for a new agent,
   check its source for every model call besides the main loop (titles, summaries, retries) and every rewrite of
   earlier messages, since each one masks the rollout under capture.
 - **In the Harbor process** (like Terminus-2): the adapter returns token IDs and logprobs itself (Harbor's

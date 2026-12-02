@@ -209,15 +209,17 @@ agent_v_tag() {
     case "$1" in
         opencode) echo ov ;;
         pi) echo pv ;;
-        *) echo "agent_v_tag: AGENT must be opencode (run OV) or pi (run PV), not '$1'" >&2; return 1 ;;
+        hermes) echo hv ;;
+        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV) or hermes (run HV), not '$1'" >&2; return 1 ;;
     esac
 }
 
-# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv).
+# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv / RUNS=hv).
 agent_v_agent() {
     case "$1" in
         ov) echo opencode ;;
         pv) echo pi ;;
+        hv) echo hermes ;;
         *) echo "agent_v_agent: no in-pod agent run '$1'" >&2; return 1 ;;
     esac
 }
@@ -253,7 +255,8 @@ agent_v_defaults() {
     # run-pv.yaml)
     if [[ -n "${AGENT_CAP}" ]]; then
         : "${OPENCODE_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${PI_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
-        export OPENCODE_TIMEOUT_SEC PI_TIMEOUT_SEC
+        : "${HERMES_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
+        export OPENCODE_TIMEOUT_SEC PI_TIMEOUT_SEC HERMES_TIMEOUT_SEC
     fi
     export CTX STEPS PROMPTS SANDBOXES GATEWAY_PROXY MODEL_CALLS HARBOR_ROOT AGENT_V_RECIPE AGENT_V_DP
 }
@@ -270,7 +273,9 @@ agent_v_overlays() {
                       "${HERE}/run-agent-v.yaml" "${HERE}/run-ov.yaml" ;;
         pi) printf '%s\n' "${CAPTURE_SC}/pi-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
                 "${HERE}/run-agent-v.yaml" "${HERE}/run-pv.yaml" ;;
-        *) echo "agent_v_overlays: AGENT must be opencode or pi, not $1" >&2; return 1 ;;
+        hermes) printf '%s\n' "${CAPTURE_SC}/hermes-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
+                    "${HERE}/run-agent-v.yaml" "${HERE}/run-hv.yaml" ;;
+        *) echo "agent_v_overlays: AGENT must be opencode, pi or hermes, not $1" >&2; return 1 ;;
     esac
 }
 
@@ -336,12 +341,12 @@ compose_cfg() {
            printf '  - %s\n' "$(realpath "${HERE}/run-s-swe-lego.yaml")" >> "$2" ;;
         # OV / PV: run-agent-v.sh AGENT=opencode / pi (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs
         # agent_v_defaults first (the recipe follows CTX)
-        ov|pv) local o agent
+        ov|pv|hv) local o agent
            agent="$(agent_v_agent "$1")" || return 1
            verified_task_copy "${2%.yaml}-task.yaml" || return 1
            printf 'defaults:\n  - %s\n  - %s\n' "${AGENT_V_RECIPE}" "$(realpath "${2%.yaml}-task.yaml")" > "$2"
            while read -r o; do printf '  - %s\n' "$(realpath "${o}")" >> "$2"; done < <(agent_v_overlays "${agent}") ;;
-        *) echo "compose_cfg: run must be a, b, s, o, w, ov or pv" >&2; return 1 ;;
+        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv or hv" >&2; return 1 ;;
     esac
 }
 
@@ -551,7 +556,7 @@ check_gym_capture() {
     return "${fails}"
 }
 
-# check_gym_agents <agent>: the in-pod agent (opencode: runs O/OV; pi: run PV) and the per-pod model tunnel are in the Gym
+# check_gym_agents <agent>: the in-pod agent (opencode: runs O/OV; pi: run PV; hermes: run HV) and the per-pod model tunnel are in the Gym
 # checkout (after check_gym_capture). Returns the number of failures.
 check_gym_agents() {
     local g="${NEMO_RL_DIR}/3rdparty/Gym-workspace/Gym" fails=0
@@ -593,6 +598,19 @@ check_gym_agents() {
             grep -q 'pi_install' "${ca}/pi_nemo_gym.py" 2>/dev/null \
                 && ok "Gym patch 0051: pi from the release tree mounted into the sandbox (pi_install: mounted)" \
                 || bad "Gym patch 0051 missing (pi_install in custom_agents/pi_nemo_gym.py)" ;;
+        hermes)
+            [[ -f "${ca}/hermes_pod/install-hermes.sh.j2" ]] && grep -q "class HermesNemoGym" "${ca}/hermes_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0052: HermesNemoGym (uploaded bundle from fetch-hermes.sh, capture-safe config)" \
+                || bad "Gym patch 0052 missing (HermesNemoGym, custom_agents/hermes_pod/install-hermes.sh.j2)"
+            # without it a Hermes rollout that ran into the context limit reads as a plain agent failure
+            grep -q "def hermes_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
+                && ok "Gym patch 0052: failure classes from Hermes's agent.log (agent/hermes/agent.log)" \
+                || bad "Gym patch 0052 missing (hermes_end_flags in harbor_agent/failure_classes.py)"
+            # Hermes echoes its reasoning in fields of its own; with uses_interleaved_reasoning false (run-agent-v.yaml)
+            # they would reach apertus-common's from_openai, which refuses them (job 5316800)
+            grep -q 'message_dict.pop("reasoning_content", None)' "${g}/responses_api_models/vllm_model/app.py" 2>/dev/null \
+                && ok "Gym patch 0053: the model server drops a client's own reasoning fields (not interleaved)" \
+                || bad "Gym patch 0053 missing (reasoning fields dropped in responses_api_models/vllm_model/app.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"

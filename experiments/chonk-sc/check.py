@@ -299,7 +299,7 @@ def expect(name, got, want):
 print("  --- plan")
 # runs OV / PV (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
 # (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
-AV = EXPECT in ("ov", "pv")
+AV = EXPECT in ("ov", "pv", "hv")
 ENV = os.environ
 if AV:
     av_ctx, av_steps, av_prompts = int(ENV["CTX"]), int(ENV["STEPS"]), int(ENV["PROMPTS"])
@@ -449,6 +449,19 @@ else:
             (ok if kw.get("pi_timeout_sec") < av_cap else fail)(
                 f"pi timeout {kw.get('pi_timeout_sec')} < agent cap {av_cap}")
             expect("no OpenCode kwargs", sorted(k for k in kw if k.startswith("opencode_")), [])
+        if EXPECT == "hv":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "HermesNemoGym")
+            expect("Hermes version (Gym 0052: config checked against 0.23.6)", kw.get("version"), "0.23.6")
+            expect("Hermes install / bundle dir (Gym 0052: uploaded, fetch-hermes.sh)",
+                   (kw.get("hermes_install"), kw.get("hermes_archive_dir")),
+                   ("upload", ENV.get("HERMES_DIR") or f"{ENV.get('SCRATCH')}/hermes"))
+            expect("hermes_workdir unset (the task's WORKDIR, run-hv.yaml)", kw.get("hermes_workdir"), None)
+            expect("Hermes timeout (HERMES_TIMEOUT_SEC, default agent cap - 60)", kw.get("hermes_timeout_sec"),
+                   int(ENV.get("HERMES_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("hermes_timeout_sec") < av_cap else fail)(
+                f"Hermes timeout {kw.get('hermes_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi kwargs",
+                   sorted(k for k in kw if k.startswith(("opencode_", "pi_"))), [])
         expect("sampling_overrides = train profile",
                dict(vm.get("sampling_overrides") or {}),
                {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})

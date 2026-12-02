@@ -1,0 +1,1482 @@
+From df3863a2621c8ff33551a071386549714b56c6c5 Mon Sep 17 00:00:00 2001
+From: Philip Mueller <claude@philipmueller.ch>
+Date: Wed, 2 Dec 2026 11:56:20 +0000
+Subject: [PATCH] feat(harbor_agent): Hermes adapter, a reproducible bundle
+ uploaded into the sandbox
+
+HermesNemoGym (custom_agents/hermes_nemo_gym.py) runs Hermes Agent
+(github.com/NousResearch/hermes-agent, MIT, v0.23.6) inside the task sandbox
+against the Gym model server, like PiNemoGym:
+
+- install: Hermes has no self-contained release; rl-infra's fetch-hermes.sh
+  builds a bundle reproducibly (python-build-standalone CPython 3.14, the
+  locked dependencies as manylinux_2_28 wheels, the source tree at the tag
+  with an install stamp, ripgrep, bin/hermes). hermes_install: upload sends
+  it from hermes_archive_dir (sha256 pinned, checked on the node and in the
+  sandbox) and unpacks it to /opt/hermes-nemo-gym (~420 MB, image needs tar
+  and glibc >= 2.28); mounted uses hermes_bin.
+- run: one recorded command (installed_compat) that writes config.yaml and
+  the instruction into /tmp/hermes-nemo-gym and runs
+  `hermes --yolo chat --query-file ... --format stream-json` with toolsets
+  terminal,file,todo; events to agent/hermes.txt, Hermes's logs copied to
+  agent/hermes/.
+- capture: compression, title generation, background review, memory,
+  curator, checkpoints, model catalog, tool search, API retries,
+  auto-recovery, the turn watchdog and stream retries are off; every HTTP
+  and stale-stream timeout is set explicitly to a day; the model is marked
+  non-reasoning (no reasoning_effort); max_tokens from model_info. The main
+  calls carry model/messages/tools/stream/stream_options/max_tokens.
+- max_turns: --max-turns max_turns - 1 (Hermes makes one summary call at
+  its limit).
+- an instruction with an @-reference is rejected (Hermes would inline or
+  annotate @file:/@diff/@url:..., also with --query-file).
+- no ATIF trajectory (the model server's capture holds the rollout).
+
+failure_classes.hermes_end_flags reads agent/hermes/agent.log (one line per
+model call) with the rules of opencode_end_flags; Hermes's re-sends of a
+placeholder count as one call. app.py uses it when the trial has that log
+and no flags file. README: Hermes in "Agents inside the sandbox".
+
+Signed-off-by: Philip Mueller <claude@philipmueller.ch>
+---
+ responses_api_agents/harbor_agent/README.md   |  57 +-
+ responses_api_agents/harbor_agent/app.py      |  13 +-
+ .../custom_agents/hermes_nemo_gym.py          | 383 ++++++++++++
+ .../hermes_pod/install-hermes.sh.j2           |  52 ++
+ .../custom_agents/test_hermes_nemo_gym.py     | 586 ++++++++++++++++++
+ .../harbor_agent/failure_classes.py           |  42 ++
+ .../harbor_agent/tests/test_app.py            |  28 +-
+ .../tests/test_failure_classes.py             | 132 ++++
+ 8 files changed, 1285 insertions(+), 8 deletions(-)
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
+
+diff --git a/responses_api_agents/harbor_agent/README.md b/responses_api_agents/harbor_agent/README.md
+index 32fbd8ca7..e06a1c4af 100644
+--- a/responses_api_agents/harbor_agent/README.md
++++ b/responses_api_agents/harbor_agent/README.md
+@@ -14,7 +14,7 @@ It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and re
+ - [NeMo RL Training](#nemo-rl-training)
+   - [Required patches to Gym](#required-patches-to-gym)
+   - [Recommended settings](#recommended-settings)
+-  - [Agents inside the sandbox (OpenCode, pi, mini-swe-agent)](#agents-inside-the-sandbox-opencode-pi-mini-swe-agent)
++  - [Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)](#agents-inside-the-sandbox-opencode-pi-hermes-mini-swe-agent)
+   - [Finding failed rollouts](#finding-failed-rollouts)
+   - [Known failure cases during RL training](#known-failure-cases-during-rl-training)
+   - [Failure classes](#failure-classes)
+@@ -474,14 +474,14 @@ policy:
+       enable_chunked_prefill: false     # Disable chunked prefill for stability
+ ```
+ 
+-### Agents inside the sandbox (OpenCode, pi, mini-swe-agent)
++### Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)
+ 
+ Terminus-2 runs in the Harbor process and returns its tokens itself (`collect_rollout_details`). An agent that
+ runs *inside* the task sandbox, such as OpenCode, pi or mini-swe-agent, needs three things instead:
+ 
+ 1. **An adapter** that points the agent at the Gym model server: `harbor_agent_import_path`
+    `responses_api_agents.harbor_agent.custom_agents.opencode_nemo_gym:OpenCodeNemoGym`,
+-   `...pi_nemo_gym:PiNemoGym` or `...mini_swe_agent_nemo_gym:MiniSweAgentNemoGym`. harbor_agent passes the rollout's model URL as `api_base`.
++   `...pi_nemo_gym:PiNemoGym`, `...hermes_nemo_gym:HermesNemoGym` or `...mini_swe_agent_nemo_gym:MiniSweAgentNemoGym`. harbor_agent passes the rollout's model URL as `api_base`.
+ 2. **A model server the sandbox can reach.** `harbor_model_base_url` sets the root of that URL as seen from the
+    sandbox (harbor_agent appends the rollout prefix and `/v1`). If sandboxes cannot open connections to the
+    training nodes, use the per-sandbox model tunnel below and set `harbor_model_base_url: http://127.0.0.1:8000`.
+@@ -585,6 +585,54 @@ harbor_agent_kwargs:
+ | `max_turns` | none | Model calls per episode. |
+ | `model_info` | `{}` | `max_input_tokens` / `max_output_tokens`: pi's `contextWindow` / `maxTokens`, and the context limit for failure classes. |
+ 
++**Hermes** ([github.com/NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent), MIT,
++`HermesNemoGym`): Hermes publishes no self-contained release, so rl-infra's `fetch-hermes.sh` builds a bundle
++reproducibly (pinned sha256): python-build-standalone CPython 3.14, Hermes's locked dependencies (manylinux_2_28
++wheels: the image needs glibc >= 2.28), the source tree at the tag with an install stamp, ripgrep and `bin/hermes`.
++The adapter uploads it from `hermes_archive_dir` and unpacks it to `/opt/hermes-nemo-gym` (about 420 MB; the image
++needs only `tar`); with `hermes_install: mounted` the sandbox already has the unpacked bundle. The run writes
++Hermes's `config.yaml` (one custom provider at `api_base`, model `policy`) and the instruction into
++`/tmp/hermes-nemo-gym` and runs `hermes --yolo chat --query-file ... --format stream-json` with the toolsets
++`terminal`, `file`, `todo`; the events go to `agent/hermes.txt`, Hermes's own logs to `agent/hermes/`. For capture
++the adapter turns off compression, title generation, background review, memory, curator, checkpoints, the model
++catalog, tool search, API retries, auto-recovery, the turn watchdog and stream retries, and sets every HTTP and
++stale-stream timeout explicitly to a day; the model is marked non-reasoning (no `reasoning_effort`) and the output
++limit goes out as `max_tokens`. Without a switch, Hermes echoes a leading `<think>` block as `reasoning` /
++`reasoning_content` fields, repairs invalid tool-call JSON, re-sends a prompt after an empty `length` reply (up to
++3 times) or a reply cut inside a tool call (up to 4 times, larger max_tokens), and makes one summary call without
++tools at its turn limit, so `max_turns` becomes `--max-turns max_turns - 1`. An instruction with an @-reference
++(`@file:`, `@diff`, `@url:`, ...) is rejected: Hermes would inline or annotate it. Hermes exits 1 after a failed
++episode; the failure classes read `agent/hermes/agent.log` (`hermes_end_flags`: one line per model call).
++
++```yaml
++harbor_agent_name: null
++harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.hermes_nemo_gym:HermesNemoGym"
++harbor_model_base_url: http://127.0.0.1:8000        # the tunnel's sandbox end
++harbor_agent_kwargs:
++  version: 0.23.6
++  hermes_archive_dir: /path/to/hermes               # <dir>/<version>/hermes-agent-<version>-linux-x64.tar.gz
++  hermes_timeout_sec: 1740                          # below harbor_agent_max_timeout, so the verifier still runs
++  max_turns: 100
++  model_info:
++    max_input_tokens: ${policy.max_total_sequence_length}
++    max_output_tokens: ${policy.generation.max_new_tokens}
++```
++
++| Option | Default | Meaning |
++|---|---|---|
++| `version` | `0.23.6` | Hermes release. Config keys, flags and log lines were checked against this release; another one needs its bundle's `hermes_sha256` and a re-check. |
++| `hermes_install` | `upload` | `upload`: the bundle from `hermes_archive_dir`, unpacked in the sandbox. `mounted`: the sandbox already has the unpacked bundle; setup only checks `hermes_bin` and logs its `--version`. |
++| `hermes_bin` | none | For `mounted`: absolute path of the bundle's `bin/hermes` in the sandbox. |
++| `hermes_archive_dir` | required for `upload` | Directory with `<version>/<asset>` (fetch-hermes.sh). The sha256 is checked once per process, and again in the sandbox if `sha256sum` is there. |
++| `hermes_asset` | `hermes-agent-<version>-linux-x64.tar.gz` | Bundle file name. |
++| `hermes_sha256` | built in for 0.23.6 | sha256 of the bundle. |
++| `hermes_timeout_sec` | none | Hermes is ended with exit 124 after this, so its logs and exit status are recorded before Harbor's agent timeout. |
++| `hermes_workdir` | none | Absolute path Hermes runs in (created if missing). |
++| `hermes_config` | `{}` | Deep-merged last into `config.yaml`; `null` deletes a key. |
++| `hermes_toolsets` | `terminal,file,todo` | Hermes toolsets. |
++| `max_turns` | none | Model calls per episode (the summary call included). |
++| `model_info` | `{}` | `max_input_tokens` / `max_output_tokens`: Hermes's context window and `max_tokens`, and the context limit for failure classes. |
++
+ **Per-sandbox model tunnel** (`harbor_environment_kwargs.model_tunnel`, `NemoGymSandboxEnvironment`): for clusters
+ where sandboxes cannot reach the training nodes but the node reaches the sandbox through the provider's endpoint
+ (e.g. OpenSandbox's proxy or gateway, WebSockets included). At every start the environment uploads
+@@ -695,7 +743,8 @@ OpenCode reports a `ContextOverflowError` or a context-length error message (the
+ reply hit `length` within max(256, 1%) tokens of `harbor_agent_kwargs.model_info.max_input_tokens`. A `length`
+ reply with room left stays `ok`. For pi the same rules read its `--mode json` events `agent/pi.txt`
+ (`pi_end_flags`: the `stopReason` and `usage` of each assistant `message_end`; a propagated 400 is a `stopReason`
+-of `error` with a context-length `errorMessage`).
++of `error` with a context-length `errorMessage`). For Hermes they read its `agent/hermes/agent.log` (`hermes_end_flags`: the `API call #N` lines; Hermes's
++re-sends of a placeholder count as one call; a propagated 400 is an ERROR line with a context-length message).
+ 
+ `Terminus2NemoGym` option `context_limit_truncation` (`overflow` by default, or `resample`): a reply with
+ `finish_reason: length` whose prompt + reply (from the model server's `usage`) come within max(256, 1%) tokens of
+diff --git a/responses_api_agents/harbor_agent/app.py b/responses_api_agents/harbor_agent/app.py
+index f2aaa470e..c270a6fd8 100644
+--- a/responses_api_agents/harbor_agent/app.py
++++ b/responses_api_agents/harbor_agent/app.py
+@@ -46,7 +46,12 @@ from nemo_gym.openai_utils import (
+     NeMoGymResponse,
+     NeMoGymResponseCreateParamsNonStreaming,
+ )
+-from responses_api_agents.harbor_agent.failure_classes import classify_rollout, opencode_end_flags, pi_end_flags
++from responses_api_agents.harbor_agent.failure_classes import (
++    classify_rollout,
++    hermes_end_flags,
++    opencode_end_flags,
++    pi_end_flags,
++)
+ from responses_api_agents.harbor_agent.utils import HarborAgentUtils
+ 
+ 
+@@ -157,6 +162,8 @@ class HarborVerifyResponse(BaseVerifyResponse):
+ _OPENCODE_LOG = "opencode.txt"
+ # pi's `--mode json` event stream in the trial's agent dir (PiNemoGym).
+ _PI_LOG = "pi.txt"
++# Hermes's own agent.log (one line per model call), copied out of its home by HermesNemoGym.
++_HERMES_AGENT_LOG = "hermes/agent.log"
+ 
+ 
+ def _exception_type(trial_result: Optional[dict]) -> Optional[str]:
+@@ -361,6 +368,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
+                     flags_path = trial_dir / "agent" / "agent_error_flags.json"
+                     opencode_log = trial_dir / "agent" / _OPENCODE_LOG
+                     pi_log = trial_dir / "agent" / _PI_LOG
++                    hermes_log = trial_dir / "agent" / _HERMES_AGENT_LOG
+                     if flags_path.exists():
+                         flags = json.loads(flags_path.read_text())
+                     elif opencode_log.exists():
+@@ -371,6 +379,9 @@ class HarborAgent(SimpleResponsesAPIAgent):
+                     elif pi_log.exists():
+                         # nor does pi (and in --mode json it exits 0 after an error too)
+                         flags = pi_end_flags(pi_log.read_text(errors="replace"), self._agent_context_limit())
++                    elif hermes_log.exists():
++                        # nor does Hermes (its exit status 1 does not say why)
++                        flags = hermes_end_flags(hermes_log.read_text(errors="replace"), self._agent_context_limit())
+                     else:
+                         flags = {}
+                     return (
+diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
+new file mode 100644
+index 000000000..b77ef52a0
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
+@@ -0,0 +1,383 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Harbor's installed Hermes agent (github.com/NousResearch/hermes-agent, MIT), pointed at a NeMo Gym model server.
++
++Harbor's own Hermes agent runs Hermes's install.sh in every sandbox (git clone, uv, a Python download; 6-10
++minutes, needs internet) and raises when Hermes exits non-zero. Hermes publishes no self-contained release, so
++this subclass uploads a bundle built once per run by rl-infra's fetch-hermes.sh: python-build-standalone CPython
++3.14, Hermes's locked dependencies (x86_64 manylinux_2_28 wheels: the image needs glibc >= 2.28), the source
++tree at the release tag with an install stamp, ripgrep, and a `bin/hermes` launcher. The image needs only `tar`
++(and gzip); about 420 MB unpacked. It runs through `installed_compat` like PiNemoGym: one recorded command, the
++exit status written down instead of raised. With `hermes_install: mounted` nothing is installed: the sandbox
++already has the unpacked bundle (e.g. a read-only volume), setup checks that `hermes_bin` is there and logs
++its `--version`, and the run calls it by that path.
++
++Hermes talks to one custom OpenAI-compatible provider declared in its `config.yaml`, whose base URL is the
++`api_base` harbor_agent passes (the model server, with the rollout's capture prefix when token capture is on).
++Under token capture a rollout is usable only if its model calls form one chain, so the configuration switches
++off every call that is not the main loop and every rewrite of the history: compression (summary calls),
++title generation, background review, memory and user profile, the curator, checkpoints, the model catalog
++fetch, tool search; API retries are 1 attempt, auto-recovery 0, the turn liveness watchdog off, the stream
++retries 0. Every HTTP and stale-stream timeout is set explicitly far above the run (an explicit value also
++replaces Hermes's local-endpoint ceiling of 900 s), because under stream replay the model server sends no
++byte before generation ends; a timeout would re-send the prompt. `model_overrides._default` marks the model
++as non-reasoning, so no `reasoning_effort` is sent (the custom profile defaults to medium), and the provider's
++`extra_body.max_tokens` sets the output limit. The main calls then carry `model, messages, tools, stream,
++stream_options, max_tokens`, as pi's. Sampling parameters are not set here; set them with the Gym model
++server's `sampling_overrides`.
++
++Hermes behaviours that have no switch (Hermes v0.23.6; notes in the alpernates workspace,
++research/reports/2026-12-02-hermes-v0.23.6-source-notes.md):
++
++- reasoning: Hermes moves a leading `<think>` block out of `content` and echoes it in the assistant message's
++  `reasoning` and `reasoning_content` fields; tool arguments are re-serialized compactly and invalid JSON is
++  repaired. The capture fingerprint ignores both (token-capture fallback for changed tool calls).
++- an empty `length` reply (also the model server's context-overflow placeholder) is re-sent up to 3 times with
++  `reasoning_effort: none` and a continuation nudge; a reply cut inside a tool call is re-sent up to 4 times
++  with a raised max_tokens. These retries are siblings with the same prompt; capture keeps the one a later
++  call extends.
++- at the turn limit Hermes makes one more call without tools, asking for a summary. `max_turns` therefore
++  becomes `--max-turns max_turns - 1`, so an episode makes at most `max_turns` model calls, as with pi.
++- GET probes of `<base>/models` and `/api/v1/models` at startup (context-length detection).
++
++The adapter writes no ATIF trajectory: for training the tokens come from model-server capture. Hermes's
++`--format stream-json` events go to `/logs/agent/hermes.txt`; its own logs (`agent.log` with one line per model
++call, which failure_classes.hermes_end_flags reads) are copied to `/logs/agent/hermes/` after the run. Its home
++(config, session database, the bundled skills it copies there) stays in the sandbox.
++"""
++
++import json
++import re
++import shlex
++from pathlib import Path
++from typing import Any, Mapping
++
++from harbor.agents.installed.base import with_prompt_template
++from harbor.agents.installed.hermes import Hermes
++from harbor.environments.base import BaseEnvironment
++from harbor.models.agent.context import AgentContext
++
++from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    PIPEFAIL_IF_SUPPORTED,
++    TIMEOUT_KILL_AFTER_SEC,
++    ExecInput,
++    check_mounted_binary,
++    deep_merge,
++    drop_shared_kwargs,
++    install_from_template,
++    kwargs_for_harbor_options,
++    run_commands,
++    verified_archive,
++)
++
++
++PROVIDER_NAME = "nemogym"
++# Gym's model server replaces the request's model with its own (vllm_model/app.py), so Hermes gets a fixed id.
++MODEL_ID = "policy"
++API_KEY_ENV = "NEMO_GYM_API_KEY"
++
++# Release whose config keys, flags and log lines this adapter was checked against.
++DEFAULT_VERSION = "0.23.6"
++ASSET_TEMPLATE = "hermes-agent-{version}-linux-x64.tar.gz"
++# sha256 of the bundle fetch-hermes.sh builds reproducibly (pinned there too).
++KNOWN_ARCHIVE_SHA256 = {
++    (
++        "0.23.6",
++        "hermes-agent-0.23.6-linux-x64.tar.gz",
++    ): "bf69a7ec1b436a59bb5899d2eba439bff5486f398a2ff501e6fea5edb7585d50",
++}
++INSTALL_TEMPLATE = Path(__file__).parent / "hermes_pod" / "install-hermes.sh.j2"
++INSTALL_DIR = "/opt/hermes-nemo-gym"
++HERMES_BIN = f"{INSTALL_DIR}/bin/hermes"
++# where the adapter uploads the bundle (the install script removes it)
++POD_ARCHIVE = "/installed-agent/hermes.tar.gz"
++# upload: the bundle from hermes_archive_dir, unpacked to INSTALL_DIR; mounted: the sandbox already has the
++# unpacked bundle, hermes_bin is its bin/hermes
++INSTALL_METHODS = ("upload", "mounted")
++
++LOG_FILE = "/logs/agent/hermes.txt"
++# Hermes's own logs (agent.log, errors.log, gateway.log), copied there after the run
++LOG_COPY_DIR = "/logs/agent/hermes"
++# HERMES_HOME: config.yaml, the instruction, the session database, the skills Hermes copies in at start (~5 MB,
++# so not under /logs/agent, which Harbor downloads). Written by the run command as the agent's user.
++HERMES_HOME = "/tmp/hermes-nemo-gym"
++# the instruction, in HERMES_HOME (--query-file)
++QUERY_FILE_NAME = "instruction.txt"
++# terminal (terminal, process_manage), file (read_file, write_file, patch, search_files), todo (todo_list)
++DEFAULT_TOOLSETS = ("terminal", "file", "todo")
++# Every HTTP and stale-stream timeout, explicit (hermes agent/chat_completion_helpers.py _stream_timeouts,
++# _resolve_stale_timeout; run_agent.py _resolved_api_call_stale_timeout_base): never before the run's end.
++NO_TIMEOUT_SEC = 86400
++
++_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
++_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
++_TOOLSET_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
++# Hermes expands @-references in the prompt, also with --query-file (agent/context_references.py
++# REFERENCE_PATTERN: @diff, @staged, @file:, @folder:, @git:, @url:, and any @<word>:<value> a plugin
++# registers): it inlines files, diffs and URLs, or appends "--- Context Warnings ---". No switch turns it off.
++_HERMES_REFERENCE_RE = re.compile(r"(?<![\w/])@(?:(?:diff|staged)\b|[a-zA-Z][a-zA-Z0-9_-]*:\S)")
++
++
++class HermesNemoGym(Hermes):
++    @classmethod
++    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
++        # Harbor 0.25 checks the config's kwargs before any trial (Job.create); ours are taken by __init__
++        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
++
++    def __init__(
++        self,
++        *args: Any,
++        api_base: str | None = None,
++        api_key: str = "EMPTY",
++        responses_create_params: dict[str, Any] | None = None,
++        max_turns: int | None = None,
++        model_info: dict[str, Any] | None = None,
++        hermes_archive_dir: str | None = None,
++        hermes_sha256: str | None = None,
++        hermes_asset: str | None = None,
++        hermes_timeout_sec: int | None = None,
++        hermes_workdir: str | None = None,
++        hermes_config: dict[str, Any] | None = None,
++        hermes_toolsets: list[str] | tuple[str, ...] | str = DEFAULT_TOOLSETS,
++        hermes_install: str = "upload",
++        hermes_bin: str | None = None,
++        **kwargs: Any,
++    ) -> None:
++        # Harbor's base keeps `version` (the Hermes release).
++        super().__init__(*args, **drop_shared_kwargs(kwargs))
++        if not api_base:
++            raise ValueError("HermesNemoGym needs api_base (harbor_agent passes the model server URL)")
++        if hermes_timeout_sec is not None and int(hermes_timeout_sec) <= 0:
++            raise ValueError(f"hermes_timeout_sec must be positive, got {hermes_timeout_sec!r}")
++        if self._version is None:
++            self._version = DEFAULT_VERSION
++        if not _VERSION_RE.match(self._version):
++            raise ValueError(f"invalid Hermes version {self._version!r}")
++        if hermes_sha256 is not None and not _SHA256_RE.match(hermes_sha256):
++            raise ValueError("hermes_sha256 must be 64 lowercase hex digits")
++        if hermes_workdir is not None and not str(hermes_workdir).startswith("/"):
++            raise ValueError(f"hermes_workdir must be an absolute path, got {hermes_workdir!r}")
++        toolsets = tuple(hermes_toolsets.split(",") if isinstance(hermes_toolsets, str) else hermes_toolsets)
++        if not toolsets or not all(_TOOLSET_RE.match(t) for t in toolsets):
++            raise ValueError(f"hermes_toolsets must be toolset names, got {hermes_toolsets!r}")
++        if hermes_install not in INSTALL_METHODS:
++            raise ValueError(f"hermes_install must be one of {INSTALL_METHODS}, got {hermes_install!r}")
++        mounted = hermes_install == "mounted"
++        if mounted and not str(hermes_bin or "").startswith("/"):
++            raise ValueError(f"hermes_install 'mounted' needs hermes_bin as an absolute path, got {hermes_bin!r}")
++        if not mounted and not hermes_archive_dir:
++            raise ValueError(
++                "HermesNemoGym needs hermes_archive_dir (with <version>/<asset>, e.g. from fetch-hermes.sh)"
++            )
++        asset = hermes_asset or ASSET_TEMPLATE.format(version=self._version)
++        sha256 = hermes_sha256 or KNOWN_ARCHIVE_SHA256.get((self._version, asset))
++        if not mounted and not sha256:
++            raise ValueError(f"Hermes {self._version} ({asset}) has no known digest: set hermes_sha256")
++        self._api_base = api_base
++        self._api_key = api_key
++        self._responses_create_params = responses_create_params or {}
++        self._max_turns = int(max_turns) if max_turns else None
++        self._model_info = model_info or {}
++        self._sha256 = sha256
++        self._timeout_sec = int(hermes_timeout_sec) if hermes_timeout_sec is not None else None
++        self._workdir = hermes_workdir
++        self._config_overlay = hermes_config or {}
++        self._toolsets = toolsets
++        self._install_method = hermes_install
++        self._hermes_bin = str(hermes_bin) if mounted else HERMES_BIN
++        self._archive: Path | None = None
++        if not mounted:
++            self._archive = verified_archive(
++                Path(hermes_archive_dir) / self._version / asset,
++                sha256,
++                what="Hermes",
++                dir_option="hermes_archive_dir",
++            )
++
++    @staticmethod
++    def name() -> str:
++        return "hermes-nemo-gym"
++
++    # --- install -------------------------------------------------------------------------------
++
++    def install_variables(self) -> dict[str, str]:
++        """Variables of the install script (INSTALL_TEMPLATE)."""
++        return {
++            "version": shlex.quote(self._version),
++            "sha256": shlex.quote(self._sha256),
++            "install_dir": shlex.quote(INSTALL_DIR),
++            "archive": shlex.quote(POD_ARCHIVE),
++        }
++
++    async def install(self, environment: BaseEnvironment) -> None:
++        if self._archive is None:  # hermes_install: mounted
++            await check_mounted_binary(self, environment, "hermes", self._hermes_bin)
++            return
++        await environment.upload_file(source_path=self._archive, target_path=POD_ARCHIVE)
++        # as root: it writes to INSTALL_DIR
++        await install_from_template(self, environment, INSTALL_TEMPLATE, self.install_variables())
++
++    # --- configuration -------------------------------------------------------------------------
++
++    def model_limits(self) -> dict[str, int]:
++        """Context window and output limit from Terminus-2-style `model_info` (empty when unknown).
++
++        `max_input_tokens` is the whole context window in our overlays (max_total_sequence_length), as for
++        Terminus-2; the output limit is additionally capped by the request's max_output_tokens.
++        """
++        context = self._model_info.get("max_input_tokens") or self._model_info.get("max_tokens")
++        if not context:
++            return {}
++        output = self._model_info.get("max_output_tokens") or context
++        request_cap = self._responses_create_params.get("max_output_tokens")
++        if request_cap:
++            output = min(int(output), int(request_cap))
++        return {"context_window": int(context), "max_tokens": int(output)}
++
++    def hermes_turns(self) -> int | None:
++        """`--max-turns`: Hermes makes one more call (a summary without tools) after its last turn."""
++        return max(1, self._max_turns - 1) if self._max_turns else None
++
++    def config(self) -> dict[str, Any]:
++        """Hermes's config.yaml (written as JSON, which YAML reads)."""
++        limits = self.model_limits()
++        provider: dict[str, Any] = {
++            "name": PROVIDER_NAME,
++            "model": MODEL_ID,
++            "base_url": self._api_base,
++            # the key is read from this environment variable
++            "key_env": API_KEY_ENV,
++            "api_mode": "chat_completions",
++        }
++        if "max_tokens" in limits:
++            # the custom profile sends no output limit of its own ("the endpoint owns its generation default")
++            provider["extra_body"] = {"max_tokens": limits["max_tokens"]}
++        model_defaults: dict[str, Any] = {
++            # no reasoning_effort (agent/reasoning_params.py: unset for a model marked non-reasoning); the
++            # model server returns the reasoning inside content
++            "supports_reasoning": False,
++            "supports_vision": False,
++            "supports_tools": True,
++        }
++        if "context_window" in limits:
++            model_defaults["context_window"] = limits["context_window"]
++        config: dict[str, Any] = {
++            "model": MODEL_ID,
++            "provider": f"custom:{PROVIDER_NAME}",
++            "custom_providers": [provider],
++            "model_overrides": {"_default": model_defaults},
++            "agent": {
++                # 1 = a single attempt per call (the OpenAI SDK's own retries are 0 already)
++                "api_max_retries": 1,
++                "auto_recovery_cycles": 0,
++                # 0 = no watchdog that ends a turn after 600 s without progress
++                "turn_liveness": {"timeout_s": 0},
++            },
++            # summary calls and a rewritten history; off, an overflow ends the episode
++            "compression": {"enabled": False},
++            "auxiliary": {
++                # a separate non-streamed call after the first reply
++                "title_generation": {"enabled": False, "model_upgrade_enabled": False},
++                "background_review": {"enabled": False},
++            },
++            "memory": {"memory_enabled": False, "user_profile_enabled": False},
++            "checkpoints": {"enabled": False},
++            "curator": {"enabled": False},
++            # fetches a model catalog URL
++            "model_catalog": {"enabled": False},
++            # tool_search / tool_describe / tool_call meta-tools
++            "tools": {"tool_search": {"enabled": "off"}},
++        }
++        return deep_merge(config, self._config_overlay)
++
++    def hermes_env(self) -> dict[str, str]:
++        timeout = str(NO_TIMEOUT_SEC)
++        return {
++            "HERMES_HOME": HERMES_HOME,
++            "TERMINAL_ENV": "local",  # as Harbor's Hermes: tools run in the sandbox itself
++            "HERMES_API_TIMEOUT": timeout,
++            "HERMES_STREAM_READ_TIMEOUT": timeout,
++            "HERMES_STREAM_STALE_TIMEOUT": timeout,
++            "HERMES_API_CALL_STALE_TIMEOUT": timeout,
++            "HERMES_LOCAL_STREAM_STALE_TIMEOUT": timeout,
++            # a dropped stream would re-send the prompt
++            "HERMES_STREAM_RETRIES": "0",
++            API_KEY_ENV: self._api_key,
++        }
++
++    # --- run -----------------------------------------------------------------------------------
++
++    def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
++        if match := _HERMES_REFERENCE_RE.search(instruction):
++            # the model would not get the instruction as given
++            raise ValueError(f"Hermes would expand {match.group(0)!r} in the instruction as an @-reference")
++        home = shlex.quote(HERMES_HOME)
++        query_file = f"{HERMES_HOME}/{QUERY_FILE_NAME}"
++        # Written by the run itself, so they belong to the agent's user; printf is a shell builtin. The
++        # instruction goes through a file (--query-file): no shell quoting or option parsing applies to it.
++        steps = [
++            f"mkdir -p {home}",
++            f"printf '%s' {shlex.quote(json.dumps(self.config(), indent=1))} > {home}/config.yaml",
++            f"printf '%s' {shlex.quote(instruction)} > {shlex.quote(query_file)}",
++        ]
++        argv: list[str] = []
++        if self._timeout_sec is not None:
++            # Ends Hermes before Harbor's agent timeout so the command's return code is recorded.
++            argv += ["timeout", "-k", str(TIMEOUT_KILL_AFTER_SEC), str(self._timeout_sec)]
++        argv += [
++            self._hermes_bin,
++            # no approval prompts for terminal commands
++            "--yolo",
++            "chat",
++            "--query-file",
++            query_file,
++            "-Q",
++            "--format",
++            "stream-json",
++            "--model",
++            MODEL_ID,
++            "--provider",
++            f"custom:{PROVIDER_NAME}",
++            # a session tag only ("third-party integrations")
++            "--source",
++            "tool",
++            "--toolsets",
++            ",".join(self._toolsets),
++        ]
++        turns = self.hermes_turns()
++        if turns is not None:
++            argv += ["--max-turns", str(turns)]
++        # stdin from /dev/null: the sandbox exec leaves it open. pipefail keeps Hermes's exit status (e.g. 124
++        # from timeout) instead of tee's; the logs are copied whatever the status.
++        run = f"{shlex.join(argv)} 2>&1 </dev/null | tee {shlex.quote(LOG_FILE)}"
++        copy = (
++            f"mkdir -p {shlex.quote(LOG_COPY_DIR)}; cp -p {home}/logs/*.log {shlex.quote(LOG_COPY_DIR)}/ 2>/dev/null"
++        )
++        command = PIPEFAIL_IF_SUPPORTED + " && ".join([*steps, run]) + f"; rc=$?; {copy}; exit $rc"
++        if self._workdir:
++            # Hermes's cwd is in its system prompt; tasks may expect the agent to create it. If that fails,
++            # Hermes still runs in the exec's cwd.
++            workdir = shlex.quote(self._workdir)
++            command = f"mkdir -p {workdir} && cd {workdir}; {command}"
++        return [ExecInput(command=command, env=self.hermes_env())]
++
++    @with_prompt_template
++    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
++        await run_commands(self, environment, self.create_run_agent_commands(instruction))
++
++    def populate_context_post_run(self, context: AgentContext) -> None:
++        # Harbor's Hermes converts its session export into an ATIF trajectory.json, which harbor_agent would turn
++        # into output items; as for PiNemoGym, the model server's capture holds the rollout instead.
++        pass
+diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
+new file mode 100644
+index 000000000..6fba5fbaf
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
+@@ -0,0 +1,52 @@
++#!/bin/bash
++# Installs the Hermes Agent bundle (rl-infra fetch-hermes.sh: CPython, Hermes's locked dependencies, its source
++# tree with an install stamp, ripgrep, bin/hermes) from the archive HermesNemoGym uploaded.
++# Rendered by HermesNemoGym; version, sha256, install_dir and archive arrive shell-quoted.
++# The archive was checked against sha256 on the node; it is checked again here when the image has
++# sha256sum. Needs tar (and gzip); the bundle needs glibc >= 2.28. About 420 MB unpacked; the archive is
++# removed at exit (the sandbox's files may live in node memory).
++set -euo pipefail
++
++version={{ version }}
++sha256={{ sha256 }}
++install_dir={{ install_dir }}
++archive={{ archive }}
++dest="$install_dir/bin/hermes"
++
++cleanup() {
++  rm -f "$archive"
++}
++trap cleanup EXIT
++
++# `hermes --version` prints "Hermes Agent v<version> (<release date>)" first (from the bundle's install stamp)
++version_of() {
++  "$1" --version 2>/dev/null | head -n 1 | sed -n 's/^Hermes Agent v\([^ ]*\).*/\1/p'
++}
++
++if [ -x "$dest" ] && [ "$(version_of "$dest" || true)" = "$version" ]; then
++  echo "Hermes $version already installed at $dest"
++  exit 0
++fi
++
++if [ -n "$sha256" ] && command -v sha256sum >/dev/null 2>&1; then
++  actual=$(sha256sum "$archive")
++  if [ "${actual%% *}" != "$sha256" ]; then
++    echo "sha256 mismatch for the uploaded $archive: expected $sha256" >&2
++    exit 1
++  fi
++fi
++
++rm -rf "$install_dir"
++mkdir -p "$install_dir"
++# the bundle wraps everything in a hermes/ directory
++tar -xzf "$archive" -C "$install_dir" --strip-components=1
++if [ ! -x "$dest" ]; then
++  echo "no executable $dest in the uploaded archive" >&2
++  exit 1
++fi
++actual=$(version_of "$dest" || true)
++if [ "$actual" != "$version" ]; then
++  echo "Hermes version mismatch: wanted $version, $dest --version printed: $("$dest" --version 2>&1 | head -n 1)" >&2
++  exit 1
++fi
++echo "installed Hermes $actual at $install_dir"
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
+new file mode 100644
+index 000000000..15b675707
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
+@@ -0,0 +1,586 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++import hashlib
++import io
++import json
++import os
++import shlex
++import shutil
++import subprocess
++import tarfile
++from pathlib import Path
++
++import pytest
++
++
++pytest.importorskip("harbor")
++
++import yaml  # noqa: E402
++from jinja2 import Environment  # noqa: E402
++
++from responses_api_agents.harbor_agent.custom_agents import hermes_nemo_gym as mod  # noqa: E402
++from responses_api_agents.harbor_agent.custom_agents.hermes_nemo_gym import HermesNemoGym  # noqa: E402
++
++
++API_BASE = "http://127.0.0.1:8000/ng-rollout/3-1/training-token-capture/v1"
++# a policy model name as NeMo-RL passes it: a path (vllm_model replaces the request's model with its own)
++MODEL = "/scratch/models/chonk-sft-v0.2"
++MODEL_INFO = {"max_input_tokens": 65536, "max_output_tokens": 16384}
++ASSET = "hermes-agent-0.23.6-linux-x64.tar.gz"
++needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
++
++
++def _bundle(printed_version: str = "0.23.6") -> tuple[bytes, str]:
++    """A fake bundle (the real layout: a `hermes/` directory with bin/hermes) and its sha256."""
++    launcher = (
++        f'#!/bin/sh\necho "Hermes Agent v{printed_version} (2026.9.24) · upstream a6d60eda"\necho "Python: 3.14.9"\n'
++    )
++    files = {
++        "hermes/bin/hermes": (launcher.encode(), 0o755),
++        "hermes/bin/rg": (b"#!/bin/sh\n", 0o755),
++        "hermes/hermes-agent/install-stamp.json": (b'{"baseVersion": "0.23.6"}\n', 0o644),
++        "hermes/python/bin/python3": (b"#!/bin/sh\n", 0o755),
++        "hermes/BUILD-INFO": (b"hermes-agent 0.23.6\n", 0o644),
++    }
++    buf = io.BytesIO()
++    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
++        for name, (data, mode) in files.items():
++            info = tarfile.TarInfo(name)
++            info.size, info.mode = len(data), mode
++            tar.addfile(info, io.BytesIO(data))
++    return buf.getvalue(), hashlib.sha256(buf.getvalue()).hexdigest()
++
++
++def _archive_dir(tmp_path: Path, version: str = "0.23.6", asset: str = ASSET) -> tuple[Path, bytes, str]:
++    """A hermes_archive_dir with a fake bundle at <dir>/<version>/<asset>: (dir, bytes, sha256)."""
++    data, digest = _bundle()
++    archive_dir = tmp_path / "hermes-archives"
++    (archive_dir / version).mkdir(parents=True, exist_ok=True)
++    (archive_dir / version / asset).write_bytes(data)
++    return archive_dir, data, digest
++
++
++def _agent(tmp_path: Path, **kwargs) -> HermesNemoGym:
++    if "hermes_archive_dir" not in kwargs:
++        archive_dir, _, digest = _archive_dir(tmp_path / "default")
++        kwargs = {"hermes_archive_dir": str(archive_dir), "hermes_sha256": digest, **kwargs}
++    return HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, **kwargs)
++
++
++def _command(agent: HermesNemoGym, instruction: str = "x"):
++    (cmd,) = agent.create_run_agent_commands(instruction)
++    return cmd
++
++
++def test_requires_api_base(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="api_base"):
++        HermesNemoGym(logs_dir=tmp_path, model_name=MODEL)
++
++
++# --- config.yaml -------------------------------------------------------------------------------------
++
++
++def test_config_points_hermes_at_the_model_server(tmp_path: Path) -> None:
++    config = _agent(tmp_path, model_info=MODEL_INFO, api_key="secret").config()
++    assert (config["model"], config["provider"]) == (mod.MODEL_ID, f"custom:{mod.PROVIDER_NAME}")
++    (provider,) = config["custom_providers"]
++    assert provider == {
++        "name": mod.PROVIDER_NAME,
++        "model": mod.MODEL_ID,
++        "base_url": API_BASE,
++        # the key stays in the environment, not in the config file Harbor may download
++        "key_env": mod.API_KEY_ENV,
++        "api_mode": "chat_completions",
++        # the custom profile sends no max_tokens of its own
++        "extra_body": {"max_tokens": 16384},
++    }
++    assert "secret" not in json.dumps(config)
++    # non-reasoning: Hermes sends no reasoning_effort (the custom profile's default is medium)
++    assert config["model_overrides"] == {
++        "_default": {
++            "supports_reasoning": False,
++            "supports_vision": False,
++            "supports_tools": True,
++            "context_window": 65536,
++        }
++    }
++
++
++def test_config_without_model_info_leaves_the_limits_to_hermes(tmp_path: Path) -> None:
++    config = _agent(tmp_path).config()
++    assert "extra_body" not in config["custom_providers"][0]
++    assert "context_window" not in config["model_overrides"]["_default"]
++
++
++def test_output_limit_capped_by_request_max_output_tokens(tmp_path: Path) -> None:
++    agent = _agent(tmp_path, model_info=MODEL_INFO, responses_create_params={"max_output_tokens": 4096})
++    assert agent.config()["custom_providers"][0]["extra_body"] == {"max_tokens": 4096}
++
++
++def test_config_switches_off_every_call_outside_the_main_loop(tmp_path: Path) -> None:
++    config = _agent(tmp_path).config()
++    # one attempt per call, no recovery cycles, no 600 s turn watchdog: each would re-send a prompt
++    assert config["agent"] == {"api_max_retries": 1, "auto_recovery_cycles": 0, "turn_liveness": {"timeout_s": 0}}
++    # summary calls that rewrite the history; an overflow ends the episode instead
++    assert config["compression"] == {"enabled": False}
++    # separate calls beside the main loop
++    assert config["auxiliary"] == {
++        "title_generation": {"enabled": False, "model_upgrade_enabled": False},
++        "background_review": {"enabled": False},
++    }
++    assert config["memory"] == {"memory_enabled": False, "user_profile_enabled": False}
++    assert config["checkpoints"] == {"enabled": False}
++    assert config["curator"] == {"enabled": False}
++    assert config["model_catalog"] == {"enabled": False}
++    assert config["tools"] == {"tool_search": {"enabled": "off"}}
++
++
++def test_config_overlay_is_deep_merged_last(tmp_path: Path) -> None:
++    overlay = {"compression": {"enabled": True}, "agent": {"auto_recovery_cycles": None}, "curator": None}
++    config = _agent(tmp_path, hermes_config=overlay).config()
++    assert config["compression"] == {"enabled": True}
++    assert config["agent"] == {"api_max_retries": 1, "turn_liveness": {"timeout_s": 0}}
++    assert "curator" not in config
++
++
++def test_config_file_is_yaml(tmp_path: Path) -> None:
++    """config.yaml is written as JSON, which a YAML loader reads unchanged."""
++    agent = _agent(tmp_path, model_info=MODEL_INFO)
++    assert yaml.safe_load(json.dumps(agent.config(), indent=1)) == agent.config()
++
++
++# --- turn budget ------------------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("max_turns, flag", [(None, None), (100, 99), (2, 1), (1, 1)])
++def test_max_turns_counts_the_summary_call(tmp_path: Path, max_turns, flag) -> None:
++    """After --max-turns N tool turns Hermes asks once more for a summary without tools (hermes v0.23.6
++    agent/turn_finalizer.py:151-165), so max_turns model calls are --max-turns max_turns - 1."""
++    agent = _agent(tmp_path, max_turns=max_turns)
++    assert agent.hermes_turns() == flag
++    argv = shlex.split(_command(agent).command.split(" && ")[-1].split(" 2>&1 ")[0])
++    if flag is None:
++        assert "--max-turns" not in argv
++    else:
++        assert argv[argv.index("--max-turns") + 1] == str(flag)
++
++
++# --- run command -------------------------------------------------------------------------------------
++
++
++def test_run_command(tmp_path: Path) -> None:
++    cmd = _command(_agent(tmp_path, max_turns=50), "fix 'it'")
++    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED)
++    run, after = cmd.command.split(" && ")[-1].split("; rc=$?; ")
++    assert run == (
++        f"{mod.HERMES_BIN} --yolo chat --query-file {mod.HERMES_HOME}/{mod.QUERY_FILE_NAME} -Q --format stream-json "
++        f"--model {mod.MODEL_ID} --provider custom:{mod.PROVIDER_NAME} --source tool --toolsets terminal,file,todo "
++        "--max-turns 49 2>&1 </dev/null | tee /logs/agent/hermes.txt"
++    )
++    # the instruction is not on Hermes's command line
++    assert "fix" not in run
++    assert after.endswith("exit $rc")
++
++
++def test_toolsets(tmp_path: Path) -> None:
++    assert "--toolsets terminal,file " in _command(_agent(tmp_path, hermes_toolsets="terminal,file")).command
++    assert "--toolsets terminal " in _command(_agent(tmp_path, hermes_toolsets=["terminal"])).command
++    with pytest.raises(ValueError, match="hermes_toolsets"):
++        _agent(tmp_path, hermes_toolsets="terminal;rm -rf /")
++
++
++def test_env(tmp_path: Path) -> None:
++    env = _command(_agent(tmp_path, api_key="secret")).env
++    timeout = str(mod.NO_TIMEOUT_SEC)
++    assert env == {
++        "HERMES_HOME": mod.HERMES_HOME,
++        "TERMINAL_ENV": "local",
++        # explicit values: an explicit stale timeout also replaces the local-endpoint ceiling (900 s)
++        "HERMES_API_TIMEOUT": timeout,
++        "HERMES_STREAM_READ_TIMEOUT": timeout,
++        "HERMES_STREAM_STALE_TIMEOUT": timeout,
++        "HERMES_API_CALL_STALE_TIMEOUT": timeout,
++        "HERMES_LOCAL_STREAM_STALE_TIMEOUT": timeout,
++        "HERMES_STREAM_RETRIES": "0",
++        mod.API_KEY_ENV: "secret",
++    }
++    assert mod.NO_TIMEOUT_SEC >= 86400
++
++
++@pytest.mark.parametrize("ref", ["@file:/etc/passwd", "see @diff.", "@url:http://x", "(@git:HEAD~1)", "@issue:12"])
++def test_rejects_an_instruction_hermes_would_expand(tmp_path: Path, ref: str) -> None:
++    # observed with the v0.23.6 bundle: "@file:/etc/hostname and @diff" got "--- Context Warnings ---" appended
++    with pytest.raises(ValueError, match="@-reference"):
++        _command(_agent(tmp_path), f"fix it, {ref} then stop")
++
++
++@pytest.mark.parametrize("text", ["user@example.com", "@team please", "a/@file:x", "python @decorator", "@@"])
++def test_keeps_an_instruction_with_other_at_signs(tmp_path: Path, text: str) -> None:
++    _command(_agent(tmp_path), text)
++
++
++@pytest.mark.parametrize("bad", [0, -5])
++def test_rejects_non_positive_timeout(tmp_path: Path, bad: int) -> None:
++    with pytest.raises(ValueError, match="hermes_timeout_sec"):
++        _agent(tmp_path, hermes_timeout_sec=bad)
++
++
++def _fake_hermes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> Path:
++    """Points the adapter's pod paths into tmp_path and installs a fake hermes there; returns the log path."""
++    pod = tmp_path / "pod"
++    monkeypatch.setattr(mod, "HERMES_BIN", str(pod / "opt" / "bin" / "hermes"))
++    monkeypatch.setattr(mod, "HERMES_HOME", str(pod / "home"))
++    monkeypatch.setattr(mod, "LOG_FILE", str(pod / "logs" / "hermes.txt"))
++    monkeypatch.setattr(mod, "LOG_COPY_DIR", str(pod / "logs" / "hermes"))
++    (pod / "opt" / "bin").mkdir(parents=True)
++    (pod / "logs").mkdir(parents=True)
++    fake = pod / "opt" / "bin" / "hermes"
++    fake.write_text(body)
++    fake.chmod(0o755)
++    return pod / "logs" / "hermes.txt"
++
++
++INSTRUCTION = "-fix it: mail me@example.com, @team $(touch pwned) `id` 'q' \"d\" \\n\nsecond line %s"
++
++
++@needs_bash
++@pytest.mark.parametrize("timeout_sec", [None, 30])
++def test_run_command_in_bash_writes_config_and_instruction_closes_stdin_keeps_the_exit_status(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_sec: int | None
++) -> None:
++    if timeout_sec and shutil.which("timeout") is None:
++        pytest.skip("needs coreutils timeout")
++    # Stands in for Hermes: reads stdin to EOF, prints its argv, writes a log into its home, exits 3.
++    log = _fake_hermes(
++        tmp_path,
++        monkeypatch,
++        '#!/bin/bash\nstdin=$(cat)\nprintf "%s\\n" "$@"\necho "stdin=[$stdin]"\necho "key=$NEMO_GYM_API_KEY"\n'
++        'mkdir -p "$HERMES_HOME/logs"\necho "agent log" > "$HERMES_HOME/logs/agent.log"\nexit 3\n',
++    )
++    agent = _agent(tmp_path, max_turns=7, model_info=MODEL_INFO, hermes_timeout_sec=timeout_sec)
++    cmd = _command(agent, INSTRUCTION)
++    read_end, write_end = os.pipe()  # stdin left open, like the sandbox exec's
++    try:
++        proc = subprocess.run(
++            ["bash", "-c", cmd.command],
++            stdin=read_end,
++            capture_output=True,
++            text=True,
++            env={**os.environ, **cmd.env},
++            cwd=tmp_path,
++            timeout=20,
++        )
++    finally:
++        os.close(read_end)
++        os.close(write_end)
++    assert proc.returncode == 3  # Hermes's status, not tee's or cp's
++    lines = log.read_text().splitlines()
++    assert lines == proc.stdout.splitlines()
++    assert lines[-4:] == ["--max-turns", "6", "stdin=[]", "key=EMPTY"]
++    home = Path(mod.HERMES_HOME)
++    assert yaml.safe_load((home / "config.yaml").read_text()) == agent.config()
++    # byte for byte: no shell expansion, no option parsing
++    assert (home / mod.QUERY_FILE_NAME).read_text() == INSTRUCTION
++    assert not (tmp_path / "pwned").exists()
++    assert (Path(mod.LOG_COPY_DIR) / "agent.log").read_text() == "agent log\n"
++
++
++@pytest.mark.parametrize("shell", ["sh", "dash"])
++def test_run_command_starts_hermes_in_a_posix_sh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str) -> None:
++    """The sandbox exec may use /bin/sh; a shell without pipefail must still run Hermes."""
++    if shutil.which(shell) is None:
++        pytest.skip(f"needs {shell}")
++    log = _fake_hermes(tmp_path, monkeypatch, "#!/bin/sh\necho started\nexit 3\n")
++    cmd = _command(_agent(tmp_path))
++    proc = subprocess.run(
++        [shell, "-c", cmd.command], capture_output=True, text=True, env={**os.environ, **cmd.env}, timeout=20
++    )
++    supports_pipefail = subprocess.run([shell, "-c", "set -o pipefail"], capture_output=True).returncode == 0
++    assert log.read_text().splitlines() == ["started"]
++    # no logs to copy: the copy fails quietly
++    assert proc.returncode == (3 if supports_pipefail else 0)
++    assert proc.stderr == ""
++
++
++@needs_bash
++def test_run_command_starts_hermes_in_the_created_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    log = _fake_hermes(tmp_path, monkeypatch, "#!/bin/sh\npwd\n")
++    workdir = tmp_path / "does" / "not" / "exist yet"
++    cmd = _command(_agent(tmp_path, hermes_workdir=str(workdir)))
++    proc = subprocess.run(
++        ["bash", "-c", cmd.command], cwd="/", capture_output=True, text=True, env={**os.environ, **cmd.env}, timeout=20
++    )
++    assert proc.returncode == 0
++    assert log.read_text().splitlines() == [str(workdir)]
++    with pytest.raises(ValueError, match="absolute"):
++        _agent(tmp_path, hermes_workdir="app")
++
++
++@pytest.mark.asyncio
++async def test_run_records_the_command_and_a_failed_exit_without_raising(tmp_path: Path) -> None:
++    from harbor.models.agent.context import AgentContext
++
++    agent = _agent(tmp_path, hermes_timeout_sec=2940)
++    env = _Env(return_code=124)
++    await agent.run("do it", env, AgentContext())
++    (call,) = env.calls
++    expected = _command(agent, "do it")
++    assert call["command"] == expected.command and call["env"] == expected.env
++    assert call["user"] is None  # the environment's default user, as for pi
++    assert (tmp_path / "command-0" / "return-code.txt").read_text() == "124"
++    assert expected.command.split(" && ")[-1].startswith(f"timeout -k 10 2940 {mod.HERMES_BIN} ")
++
++
++# --- install -----------------------------------------------------------------------------------------
++
++
++class _Env:
++    """Records exec/upload calls; every command exits with return_code."""
++
++    def __init__(self, return_code: int = 0) -> None:
++        self.calls: list[dict] = []
++        self.uploads: list[tuple[bytes, str]] = []
++        self.return_code = return_code
++        self.default_user = None
++
++    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
++        from harbor.environments.base import ExecResult
++
++        self.calls.append({"command": command, "cwd": cwd, "env": env, "timeout_sec": timeout_sec, "user": user})
++        return ExecResult(stdout="out", stderr=None, return_code=self.return_code)
++
++    async def upload_file(self, source_path, target_path):
++        self.uploads.append((Path(source_path).read_bytes(), target_path))
++
++
++@pytest.mark.asyncio
++async def test_install_uploads_the_archive_then_runs_the_script_as_root(tmp_path: Path) -> None:
++    archive_dir, data, digest = _archive_dir(tmp_path)
++    agent = _agent(tmp_path, hermes_archive_dir=str(archive_dir), hermes_sha256=digest)
++    env = _Env()
++    await agent.install(env)
++    script = Environment().from_string(mod.INSTALL_TEMPLATE.read_text()).render(**agent.install_variables())
++    assert env.uploads == [(data, mod.POD_ARCHIVE), (script.encode(), "/installed-agent/install.sh")]
++    assert env.calls[-1]["command"] == "bash /installed-agent/install.sh"
++    assert env.calls[-1]["user"] == "root"
++
++
++MOUNTED_BIN = "/opt/rl-tools/hermes/0.23.6/hermes/bin/hermes"
++
++
++@pytest.mark.asyncio
++async def test_mounted_install_only_checks_the_binary(tmp_path: Path) -> None:
++    from responses_api_agents.harbor_agent.custom_agents import installed_compat
++
++    # no archive dir and no digest needed: nothing is uploaded
++    agent = HermesNemoGym(
++        logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, hermes_install="mounted", hermes_bin=MOUNTED_BIN
++    )
++    env = _Env()
++    await agent.install(env)
++    script = Environment().from_string(installed_compat.MOUNTED_CHECK_TEMPLATE.read_text())
++    assert env.uploads == [(script.render(name="hermes", bin=MOUNTED_BIN).encode(), "/installed-agent/install.sh")]
++    assert [c["command"] for c in env.calls] == ["bash /installed-agent/install.sh"]
++    assert f"{MOUNTED_BIN} --yolo chat " in _command(agent).command
++    # the upload install keeps its own path
++    assert f"{mod.HERMES_BIN} --yolo chat " in _command(_agent(tmp_path)).command
++
++
++@pytest.mark.asyncio
++async def test_failed_mounted_check_fails_setup(tmp_path: Path) -> None:
++    agent = _agent(tmp_path, hermes_install="mounted", hermes_bin=MOUNTED_BIN)
++    with pytest.raises(RuntimeError, match="exit code 1"):
++        await agent.install(_Env(return_code=1))
++
++
++def test_default_version_and_pinned_digest(tmp_path: Path) -> None:
++    assert mod.DEFAULT_VERSION == "0.23.6"
++    # the bundle rl-infra's fetch-hermes.sh builds reproducibly (pinned there too)
++    assert mod.KNOWN_ARCHIVE_SHA256[("0.23.6", ASSET)] == (
++        "bf69a7ec1b436a59bb5899d2eba439bff5486f398a2ff501e6fea5edb7585d50"
++    )
++    archive_dir, _, _ = _archive_dir(tmp_path)  # a fake bundle is not the pinned one
++    with pytest.raises(ValueError, match="Hermes archive .* sha256"):
++        HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, hermes_archive_dir=str(archive_dir))
++
++
++@pytest.mark.parametrize(
++    "kwargs, match",
++    [
++        ({"hermes_archive_dir": None}, "hermes_archive_dir"),
++        ({"hermes_install": "pip"}, "hermes_install"),
++        ({"hermes_install": "mounted"}, "hermes_bin"),
++        ({"hermes_install": "mounted", "hermes_bin": "bin/hermes"}, "hermes_bin"),
++        ({"hermes_sha256": "ABC"}, "hermes_sha256"),
++        ({"version": "0.23.6; rm -rf /"}, "version"),
++    ],
++)
++def test_rejects_bad_install_kwargs(tmp_path: Path, kwargs: dict, match: str) -> None:
++    with pytest.raises(ValueError, match=match):
++        _agent(tmp_path, **kwargs)
++
++
++def test_another_version_needs_its_digest(tmp_path: Path) -> None:
++    archive_dir, _, digest = _archive_dir(tmp_path, version="0.24.0", asset="hermes-agent-0.24.0-linux-x64.tar.gz")
++    with pytest.raises(ValueError, match="hermes_sha256"):
++        _agent(tmp_path, hermes_archive_dir=str(archive_dir), version="0.24.0", hermes_sha256=None)
++    # the asset name follows the version
++    _agent(tmp_path, hermes_archive_dir=str(archive_dir), version="0.24.0", hermes_sha256=digest)
++
++
++def test_missing_archive(tmp_path: Path) -> None:
++    with pytest.raises(FileNotFoundError, match=ASSET):
++        _agent(tmp_path, hermes_archive_dir=str(tmp_path / "nothing"), hermes_sha256="0" * 64)
++
++
++BASIC_TOOLS = ("bash", "tar", "gzip", "mkdir", "rm", "head", "sed", "sha256sum")
++needs_path_tools = pytest.mark.skipif(
++    any(shutil.which(tool) is None for tool in BASIC_TOOLS), reason="needs " + ", ".join(BASIC_TOOLS)
++)
++
++
++def _run_install(tmp_path: Path, printed_version: str = "0.23.6", sha256: str | None = None, tools=BASIC_TOOLS):
++    """Renders the install script for a fake uploaded bundle and runs it with only `tools` on PATH."""
++    data, digest = _bundle(printed_version)
++    pod_archive = tmp_path / "installed-agent" / "hermes.tar.gz"
++    pod_archive.parent.mkdir(parents=True, exist_ok=True)
++    pod_archive.write_bytes(data)
++    bin_dir = tmp_path / "path"
++    bin_dir.mkdir(exist_ok=True)
++    for tool in tools:
++        if not (bin_dir / tool).exists():
++            (bin_dir / tool).symlink_to(shutil.which(tool))
++    variables = {
++        **_agent(tmp_path).install_variables(),
++        "sha256": shlex.quote(digest if sha256 is None else sha256),
++        "install_dir": shlex.quote(str(tmp_path / "opt" / "hermes")),
++        "archive": shlex.quote(str(pod_archive)),
++    }
++    script = tmp_path / "install.sh"
++    script.write_text(Environment().from_string(mod.INSTALL_TEMPLATE.read_text()).render(**variables))
++    result = subprocess.run(
++        [str(bin_dir / "bash"), str(script)], capture_output=True, text=True, timeout=60, env={"PATH": str(bin_dir)}
++    )
++    return result, pod_archive
++
++
++@needs_path_tools
++def test_install_script_unpacks_the_bundle(tmp_path: Path) -> None:
++    result, pod_archive = _run_install(tmp_path)
++    assert result.returncode == 0, result.stderr
++    assert "installed Hermes 0.23.6" in result.stdout
++    installed = tmp_path / "opt" / "hermes"
++    assert sorted(p.name for p in installed.iterdir()) == ["BUILD-INFO", "bin", "hermes-agent", "python"]
++    assert os.access(installed / "bin" / "hermes", os.X_OK)
++    # the sandbox's files may live in node memory: the archive goes once Hermes is installed
++    assert not pod_archive.exists()
++    # a second run finds it installed, and still removes the upload
++    again, pod_archive = _run_install(tmp_path)
++    assert again.returncode == 0, again.stderr
++    assert "Hermes 0.23.6 already installed" in again.stdout
++    assert not pod_archive.exists()
++
++
++@needs_path_tools
++def test_install_script_works_without_sha256sum(tmp_path: Path) -> None:
++    result, _ = _run_install(tmp_path, tools=tuple(t for t in BASIC_TOOLS if t != "sha256sum"))
++    assert result.returncode == 0, result.stderr
++
++
++@needs_path_tools
++def test_install_script_rejects_a_wrong_digest(tmp_path: Path) -> None:
++    result, _ = _run_install(tmp_path, sha256="0" * 64)
++    assert result.returncode != 0
++    assert "sha256 mismatch" in result.stderr
++    assert not (tmp_path / "opt" / "hermes" / "bin" / "hermes").exists()
++
++
++@needs_path_tools
++def test_install_script_rejects_a_wrong_version(tmp_path: Path) -> None:
++    result, _ = _run_install(tmp_path, printed_version="unknown")
++    assert result.returncode != 0
++    assert "version mismatch" in result.stderr
++    assert "printed: Hermes Agent vunknown" in result.stderr
++
++
++# --- Harbor 0.25 kwargs and trajectory -------------------------------------------------------------
++
++
++def test_unknown_kwargs_still_fail(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="Unknown option 'bogus'"):
++        _agent(tmp_path, bogus=1)
++
++
++def test_writes_no_atif_trajectory(tmp_path: Path) -> None:
++    """Harbor's Hermes converts its session export into trajectory.json, which harbor_agent would turn into
++    output items; under token capture the model server rebuilds the rollout, as for pi."""
++    from harbor.models.agent.context import AgentContext
++
++    (tmp_path / "hermes-session.jsonl").write_text(
++        json.dumps({"id": "s", "messages": [{"role": "user", "content": "hi"}]}) + "\n"
++    )
++    context = AgentContext()
++    _agent(tmp_path).populate_context_post_run(context)
++    assert not (tmp_path / "trajectory.json").exists()
++    assert context.is_empty()
++
++
++def test_preflight_accepts_the_kwargs_harbor_agent_passes() -> None:
++    kwargs = {
++        "api_base": API_BASE,
++        "responses_create_params": {"temperature": 1.0},
++        "temperature": 1.0,
++        "max_turns": 50,
++        "interleaved_thinking": False,
++        "model_info": MODEL_INFO,
++        "hermes_archive_dir": "/scratch/hermes",
++        "hermes_timeout_sec": 2940,
++        "hermes_workdir": "/app",
++        "hermes_config": {"compression": {"enabled": False}},
++        "hermes_toolsets": "terminal,file",
++        "version": "0.23.6",
++    }
++    HermesNemoGym.preflight(kwargs=kwargs, env={})
++
++
++def test_preflight_still_rejects_an_unknown_option() -> None:
++    with pytest.raises(ValueError, match="Unknown option 'not_an_option'"):
++        HermesNemoGym.preflight(kwargs={"api_base": API_BASE, "not_an_option": 1}, env={})
++
++
++def _training_yaml_kwargs() -> dict:
++    from omegaconf import OmegaConf
++
++    path = Path(__file__).parents[1] / "configs" / "harbor_agent_opensandbox_training.yaml"
++    cfg = OmegaConf.to_container(OmegaConf.load(path), resolve=False)
++    return cfg["harbor_agent"]["responses_api_agents"]["harbor_agent"]["harbor_agent_kwargs"]
++
++
++def test_init_and_preflight_accept_the_training_yaml_kwargs(tmp_path: Path) -> None:
++    """The Terminus-2 kwargs of Gym's training yaml reach every agent (job 5330618)."""
++    kwargs = {
++        **_training_yaml_kwargs(),
++        "max_consecutive_truncations": 8,
++        "truncation_retry": "resample",
++        "context_limit_truncation": "overflow",
++        "api_base": API_BASE,
++        "responses_create_params": {"temperature": 1.0},
++        "temperature": 1.0,
++    }
++    HermesNemoGym.preflight(kwargs=kwargs, env={})
++    archive_dir, _, digest = _archive_dir(tmp_path)
++    HermesNemoGym(
++        logs_dir=tmp_path, model_name=MODEL, hermes_archive_dir=str(archive_dir), hermes_sha256=digest, **kwargs
++    )
+diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
+index df5119faa..6213b4542 100644
+--- a/responses_api_agents/harbor_agent/failure_classes.py
++++ b/responses_api_agents/harbor_agent/failure_classes.py
+@@ -347,6 +347,48 @@ def pi_end_flags(log_text: str, context_limit: Optional[int] = None) -> dict[str
+     return _context_end_flags("pi", steps, overflow_error, context_limit)
+ 
+ 
++# Hermes v0.23.6 agent.log lines (Python logging: "<date> <time> <LEVEL> [<session>] <logger>: <message>"):
++# agent/conversation_loop.py logs "API call #N: model=... in=P out=C total=..." for a reply with usage and
++# "API call #N truncated: finish_reason=length out=C cap=..." for a reply cut by the output limit (before the
++# usage line of the same call, if any).
++_HERMES_LOG_LINE = re.compile(r"^\S+ \S+ (?P<level>[A-Z]+) (?:\[[^\]]*\] )?(?P<logger>[\w.]+): (?P<message>.*)$")
++_HERMES_CALL = re.compile(r"^API call #(?P<n>\d+): .*\bin=(?P<prompt>\d+) out=(?P<completion>\d+)\b")
++_HERMES_TRUNCATED = re.compile(r"^API call #(?P<n>\d+) truncated: finish_reason=(?P<reason>\w+)")
++
++
++def hermes_end_flags(agent_log_text: str, context_limit: Optional[int] = None) -> dict[str, Any]:
++    """``agent_error_flags.json`` fields for a Hermes episode that ended at the context limit, else ``{}``.
++
++    ``agent_log_text`` is Hermes's ``agent.log`` (HermesNemoGym copies it to ``agent/hermes/agent.log``); its
++    ``--format stream-json`` output has no per-call data. Hermes exits 1 after a failed episode, but the exit
++    status does not say why. The rules of ``opencode_end_flags`` apply to the calls in that log: the model
++    server's placeholder (a last ``length`` call without usage), a context-length error (an ERROR/WARNING line
++    of Hermes's agent loggers, when the 400 is propagated; compression is off, so Hermes ends the episode), a
++    last ``length`` reply cut by the context ceiling. Hermes re-sends the prompt after an empty ``length``
++    reply (up to 3 times, agent/conversation_loop.py); those re-sends of a placeholder count as one call.
++    """
++    calls: dict[int, list] = {}  # call number -> [reason, prompt, completion]
++    overflow_error: Optional[str] = None
++    for line in str(agent_log_text or "").splitlines():
++        match = _HERMES_LOG_LINE.match(line.strip())
++        if match is None or not match["logger"].startswith(("agent.", "run_agent")):
++            continue
++        message = match["message"]
++        if call := _HERMES_CALL.match(message):
++            calls.setdefault(int(call["n"]), ["", 0, 0])[1:] = [int(call["prompt"]), int(call["completion"])]
++        elif cut := _HERMES_TRUNCATED.match(message):
++            calls.setdefault(int(cut["n"]), ["", 0, 0])[0] = cut["reason"]
++        elif match["level"] in ("ERROR", "WARNING") and overflow_error is None and _CONTEXT_TEXT.search(message):
++            overflow_error = message
++    steps: list[tuple[str, int, int]] = []
++    for _, (reason, prompt, completion) in sorted(calls.items()):
++        step = (reason, prompt, completion)
++        if step == ("length", 0, 0) and steps and steps[-1] == step:
++            continue  # Hermes re-sent the prompt of a placeholder
++        steps.append(step)
++    return _context_end_flags("Hermes", steps, overflow_error, context_limit)
++
++
+ def classify_rollout(
+     trial_result: Optional[dict],
+     agent_error_flags: Optional[dict] = None,
+diff --git a/responses_api_agents/harbor_agent/tests/test_app.py b/responses_api_agents/harbor_agent/tests/test_app.py
+index ecaa860bd..7f4e5ee7b 100644
+--- a/responses_api_agents/harbor_agent/tests/test_app.py
++++ b/responses_api_agents/harbor_agent/tests/test_app.py
+@@ -307,9 +307,9 @@ def _harbor_run_mocks(
+                 agent_dir.mkdir(parents=True, exist_ok=True)
+                 (agent_dir / "agent_error_flags.json").write_text(json.dumps(agent_error_flags))
+             for file_name, text in (agent_files or {}).items():
+-                agent_dir = Path(trial_dir) / "agent"
+-                agent_dir.mkdir(parents=True, exist_ok=True)
+-                (agent_dir / file_name).write_text(text)
++                agent_file = Path(trial_dir) / "agent" / file_name
++                agent_file.parent.mkdir(parents=True, exist_ok=True)
++                agent_file.write_text(text)
+         mock_ray.remote.side_effect = lambda *a, **k: _resolve_future()
+         mock_ray.options.return_value.remote.side_effect = lambda *a, **k: _resolve_future()
+ 
+@@ -650,6 +650,28 @@ class TestApp:
+         assert dumped["failure_detail"].startswith("ContextLengthExceededError: pi: model call 2 ")
+         assert response.instance_config == {"mask_sample": mask_context_overflow}
+ 
++    async def test_run_classifies_a_hermes_context_overflow_from_its_agent_log(self):
++        # Hermes writes no ATIF (HermesNemoGym) and no agent_error_flags.json; its agent.log is agent/hermes/agent.log
++        log = (
++            "2026-12-02 11:42:17,985 INFO [s] agent.conversation_loop: API call #1: model=policy provider=custom "
++            "in=5406 out=80 total=5486 latency=0.7s id=chatcmpl-1\n"
++            "2026-12-02 11:42:18,164 INFO [s] agent.conversation_loop: API call #2 truncated: finish_reason=length "
++            "out=0 cap=None model=policy\n"
++        )
++        server = self._capture_server(
++            harbor_agent_name=None,
++            harbor_agent_import_path="responses_api_agents.harbor_agent.custom_agents.hermes_nemo_gym:HermesNemoGym",
++            harbor_mask_context_overflow=True,
++        )
++        trial_result = {**DEFAULT_TRIAL_RESULT, "verifier_result": {"rewards": {"reward": 0.0}}}
++        with _harbor_run_mocks(trial_result=trial_result, agent_files={"hermes/agent.log": log}):
++            response = await server.run(self._capture_request())
++
++        dumped = response.model_dump()
++        assert (dumped["failure_class"], dumped["failure_context_overflow"]) == ("context_overflow", 1)
++        assert dumped["failure_detail"].startswith("ContextLengthExceededError: Hermes: model call 2 ")
++        assert response.instance_config == {"mask_sample": True}
++
+     async def test_run_opencode_log_without_overflow_stays_ok(self):
+         log = json.dumps({"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": 5600, "output": 40}}})
+         server = self._capture_server(harbor_mask_context_overflow=True)
+diff --git a/responses_api_agents/harbor_agent/tests/test_failure_classes.py b/responses_api_agents/harbor_agent/tests/test_failure_classes.py
+index d9f48de31..8d3ffeb24 100644
+--- a/responses_api_agents/harbor_agent/tests/test_failure_classes.py
++++ b/responses_api_agents/harbor_agent/tests/test_failure_classes.py
+@@ -22,6 +22,7 @@ from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import co
+ from responses_api_agents.harbor_agent.failure_classes import (
+     FAILURE_CLASSES,
+     classify_rollout,
++    hermes_end_flags,
+     mask_secrets,
+     opencode_context_cut_margin,
+     opencode_end_flags,
+@@ -573,3 +574,134 @@ def test_pi_reply_cut_by_the_context_ceiling() -> None:
+ )
+ def test_pi_logs_without_a_context_overflow_give_no_flags(log, context_limit) -> None:
+     assert pi_end_flags(log, context_limit=context_limit) == {}
++
++
++# Hermes v0.23.6 agent.log lines, verbatim from runs against a scripted OpenAI-compatible server
++# (agent/conversation_loop.py: a usage line per answered call, a "truncated" line before it for a length reply).
++_HERMES_SID = "[local-c49296435023cdfa8b3d858fd38fdcaa75f9172d41c226181624eeea8dd811dc]"
++
++
++def _hermes_call(n: int, prompt: int, completion: int) -> str:
++    return (
++        f"2026-12-02 11:42:17,985 INFO {_HERMES_SID} agent.conversation_loop: API call #{n}: model=policy "
++        f"provider=custom in={prompt} out={completion} total={prompt + completion} latency=0.7s id=chatcmpl-1"
++    )
++
++
++def _hermes_cut(n: int, completion: int, cap: str = "None") -> str:
++    return (
++        f"2026-12-02 11:42:18,164 INFO {_HERMES_SID} agent.conversation_loop: API call #{n} truncated: "
++        f"finish_reason=length out={completion} cap={cap} model=policy"
++    )
++
++
++def _hermes_log(*lines: str) -> str:
++    return (
++        "\n".join(
++            [
++                "2026-12-02 11:41:03,326 INFO hermes_cli.plugins: Plugin discovery complete: 55 found, 53 enabled",
++                "2026-12-02 11:41:08,346 INFO agent.model_metadata: Cached context length "
++                "policy@http://127.0.0.1:8000/v1 -> 65,536 tokens",
++                *lines,
++            ]
++        )
++        + "\n"
++    )
++
++
++_HERMES_400 = (
++    "2026-12-02 11:41:28,049 ERROR agent.chat_completion_helpers: Streaming failed before delivery: Error code: 400 - "
++    "{'object': 'error', 'message': \"This model's maximum context length is 65536 tokens. However, you requested "
++    "70000 tokens.\", 'type': 'BadRequestError', 'code': 400}"
++)
++
++
++def test_hermes_placeholder_and_its_resends_are_a_context_overflow() -> None:
++    # the model server's placeholder (empty length reply, no usage): Hermes re-sends the prompt 3 times with a
++    # continuation nudge and a growing cap, then gives up (exit 1)
++    log = _hermes_log(
++        _hermes_call(1, 5406, 80),
++        _hermes_cut(2, 0),
++        _hermes_cut(3, 0, "8192"),
++        _hermes_cut(4, 0, "32768"),
++        _hermes_cut(5, 0, "65536"),
++    )
++    flags = hermes_end_flags(log, context_limit=65536)
++
++    assert (flags["answered_model_calls"], flags["prompt_over_context_limit"]) == (1, True)
++    failure = classify_rollout(_trial(), flags)
++    assert failure.failure_class == "context_overflow"
++    assert failure.detail.startswith("ContextLengthExceededError: Hermes: model call 2 ")
++
++
++def test_hermes_placeholder_on_the_first_call_is_a_prompt_that_does_not_fit() -> None:
++    flags = hermes_end_flags(_hermes_log(_hermes_cut(1, 0), _hermes_cut(2, 0, "8192")), context_limit=65536)
++
++    failure = classify_rollout(_trial(), flags)
++    assert failure.failure_class == "context_overflow"
++    assert failure.detail.startswith("prompt does not fit: ContextLengthExceededError: Hermes: model call 1 ")
++
++
++def test_hermes_context_length_error_is_a_context_overflow() -> None:
++    # with propagate_context_overflow_errors the 400 reaches Hermes; compression is off, so it ends the episode
++    log = _hermes_log(
++        _hermes_call(1, 5406, 80),
++        _HERMES_400,
++        f"2026-12-02 11:41:28,074 ERROR {_HERMES_SID} agent.conversation_loop: Context overflow (context_overflow) "
++        "with auto-compaction disabled — not compressing.",
++    )
++    flags = hermes_end_flags(log, context_limit=None)
++
++    failure = classify_rollout(_trial(), flags)
++    assert failure.failure_class == "context_overflow"
++    assert failure.detail.startswith(
++        "ContextLengthExceededError: Hermes: Streaming failed before delivery: Error code"
++    )
++
++
++def test_hermes_reply_cut_by_the_context_ceiling() -> None:
++    log = _hermes_log(_hermes_call(1, 5406, 80), _hermes_cut(2, 5536), _hermes_call(2, 60000, 5536))
++    flags = hermes_end_flags(log, context_limit=65536)
++
++    assert (flags["prompt_over_context_limit"], flags["last_truncation_at_context_limit"]) == (False, True)
++    failure = classify_rollout(_trial(), flags)
++    assert failure.failure_class == "context_overflow"
++    assert "(prompt 60000 + completion 5536 of 65536); Hermes ended the episode" in failure.detail
++
++
++@pytest.mark.parametrize(
++    "log, context_limit",
++    [
++        pytest.param(_hermes_log(_hermes_call(1, 5406, 80), _hermes_call(2, 5600, 40)), 65536, id="stopped"),
++        # Hermes appends a continuation nudge after a cut reply with text and goes on
++        pytest.param(
++            _hermes_log(_hermes_cut(1, 764), _hermes_call(1, 6000, 764), _hermes_call(2, 6800, 40)),
++            65536,
++            id="length-then-continued",
++        ),
++        pytest.param(_hermes_log(_hermes_cut(1, 764), _hermes_call(1, 6000, 764)), 65536, id="length-room-left"),
++        pytest.param(_hermes_log(_hermes_cut(1, 5536), _hermes_call(1, 60000, 5536)), None, id="no-limit-known"),
++        pytest.param(_hermes_log(_hermes_cut(1, 0), _hermes_call(2, 5406, 80)), 65536, id="placeholder-not-last"),
++        # a context-length phrase outside Hermes's agent loggers (e.g. a tool's output) does not count
++        pytest.param(
++            _hermes_log(
++                "2026-12-02 11:41:28,049 ERROR tools.terminal_tool: maximum context length in the output",
++                "openai.BadRequestError: Error code: 400 - maximum context length",
++            ),
++            None,
++            id="not-an-agent-logger",
++        ),
++        pytest.param(
++            _hermes_log(
++                "2026-12-02 11:41:28,049 WARNING agent.conversation_loop: API call failed (attempt 1/1) "
++                "summary=HTTP 500: internal error"
++            ),
++            None,
++            id="other-error",
++        ),
++        pytest.param("", 65536, id="empty-log"),
++        pytest.param("API call #1 truncated: finish_reason=length out=0\nnot a log line\n", 65536, id="junk"),
++    ],
++)
++def test_hermes_logs_without_a_context_overflow_give_no_flags(log, context_limit) -> None:
++    assert hermes_end_flags(log, context_limit=context_limit) == {}
+-- 
+2.56.0
+

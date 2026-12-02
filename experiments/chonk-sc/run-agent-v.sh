@@ -5,6 +5,8 @@
 #   AGENT=opencode  run OV: OpenCode 1.17.11 (as runs O / R2), the binary Breithorn mounts into each pod (Gym 0048)
 #   AGENT=pi        run PV: the pi coding agent 1.5.2 (Gym 0050), the release tree Breithorn mounts into each pod
 #                   (Gym 0051); first cluster run: job 1073825 (2026-12-01)
+#   AGENT=hermes    run HV: Hermes Agent 0.23.6 (Gym 0052), a bundle fetch-hermes.sh builds into HERMES_DIR on the
+#                   login node (pinned sha256) and the adapter uploads into each pod (no mount on Breithorn)
 # (another agent = a new AGENT value: common.sh agent_v_tag / agent_v_agent / agent_v_overlays / check_gym_agents,
 # its overlay run-<tag>.yaml, check.py)
 # The agent calls the model through the per-pod chisel tunnel (pod 127.0.0.1:8000 -> policy_model), and the token
@@ -22,7 +24,8 @@
 #   SMOKE=1 AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
 #   = STEPS=1 PROMPTS=4 JOB_TIME=02:30:00
 # 10 steps (the defaults): AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
-# Check first: RUNS=ov (AGENT=opencode) or RUNS=pv (AGENT=pi) bash experiments/chonk-sc/check.sh (same env as here).
+# Check first: RUNS=ov (AGENT=opencode), RUNS=pv (AGENT=pi) or RUNS=hv (AGENT=hermes) bash experiments/chonk-sc/check.sh
+# (same env as here).
 # Env: AGENT (required), STEPS (10), PROMPTS (8; x 8 rollouts, train_global_batch_size PROMPTS x 8, a multiple
 # of the data-parallel size), SANDBOXES (64: harbor_agent concurrency = at most 64 pods on Breithorn; one pod per
 # trial, the agent pod is stopped before the verifier pod starts), CTX (24576; 16384 = the 12-node recipe),
@@ -32,7 +35,8 @@
 # fails), MODEL_CALLS (1: Gym model-call capture under $SCRATCH/harbor-jobs/<run>/model-calls; 0 off),
 # OPENCODE_TIMEOUT_SEC (1740; AGENT_CAP - 60 when AGENT_CAP is set), OPENCODE_VERSION, OPENCODE_DEBUG, CHISEL_DIR,
 # (chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools, Gym 0048/0051); for
-# AGENT=pi: PI_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), PI_VERSION
+# AGENT=pi: PI_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), PI_VERSION; for AGENT=hermes: HERMES_TIMEOUT_SEC (as
+# OPENCODE_TIMEOUT_SEC), HERMES_VERSION (0.23.6), HERMES_DIR ($SCRATCH/hermes)
 # ($SCRATCH/chisel), the long-context knobs (common.sh: SFT_CKPT, THINKING, CP, KCP, CAP, NCCL_MIN, MAX_NEW, MAX_TURNS,
 # AGENT_CAP, TTL, MASK_AGENT_TIMEOUT, MASK_OVERFLOW, KCP_MEGATRON_DIR, KCP_FLA_DIR, KCP_EDF_NAME, HANG_*),
 # and as run-v.sh: VERIFIED_STORE, HARBOR_ROOT ($SCRATCH/osb/harbor_verified), COLLECT_ARGS, EXCLUDE_CAMPAIGNS,
@@ -144,16 +148,24 @@ for chk in check_gym_capture "check_gym_agents ${AGENT}" check_nemo_rl_clone; do
         exit 1
     fi
 done
-for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC; do
+for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC; do
     [[ -z "${!v:-}" ]] || export "${v}"
 done
 # chisel: the client runs on the node (linux arm64, from CHISEL_DIR); the server in each pod is Breithorn's mounted
-# linux amd64 binary (tunnel-sc.yaml). The agent is mounted too: nothing to fetch for the pods.
+# linux amd64 binary (tunnel-sc.yaml). OpenCode and pi are mounted too; Hermes is uploaded (below).
 export CHISEL_VERSION="${CHISEL_VERSION:-1.12.0}" CHISEL_DIR="${CHISEL_DIR:-${SCRATCH}/chisel}"
 bash "${APERTUS2_DIR}/fetch-chisel.sh"
+case "${AGENT}" in
+    pi) AGENT_IN_POD="/opt/rl-tools/pi/${PI_VERSION:-1.5.2}/pi/pi (mounted)" ;;
+    hermes) # Hermes is not mounted on Breithorn: the bundle is built here (login node, internet; idempotent, pinned
+        # sha256) and the adapter uploads it into each pod (hermes-sc.yaml hermes_archive_dir)
+        export HERMES_DIR="${HERMES_DIR:-${SCRATCH}/hermes}"
+        bash "${APERTUS2_DIR}/fetch-hermes.sh" || { echo "ERROR: fetch-hermes.sh failed" >&2; exit 1; }
+        AGENT_IN_POD="${HERMES_DIR}/${HERMES_VERSION:-0.23.6}/hermes-agent-${HERMES_VERSION:-0.23.6}-linux-x64.tar.gz (uploaded)" ;;
+    *) AGENT_IN_POD="/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode (mounted)" ;;
+esac
 echo "== chisel client on the node: ${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64; in the pods (mounted):" \
-     "/opt/rl-tools/chisel/${CHISEL_VERSION}/chisel, ${AGENT} $([[ "${AGENT}" == pi ]] \
-     && echo "/opt/rl-tools/pi/${PI_VERSION:-1.5.2}/pi/pi" || echo "/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode")"
+     "/opt/rl-tools/chisel/${CHISEL_VERSION}/chisel; ${AGENT}: ${AGENT_IN_POD}"
 
 TASK_COPY="${OUT}/configs/${RUN}-task.yaml"
 verified_task_copy "${TASK_COPY}"
@@ -168,6 +180,7 @@ echo "== run ${RUN} (${AGENT}): ${STEPS} steps, ${PROMPTS} x 8 rollouts, at most
      "recipe $(basename "${AGENT_V_RECIPE}"), GATEWAY_PROXY=${GATEWAY_PROXY}, model calls ${MODEL_CALLS}; Harbor trial dirs in ${JOBS}"
 AGENT_END="${OPENCODE_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != pi ]] || AGENT_END="${PI_TIMEOUT_SEC:-1740}"
+[[ "${AGENT}" != hermes ]] || AGENT_END="${HERMES_TIMEOUT_SEC:-1740}"
 [[ "${LONG_CTX}" != 1 ]] || echo "== long context: SFT ${SFT_CKPT}, thinking ${THINKING}, CP ${CP} KCP ${KCP}, cap ${CAP:-none}," \
      "${MAX_NEW:-6144} tokens per turn, ${MAX_TURNS:-30} turns, agent cap ${AGENT_CAP:-1800} s, ${AGENT} ends at ${AGENT_END} s," \
      "TTL ${TTL:-3600} s, mask agent timeout ${MASK_AGENT_TIMEOUT}, mask overflow ${MASK_OVERFLOW}, recipe copy ${AGENT_V_RECIPE}"
