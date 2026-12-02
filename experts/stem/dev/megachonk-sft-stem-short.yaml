@@ -2,11 +2,12 @@
 # training rewards and validation rise. 128 prompts x 16 per step (24 each DAPO-Math, NuminaMath, multiple choice and
 # openqa (LLM judge), 8 each Reasoning Gym, Enigmata, ScienceWorld and chemistry), 32K, 20 steps, validation (AIME 2024
 # x32, GPQA-Diamond x8, chemistry hold-out: 2,790 answers) at the start, after step 10 and at the end, no checkpoints
-# (one is over 1 TB). 32 trainer + 32 vLLM (8 replicas) + 1 judge node = 65 nodes.
+# (one is over 1 TB). 48 trainer nodes (TP4 x PP6 x EP32 x CP8; 32 run out of host memory at the first optimizer step,
+# job 4085348) + 12 vLLM (3 replicas) + 1 judge node = 61 nodes, what fits under the highprio2 cap.
 #   bash run.sh experts/stem/dev/megachonk-sft-stem-short.yaml
 defaults: ../base.yaml
 recipe: recipes/megachonk-sft.yaml
-size: cheap
+size: 48+12
 context: 32768
 job_time: "12:00:00"
 
@@ -17,6 +18,10 @@ grpo:
 
 policy:
   train_global_batch_size: 2048
+  megatron_cfg:
+    pipeline_model_parallel_size: 6
+    num_layers_in_first_pipeline_stage: 11
+    num_layers_in_last_pipeline_stage: 10
 
 checkpointing:
   enabled: false
