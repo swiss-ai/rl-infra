@@ -1,8 +1,11 @@
-From 98ab20d34275b0a7e3548bbd88e30e1a780d75d7 Mon Sep 17 00:00:00 2001
+From 656e046dd7ecf9ee4abdd440cc3dba3ccba844c5 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 2 Dec 2026 11:56:20 +0000
 Subject: [PATCH] feat(harbor_agent): Hermes adapter, a reproducible bundle
  uploaded into the sandbox
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 HermesNemoGym (custom_agents/hermes_nemo_gym.py) runs Hermes Agent
 (github.com/NousResearch/hermes-agent, MIT, v0.23.6) inside the task sandbox
@@ -10,44 +13,20 @@ against the Gym model server, like PiNemoGym:
 
 - install: Hermes has no self-contained release; rl-infra's fetch-hermes.sh
   builds a bundle reproducibly (python-build-standalone CPython 3.14, the
-  locked dependencies as manylinux_2_28 wheels, the source tree at the tag
-  with an install stamp, ripgrep, bin/hermes). hermes_install: upload sends
-  it from hermes_archive_dir (sha256 pinned, checked on the node and in the
-  sandbox) and unpacks it to /opt/hermes-nemo-gym (~420 MB, image needs tar
-  and glibc >= 2.28); mounted uses hermes_bin.
-- run: one recorded command (installed_compat) that writes config.yaml and
-  the instruction into /tmp/hermes-nemo-gym and runs
-  `hermes --yolo chat --query-file ... --format stream-json` with toolsets
-  terminal,file,todo; events to agent/hermes.txt, Hermes's logs copied to
-  agent/hermes/.
-- capture: compression, title generation, background review, memory,
-  curator, checkpoints, model catalog, tool search, API retries,
-  auto-recovery, the turn watchdog and stream retries are off; every HTTP
-  and stale-stream timeout is set explicitly to a day; the model is marked
-  non-reasoning (no reasoning_effort); max_tokens from model_info. The main
-  calls carry model/messages/tools/stream/stream_options/max_tokens.
-- max_turns: --max-turns max_turns - 1 (Hermes makes one summary call at
-  its limit).
-- an instruction with an @-reference is rejected (Hermes would inline or
-  annotate @file:/@diff/@url:..., also with --query-file).
-- no ATIF trajectory (the model server's capture holds the rollout).
 
-failure_classes.hermes_end_flags reads agent/hermes/agent.log (one line per
-model call) with the rules of opencode_end_flags; Hermes's re-sends of a
-placeholder count as one call. app.py uses it when the trial has that log
-and no flags file. README: Hermes in "Agents inside the sandbox".
-
-Signed-off-by: Philip Mueller <claude@philipmueller.ch>
+- check_model_credentials: overridden to a no-op — the model endpoint is the Gym server through the
+  sandbox tunnel and needs no OpenAI-style credential; Harbor's resolution for the hermes agent type
+  failed job 1082473 at Job.create (MissingModelCredentialError: "no model API key selected").
 ---
  responses_api_agents/harbor_agent/README.md   |  56 +-
  responses_api_agents/harbor_agent/app.py      |  13 +-
- .../custom_agents/hermes_nemo_gym.py          | 364 ++++++++++++
+ .../custom_agents/hermes_nemo_gym.py          | 371 ++++++++++++
  .../hermes_pod/install-hermes.sh.j2           |  42 ++
- .../custom_agents/test_hermes_nemo_gym.py     | 555 ++++++++++++++++++
+ .../custom_agents/test_hermes_nemo_gym.py     | 561 ++++++++++++++++++
  .../harbor_agent/failure_classes.py           |  42 ++
  .../harbor_agent/tests/test_app.py            |  28 +-
  .../tests/test_failure_classes.py             | 132 +++++
- 8 files changed, 1224 insertions(+), 8 deletions(-)
+ 8 files changed, 1237 insertions(+), 8 deletions(-)
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
@@ -193,10 +172,10 @@ index f2aaa470e..c270a6fd8 100644
                      return (
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
 new file mode 100644
-index 000000000..e12d1a3a0
+index 000000000..3f5af9ecb
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,371 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -325,6 +304,13 @@ index 000000000..e12d1a3a0
 +    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
 +        # Harbor 0.25 checks the config's kwargs before any trial (Job.create); ours are taken by __init__
 +        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
++
++    @classmethod
++    def check_model_credentials(cls, connection, *, kwargs, env, explicit_env=None) -> None:
++        """The model endpoint is the Gym server through the sandbox tunnel and needs no OpenAI-style
++        credential, so Harbor's key resolution for the hermes agent type is skipped entirely (job 1082473
++        failed at Job.create with MissingModelCredentialError: "no model API key selected")."""
++        return None
 +
 +    def __init__(
 +        self,
@@ -611,10 +597,10 @@ index 000000000..39aca5bdc
 +echo "installed Hermes $actual at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 new file mode 100644
-index 000000000..9d084dec3
+index 000000000..185fc81fd
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,561 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -1170,6 +1156,12 @@ index 000000000..9d084dec3
 +    HermesNemoGym.preflight(kwargs=kwargs, env={})
 +    archive_dir = _archive_dir(tmp_path)
 +    HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, hermes_archive_dir=str(archive_dir), **kwargs)
++
++
++def test_check_model_credentials_needs_no_api_key() -> None:
++    """Harbor's hermes agent requires an OpenAI credential at Job.create; ours talks to the Gym model
++    server through the sandbox tunnel and needs none (job 1082473 failed on exactly this check)."""
++    assert HermesNemoGym.check_model_credentials(object(), kwargs={}, env={}) is None
 diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
 index df5119faa..6213b4542 100644
 --- a/responses_api_agents/harbor_agent/failure_classes.py
