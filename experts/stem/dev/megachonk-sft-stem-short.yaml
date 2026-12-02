@@ -1,0 +1,33 @@
+# STEM expert on MegaChonk SFT (recipes/megachonk-sft.yaml): a short run on all eight environments of base.yaml, to see
+# training rewards and validation rise. 128 prompts x 16 per step (24 each DAPO-Math, NuminaMath, multiple choice and
+# openqa (LLM judge), 8 each Reasoning Gym, Enigmata, ScienceWorld and chemistry), 32K, 20 steps, validation (AIME 2024
+# x32, GPQA-Diamond x8, chemistry hold-out: 2,790 answers) at the start, after step 10 and at the end, no checkpoints
+# (one is over 1 TB). 32 trainer + 32 vLLM (8 replicas) + 1 judge node = 65 nodes.
+#   bash run.sh experts/stem/dev/megachonk-sft-stem-short.yaml
+defaults: ../base.yaml
+recipe: recipes/megachonk-sft.yaml
+size: cheap
+context: 32768
+job_time: "12:00:00"
+
+grpo:
+  num_prompts_per_step: 128
+  max_num_steps: 20
+  val_period: 10
+
+policy:
+  train_global_batch_size: 2048
+
+checkpointing:
+  enabled: false
+
+data:
+  num_prompts_per_dataloader:
+    DAPOMath17K: 24
+    run3-numina_clean: 24
+    run3-mcqa_science_cs: 24
+    openqa-openqa_science: 24
+    reasoning_gym-train: 8
+    train-enigmata_v1: 8
+    scienceworld-sciworld_act_train: 8
+    chem_faithful-train: 8
