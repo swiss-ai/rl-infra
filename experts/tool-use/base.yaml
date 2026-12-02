@@ -54,12 +54,13 @@ policy:
 checkpointing:
   # A job resumes with the optimizer state of the last checkpoint: without it, NeMo-RL starts the optimizer again
   save_optimizer: true
-  # The optimizer state makes a checkpoint several times larger: keep the two best by validation reward and the latest
-  keep_top_k: 2
-  metric_name: val:accuracy
-  # Validate a step before its save, so that the checkpoint carries the validation reward that keep_top_k reads. A
-  # failure in the validation then loses the steps since the last checkpoint.
-  save_before_validation: false
+  # Keep every checkpoint of save_period, so that training can go on from any of them. With the optimizer state, a
+  # checkpoint is several times the size of the weights alone.
+  keep_top_k: null
+  # A checkpoint every 2 steps besides, of which only the newest is kept: a job that ends between two saves (its time
+  # limit, a node failure) loses at most 2 steps
+  ft_save_period: 2
+  ft_keep_latest_k: 1
 
 env:
   should_use_nemo_gym: true
