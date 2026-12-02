@@ -1,13 +1,14 @@
 --- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
 +++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,7 @@
  # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
++import os
 +import warnings
 +import weakref
  from collections import defaultdict
  from typing import Dict
  
-@@ -11,6 +13,48 @@
+@@ -11,6 +14,48 @@
              yield param
  
  
@@ -56,17 +57,39 @@
  class HybridDeviceOptimizer(torch.optim.Optimizer):
      """
      HybridDeviceOptimizer is a custom optimizer designed to facilitate
-@@ -76,6 +120,9 @@
+@@ -76,6 +121,20 @@
          self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
          self.param_update_in_fp32 = param_update_in_fp32
          self.sub_optimizer_kwargs = kwargs
 +        self._host_buffers = []
 +        self._grad_buffer = None
++        # MCORE_HDO_STAGED_CPU_GRADS=1 (with overlap_cpu_optimizer_d2h_h2d, one CPU optimizer per parameter): the CPU
++        # grads stream through two page-locked staging buffers the size of the largest parameter instead of a host
++        # copy of every grad (4 bytes per offloaded parameter, ~19 GB per GPU for MegaChonk on 32 nodes at 70%).
++        self._staged_cpu_grads = os.environ.get("MCORE_HDO_STAGED_CPU_GRADS") == "1"
++        if self._staged_cpu_grads and not overlap_cpu_optimizer_d2h_h2d:
++            warnings.warn(
++                "MCORE_HDO_STAGED_CPU_GRADS needs overlap_cpu_optimizer_d2h_h2d (one CPU optimizer per "
++                "parameter); the CPU grads stay whole"
++            )
++            self._staged_cpu_grads = False
++        self._grad_slots = None
 +        weakref.finalize(self, _release_page_locked, self._host_buffers)
  
          self._init_sub_optimizers()
          self._register_load_state_dict_hooks()
-@@ -105,11 +152,14 @@
+@@ -95,8 +154,8 @@
+                 else:
+                     fp32_param.requires_grad = False
+ 
+-        # Sync the grads from GPU to CPU.
+-        for optimizer in self.cpu_optimizers:
++        # Sync the grads from GPU to CPU (the staged mode streams them in step() instead).
++        for optimizer in [] if self._staged_cpu_grads else self.cpu_optimizers:
+             for param in _param_generator(optimizer):
+                 gpu_param = self.cpu_copys_map_gpu_param[param]
+                 grad = getattr(gpu_param, "decoupled_grad", gpu_param.grad)
+@@ -105,11 +164,14 @@
                      continue
  
                  param.requires_grad = False
@@ -82,10 +105,78 @@
  
                  self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
              self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
-@@ -248,6 +298,25 @@
+@@ -167,7 +229,9 @@
+         if self.gpu_optimizer:
+             self.gpu_optimizer.step(closure)
+ 
+-        for cpu_optimizer in self.cpu_optimizers:
++        if self._staged_cpu_grads:
++            self._step_cpu_optimizers_staged(closure)
++        for cpu_optimizer in [] if self._staged_cpu_grads else self.cpu_optimizers:
+             d2h_event = self._cpu_optimizer_map_data_event.pop(cpu_optimizer, None)
+             if d2h_event is not None:
+                 d2h_event.synchronize()
+@@ -248,6 +312,82 @@
                  cpu_optimizers.append(cpu_optimizer_cls([_cpu_param_group]))
          return cpu_optimizers
  
++    def _step_cpu_optimizers_staged(self, closure):
++        """Step the per-parameter CPU optimizers, their grads copied through two staging buffers in turn.
++
++        The grad of the next parameter is copied into one buffer while the current one steps from the other; a
++        buffer is reused only after the step that read it has returned. A parameter without a GPU grad keeps a
++        grad set beforehand (dummy_step) or is skipped, as in _set_sub_optimizer_grads.
++        """
++        items = []
++        for optimizer in self.cpu_optimizers:
++            for param in _param_generator(optimizer):
++                gpu_param = self.cpu_copys_map_gpu_param[param]
++                items.append((optimizer, param, getattr(gpu_param, "decoupled_grad", gpu_param.grad)))
++        streamed = [i for i, (_, p, g) in enumerate(items) if g is not None and p.dtype == torch.float32]
++        if streamed and self._grad_slots is None:
++            largest = max(items[i][1].numel() for i in streamed)
++            self._grad_slots = []
++            for _ in range(2):
++                slot, raw, ptr = _page_locked_fp32(largest, self.pin_cpu_grads)
++                self._host_buffers.append((raw, ptr))
++                self._grad_slots.append(slot)
++
++        def enqueue(index, slot):
++            _, param, grad = items[index]
++            with torch.cuda.stream(self._d2h_stream):
++                staged = self._grad_slots[slot][: param.numel()].view(param.shape)
++                staged.copy_(grad, non_blocking=True)
++                event = self._d2h_stream.record_event()
++            return staged, event
++
++        order = {index: k for k, index in enumerate(streamed)}
++        pending = {streamed[0]: enqueue(streamed[0], 0)} if streamed else {}
++        for index, (optimizer, param, grad) in enumerate(items):
++            param.requires_grad = False
++            if index in order:
++                k = order[index]
++                if k + 1 < len(streamed):
++                    pending[streamed[k + 1]] = enqueue(streamed[k + 1], (k + 1) % 2)
++                staged, event = pending.pop(index)
++                event.synchronize()
++                param.grad = staged
++                optimizer.step(closure)
++                param.grad = None
++            elif grad is None:
++                if param.grad is not None:
++                    optimizer.step(closure)
++            else:
++                with torch.cuda.stream(self._d2h_stream):
++                    own = torch.empty(
++                        param.shape, dtype=param.dtype, pin_memory=self.pin_cpu_grads, device="cpu"
++                    )
++                    own.copy_(grad, non_blocking=True)
++                    event = self._d2h_stream.record_event()
++                event.synchronize()
++                param.grad = own
++                optimizer.step(closure)
++                param.grad = None
++
 +    def _allocate_cpu_grads(self):
 +        """Give the fp32 CPU params their grads as views of one exact-size page-locked buffer."""
 +        params = [
@@ -108,7 +199,7 @@
      def _get_sub_optimizer_param_groups(self, offload_fraction: float):
          params = []
          for group in self.param_groups:
-@@ -262,6 +331,26 @@
+@@ -262,6 +402,26 @@
          gpu_params_map_cpu_copy = {}
          cpu_copys_map_gpu_param = {}
          param_to_fp32_param = {}
@@ -135,7 +226,7 @@
          for group in self.param_groups:
              gpu_group = group.copy()
              cpu_group = group.copy()
-@@ -276,7 +365,15 @@
+@@ -276,7 +436,15 @@
                  if self.param_update_in_fp32 and param.dtype != torch.float32:
                      fp32_param = self.state.get(param, {}).get("master_param")
                  if offload_params_numel < offload_threshold and param.is_cuda:
@@ -152,7 +243,7 @@
                          param = param.detach().clone().cpu().pin_memory()
                      offload_params_numel += param.numel()
                      cpu_copy = True
-@@ -501,4 +598,8 @@
+@@ -501,4 +669,8 @@
              for param in _param_generator(optimizer):
                  param.grad = None
          self.cpu_copy_map_grad.clear()

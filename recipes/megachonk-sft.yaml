@@ -91,6 +91,9 @@ policy:
       lr: 2.0e-6
       optimizer_cpu_offload: true
       optimizer_offload_fraction: 0.7
+      # One CPU optimizer per parameter, so that the CPU grads can stream through two staging buffers
+      # (MCORE_HDO_STAGED_CPU_GRADS below, Megatron patch 0008) instead of a ~19 GB host copy per GPU.
+      overlap_cpu_optimizer_d2h_h2d: true
     scheduler:
       lr_warmup_iters: 0
       lr_warmup_init: 0.0
@@ -122,6 +125,8 @@ policy:
       # socket (job 4092607).
       NRL_DISABLE_NUMA_BINDING: "0"
       NRL_DISABLE_NUMA_MEMBIND: "1"
+      # CPU grads through two staging buffers (Megatron patch 0008; needs overlap_cpu_optimizer_d2h_h2d above).
+      MCORE_HDO_STAGED_CPU_GRADS: "1"
       NRL_NCCL_TIMEOUT_MINUTES: "60"
       # Debugging and forensics, as in chonk-sftv02.yaml.
       NRL_LOG_LEVEL: DEBUG
