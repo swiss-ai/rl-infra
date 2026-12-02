@@ -9,3 +9,7 @@ policy:
     pipeline_model_parallel_size: 6
     num_layers_in_first_pipeline_stage: 11
     num_layers_in_last_pipeline_stage: 10
+    # 60% of the Adam state on the host (recipe: 70%). PP6 job 4086017 at 70%: GPUs at most 44 GB allocated (18.5 GB free
+    # at least), but 7-8 GB left on the fullest CPU sockets and 10-13 GB of host pages on some GPUs at the first optimizer step.
+    optimizer:
+      optimizer_offload_fraction: 0.6
