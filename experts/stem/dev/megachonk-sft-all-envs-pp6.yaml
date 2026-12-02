@@ -1,0 +1,11 @@
+# The eight-environment STEM debug task (megachonk-sft-all-envs.yaml) on 48 trainer nodes: TP4 x PP6 x EP32 x CP8 at 32K
+# (11, 10, 10, 10, 10, 10 layers). On 32 trainer nodes (PP4) the first optimizer step allocates the offloaded Adam
+# state on the host, about 76 GB per GPU, and CPU sockets ran out (job 4085348: host pages on the GPUs, CUDA OOM); PP6
+# holds about 4.3B parameters per GPU instead of 6.5B.
+#   SIZE=48+12 DEBUG=1 bash run.sh experts/stem/dev/megachonk-sft-all-envs-pp6.yaml
+defaults: megachonk-sft-all-envs.yaml
+policy:
+  megatron_cfg:
+    pipeline_model_parallel_size: 6
+    num_layers_in_first_pipeline_stage: 11
+    num_layers_in_last_pipeline_stage: 10
