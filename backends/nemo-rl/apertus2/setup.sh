@@ -90,11 +90,20 @@ checkout_at "${BRIDGE_URL}" "${BRIDGE_DIR}" "${BRIDGE_COMMIT}" "${BRIDGE_REF}"
 if [[ -n "${PYDEPS_APERTUS2:-}" ]]; then
     checkout_at "${APERTUS_COMMON_URL}" "${PYDEPS_APERTUS2}" "${APERTUS_COMMON_COMMIT}" "${APERTUS_COMMON_REF}"
 fi
-for p in "${APERTUS2_DIR}"/patches/megatron/*.patch; do
-    if git -C "${MEGATRON_DIR}" apply --reverse --check "${p}" 2>/dev/null; then continue; fi
-    git -C "${MEGATRON_DIR}" apply "${p}"
-    echo "== Megatron-LM: applied $(basename "${p}")"
-done
+# The per-patch check cannot tell an applied patch from one whose context a later patch changed
+# (0008 edits lines that 0003-0005 added), so a stamp in the checkout's .git records the patch set and
+# the working-tree diff it produced; when both still match, the whole stack is in place.
+megatron_patch_hash() { cat "${APERTUS2_DIR}"/patches/megatron/*.patch | sha256sum | cut -c1-16; }
+megatron_tree_hash() { git -C "${MEGATRON_DIR}" diff HEAD | sha256sum | cut -c1-16; }
+megatron_stamp="$(git -C "${MEGATRON_DIR}" rev-parse --absolute-git-dir)/rl-infra-patches"
+if [[ "$(cat "${megatron_stamp}" 2>/dev/null)" != "$(megatron_patch_hash) $(megatron_tree_hash)" ]]; then
+    for p in "${APERTUS2_DIR}"/patches/megatron/*.patch; do
+        if git -C "${MEGATRON_DIR}" apply --reverse --check "${p}" 2>/dev/null; then continue; fi
+        git -C "${MEGATRON_DIR}" apply "${p}"
+        echo "== Megatron-LM: applied $(basename "${p}")"
+    done
+    echo "$(megatron_patch_hash) $(megatron_tree_hash)" > "${megatron_stamp}"
+fi
 # Our Bridge patches, on the working tree in the same way (HEAD stays at the pin).
 for p in "${APERTUS2_DIR}"/patches/bridge/*.patch; do
     [[ -e "${p}" ]] || continue
