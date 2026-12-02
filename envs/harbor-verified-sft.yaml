@@ -35,7 +35,7 @@ registry_cred_file: ${oc.env:RL_USER_HOME}/.rl_registry_cred
 
 grpo:
   # 64 trials, so 64 task pods (and up to 64 verifier pods), in flight.
-  num_prompts_per_step: 128
+  num_prompts_per_step: 192
   num_generations_per_prompt: 8
   max_num_steps: 200
   max_num_epochs: 100
@@ -74,7 +74,7 @@ checkpointing:
 
 policy:
   # One optimizer step per step.
-  train_global_batch_size: 1024
+  train_global_batch_size: 1536
   generation:
     # Per agent turn. policy.max_total_sequence_length limits the whole trajectory.
     max_new_tokens: 6144
@@ -182,7 +182,7 @@ env:
           # concurrency: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
           # About the ~300 sandboxes the cluster runs at once (it starts about 1.2 pods per second); a
           # higher cap only adds sandboxes waiting to start, which time out after 600 s and are recreated.
-          concurrency: 1024
+          concurrency: 1600
           harbor_datasets:
             # The alias is the left half of every row's instance_id.
             verified:
