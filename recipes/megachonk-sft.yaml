@@ -111,6 +111,13 @@ policy:
       # the driver migrated 8-13 GB of it per GPU into HBM during the first optimizer step, outside PyTorch, and
       # every rank ran out of GPU memory (job 4014837).
       NRL_HBM_BIND_CPU: "1"
+      # Each trainer process runs on the CPU socket of its GPU (NeMo-RL bind_to_gpu_numa, which the container template
+      # turns off for every worker), so its host memory (fp32 masters, Adam state, CPU grads: ~80 GB at 70% offload)
+      # goes to that socket first. Memory keeps the srun binding to the four CPU sockets (no hard bind): a full socket
+      # spills to another CPU socket, never to HBM. Without it the four processes of a node allocated mostly on one
+      # socket (job 4092607).
+      NRL_DISABLE_NUMA_BINDING: "0"
+      NRL_DISABLE_NUMA_MEMBIND: "1"
       NRL_NCCL_TIMEOUT_MINUTES: "60"
       # Debugging and forensics, as in chonk-sftv02.yaml.
       NRL_LOG_LEVEL: DEBUG
