@@ -1,0 +1,36 @@
+# The Lean GRPO recipe (apertus2-chonk-sftv02-18315-vllm-adamw-code-12n.yaml) on 6 nodes, asynchronous: the 4-node
+# trainer of the colocated recipe (apertus2-chonk-sftv02-18315-vllm-adamw-code-4n-colocated.yaml: PP4 12/10/10/10, EP4,
+# HybridDeviceOptimizer with the whole optimizer on the host, Adam's m and v in files on scratch, fp32 master in host
+# memory) on 4 nodes, and 2 vLLM nodes of one engine each (EP4, fp8) beside it. Rollouts may be up to 2 steps old.
+# Checkpoints and resume as in the 4-node recipe: a resume needs the same trainer layout.
+defaults: apertus2-chonk-sftv02-18315-vllm-adamw-code-12n.yaml
+
+# run.sh reads sft_export and cluster.num_nodes from this file alone, not from its defaults.
+sft_export: ../../../../capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-16k-v0.2-iter_0018315
+
+# 4 trainer nodes and 2 vLLM nodes.
+cluster:
+  num_nodes: 6
+
+grpo:
+  async_grpo:
+    enabled: true
+    max_trajectory_age_steps: 2
+
+policy:
+  generation:
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 2
+        gpus_per_node: 4
+  megatron_cfg:
+    pipeline_model_parallel_size: 4
+    expert_model_parallel_size: 4            # 16 GPUs / PP4: one node per stage
+    num_layers_in_first_pipeline_stage: 12
+    num_layers_in_last_pipeline_stage: 10
+    optimizer:
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+      overlap_cpu_optimizer_d2h_h2d: false   # one CPU optimizer per HybridDeviceOptimizer: one state folder each
+      cpu_optimizer_state_dir: ${checkpointing.checkpoint_dir}/scratch-adam-live
