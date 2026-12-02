@@ -27,6 +27,13 @@ grpo:
 policy:
   train_global_batch_size: 512
   megatron_cfg:
+    # 48 trainer nodes (TP4 x PP6 x EP32 x CP8), 60% of the Adam state on the host: on 32 nodes (PP4) the first optimizer
+    # step runs the CPU sockets out of memory (job 4085348); as experts/stem/dev/megachonk-sft-all-envs-pp6.yaml.
+    pipeline_model_parallel_size: 6
+    num_layers_in_first_pipeline_stage: 11
+    num_layers_in_last_pipeline_stage: 10
+    optimizer:
+      optimizer_offload_fraction: 0.6
     env_vars:
       NRL_CUDA_MEMORY_FRACTION: "0.78"
   generation:
