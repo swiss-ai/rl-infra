@@ -57,6 +57,8 @@ r() { yq r "${merged}" "$1"; }
 
 echo "== preflight: $(basename "${CONFIG}") ($(( ${#chain[@]} )) files: $(for f in "${chain[@]}"; do basename "$f"; done | tr '\n' ' '))"
 gen_nodes=$(r policy.generation.colocated.resources.num_nodes)
+# null on one node with its GPUs split between trainer and vLLM (run.sh size <n>g+<m>g).
+[[ "${gen_nodes}" =~ ^[0-9]+$ ]] || gen_nodes=""
 colocated=$(r policy.generation.colocated.enabled)
 train_nodes=${NODES}
 [[ "${colocated}" == false ]] && train_nodes=$(( NODES - ${gen_nodes:-0} ))
@@ -109,6 +111,9 @@ if [[ "${megatron}" == true ]]; then
   ep=$(r policy.megatron_cfg.expert_model_parallel_size); etp=$(r policy.megatron_cfg.expert_tensor_parallel_size)
   if isnum "${tp}" && isnum "${pp}" && isnum "${ep}" && isnum "${etp}"; then
     train_gpus=$(( train_nodes * 4 ))
+    # One node with its GPUs split: the trainer has the GPUs vLLM leaves.
+    [[ "${colocated}" == false && -z "${gen_nodes}" && "${NODES}" == 1 ]] \
+      && train_gpus=$(( 4 - $(r policy.generation.colocated.resources.gpus_per_node) ))
     (( train_gpus % (tp * pp) == 0 )) || err "trainer TP${tp} PP${pp} does not divide ${train_gpus} GPUs"
     (( train_gpus % (etp * ep * pp) == 0 )) \
       || err "trainer EP${ep} (expert TP${etp}) PP${pp} does not divide ${train_gpus} GPUs"
