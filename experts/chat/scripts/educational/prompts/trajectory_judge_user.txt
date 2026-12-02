@@ -12,18 +12,18 @@ The conversation was in {language} (locale: {locale}).
 
 IMPORTANT: Evaluate each turn individually. If ANY assistant response in the conversation is unintelligible or fails to address the user's question, that should heavily penalize the relevant axes. Two good turns cannot fully compensate for one catastrophic failure.
 
-SCORING CALIBRATION:
-- Score 5 (Exceptional): Reserve for truly outstanding responses. The response must leave no meaningful room for improvement — not just "good," but the best plausible answer to this specific user's question.
-- Score 4 (Good): A solid, competent response with only minor gaps. This is what a well-performing assistant should typically achieve.
-- Score 3 (Adequate): The core task is addressed but with noticeable issues — missing context, unnecessary verbosity, imprecise information, or lack of adaptation to the user's level.
-- Score 2 (Poor): Significant issues that impair utility for the user.
-- Score 1 (Failure): Response is wrong, harmful, off-topic, or unintelligible.
+SCORING CALIBRATION (BE STRICT):
+- Score 5 (Exceptional — rare, top 5%): Flawless across EVERY turn. Concise, natural, deeply adapted to this specific user's persona and evolving needs, zero bloat, zero missed cues, and you cannot think of any meaningful improvement.
+- Score 4 (Strong): Clearly above average — accurate, well-paced, adapted to the user's background and constraints, with at most minor imperfections.
+- Score 3 (Typical / Adequate): A standard competent, polite, fluent assistant response that gets the basic job done, OR a generally good conversation marred by noticeable verbosity/formatting walls, generic explanations, repetition, or weak adaptation to the user's level or tone.
+- Score 2 (Poor): Significant issues that hurt utility — confusing, overly long/robotic, inaccurate details, ignoring user pushback, or weak follow-through.
+- Score 1 (Failure): Wrong, off-topic, incoherent, harmful, or fails to address the user.
 
-Do NOT default to 5. Critically evaluate each axis. A competent response that gets the job done is a 4, not a 5. A 5 means you cannot think of a way to improve the response.
+Do NOT default to 5 or 4. A normal helpful-but-generic or verbose assistant is a 3. Reserve 5 strictly for rare, genuinely exceptional multi-turn dialogues.
 
 RUBRIC: each axis below says what it measures and what each score means for it.
-These anchors define the axis's scale; apply them with the calibration above.
+These anchors define the axis's scale; apply them strictly with the calibration above.
 
 {rubric}
 
-Score each axis according to its rubric. Return a JSON object with one key per axis containing `reasoning` (concise English justification) and `score` (integer 1 to 5).
+Score each axis according to its rubric. If returning JSON, output one key per axis containing `reasoning` (concise English justification) and `score` (integer 1 to 5).

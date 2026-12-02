@@ -738,9 +738,9 @@ index 000000000..f55db234c
 +        """Score the whole dialogue on the configured axes."""
 +        mode = self.cfg.get("judge_mode", "structured_mean")
 +        reference_block = ""
-+        if spec.get("kind") == "problem" and spec.get("answer"):
++        if spec.get("answer"):
 +            reference_block = (
-+                f"Reference answer for accuracy grading only (the learner did not see this):\n"
++                f"Reference answer / material for accuracy grading only (the learner did not see this):\n"
 +                f"<REFERENCE_ANSWER>\n{spec['answer']}\n</REFERENCE_ANSWER>\n\n"
 +            )
 +        conv_text = _render_dialogue(dialogue)

@@ -1,7 +1,6 @@
 # Multi-turn educational learner simulation in the chat expert (v1: NVIDIA User Sim general_educational, English only).
 # Stand-alone dev task (experts/chat/base.yaml still delegates to archive/ultrafeedback-rubric-sft.yaml).
-# Uses the same Chonk SFT v0.2 recipe as the restructure branch while v0.3 SFT is still running;
-# once v0.3 is exported, run with RECIPE=recipes/chonk-sftv03.yaml (or update `recipe:` below).
+# Uses Chonk SFT v0.3 (recipes/chonk-sftv03.yaml); override with RECIPE=recipes/chonk-sftv02.yaml if needed.
 #
 # Data prep (login node + served Gemma 4 endpoint):
 #   python3.12 experts/chat/scripts/educational/prepare_educational.py \
@@ -19,7 +18,7 @@
 #   bash run.sh experts/chat/dev/educational-v1.yaml
 defaults:
   - ../../../shared/judges/servers/gemma-4-26B-A4B-it.yaml
-recipe: recipes/chonk-sftv02.yaml
+recipe: recipes/chonk-sftv03.yaml
 # 8 trainer + 4 vLLM (+ 2 Gemma judge nodes below = 14 nodes total).
 size: lite
 # CP 4 on Chonk (no KCP); 16384 is too tight with prior thinking kept across 8 turns.
@@ -32,6 +31,9 @@ policy:
     # run.sh overwrites max_new_tokens with `context`; thinking_token_budget (patch 0026) caps each turn's
     # think frame so multi-turn episodes leave room for replies across up to 8 turns.
     thinking_token_budget: 2048
+    vllm_cfg:
+      # thinking_token_budget uses vLLM ReasoningConfig, which encodes think markers via vLLM's tokenizer.
+      skip_tokenizer_init: false
 
 grpo:
   max_num_steps: 100
@@ -47,6 +49,8 @@ data:
   max_input_seq_length: 4096
   shuffle: true
   num_workers: 1
+  # _override_: true replaces the recipe's data block, and grpo.setup() indexes this key directly.
+  use_multiple_dataloader: false
   train:
     - dataset_name: ResponseDataset
       data_path: ${oc.env:RL_DATA_DIR}/chat-rl/educational/train.jsonl
@@ -58,7 +62,6 @@ data:
       processor: apertus2_tutoring_data_processor
       env_name: tutoring
     - dataset_name: DAPOMathAIME2024
-      split: test
       processor: apertus2_math_data_processor
       env_name: math
   default:
@@ -95,8 +98,11 @@ env:
       accuracy: 1.0
       coherence: 1.0
       pedagogical_quality: 1.0
-    # Average 3 structured judge samples at temperature 1.0 (alternative: judge_mode: logprob).
-    judge_mode: structured_mean
+      response_conciseness: 1.0
+      personalization: 0.5
+    # Deterministic expected score over 1..5 first-token logprobs per axis (prevents integer-5 ties
+    # and cuts judge generation to 1 token/axis; alternative: judge_mode: structured_mean).
+    judge_mode: logprob
     judge_samples: 3
     max_reasoning_chars: 300
     temperature: 1.0

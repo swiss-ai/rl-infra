@@ -22,7 +22,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import random
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -101,27 +103,59 @@ def _maybe_decontaminate(
     src = sft_data_dir / "src"
     if str(src) not in sys.path:
         sys.path.insert(0, str(src))
-    from sft_data.decon import Index, load_prompt_sets  # type: ignore[import-not-found]
+    from sft_data import decon  # type: ignore[import-not-found]
 
-    prompt_sets = []
+    # Accept either .../benchmarks_apertus2 directly or SFT_DATA_ROOT containing benchmarks_apertus2/.
+    search_root = benchmarks_root.resolve()
+    if not any(search_root.glob(f"{benchmark_names[0]}_v*")) and (search_root / "benchmarks_apertus2").is_dir():
+        search_root = search_root / "benchmarks_apertus2"
+
+    def _version_num(path: Path, prefix: str) -> int:
+        m = re.fullmatch(re.escape(prefix) + r"_v(\d+)", path.name)
+        return int(m.group(1)) if m else -1
+
+    prompt_sets: list[Path] = []
     for name in benchmark_names:
-        candidates = sorted(benchmarks_root.glob(f"{name}_v*"))
+        candidates = [
+            p for p in search_root.glob(f"{name}_v*") if p.is_dir() and _version_num(p, name) >= 0
+        ]
         if not candidates:
-            raise SystemExit(f"ERROR: No gathered prompt set matching {name}_v* in {benchmarks_root}")
+            raise SystemExit(f"ERROR: No gathered prompt set matching {name}_v* in {search_root}")
+        candidates.sort(key=lambda p: _version_num(p, name))
         prompt_sets.append(candidates[-1])
 
-    index = Index.from_prompt_sets(load_prompt_sets(prompt_sets))
+    sft_root = search_root.parent
+    rel_names = [f"{search_root.name}/{p.name}" for p in prompt_sets]
+    prev_root = os.environ.get("SFT_DATA_ROOT")
+    os.environ["SFT_DATA_ROOT"] = str(sft_root)
+    try:
+        index = decon.load(rel_names)
+    finally:
+        if prev_root is None:
+            os.environ.pop("SFT_DATA_ROOT", None)
+        else:
+            os.environ["SFT_DATA_ROOT"] = prev_root
+
+    # Batch-convert all problem + transfer_problem strings into decon units once (fast Rust batch encode).
+    flat_texts: list[str] = []
+    row_spans: list[tuple[int, int]] = []
+    for row in problems:
+        start = len(flat_texts)
+        for key in ("problem", "transfer_problem"):
+            val = str(row.get(key) or "").strip()
+            if val:
+                flat_texts.append(val)
+        row_spans.append((start, len(flat_texts)))
+
+    flat_units = decon.units(flat_texts) if flat_texts else []
     kept: list[dict[str, Any]] = []
     dropped = 0
-    for row in problems:
-        texts = [str(row.get("problem") or "")]
-        if row.get("transfer_problem"):
-            texts.append(str(row["transfer_problem"]))
-        if any(index.match(t) is not None for t in texts if t.strip()):
+    for row, (start, stop) in zip(problems, row_spans):
+        if any(index.match(flat_units[i]) is not None for i in range(start, stop)):
             dropped += 1
         else:
             kept.append(row)
-    print(f"Decontamination ({', '.join(p.name for p in prompt_sets)}): kept {len(kept)}, dropped {dropped}")
+    print(f"Decontamination ({', '.join(rel_names)}): kept {len(kept)}, dropped {dropped}")
     return kept, dropped
 
 
@@ -162,10 +196,13 @@ def build_spec_row(
         problem_text = str(topic["problem"]).strip()
         learner_system = prompt_problem.format(**fields, problem=problem_text)
         subject_text = None
+        answer_text = str(topic["answer"]).strip() if topic.get("answer") is not None else None
     elif kind == "subject":
         subject_text = str(topic.get("description") or topic.get("type") or "").strip()
         learner_system = prompt_subject.format(**fields, subject=subject_text)
         problem_text = None
+        ref_val = topic.get("reference")
+        answer_text = str(ref_val).strip() if ref_val is not None and str(ref_val).strip() else None
     else:
         raise ValueError(f"Unknown kind: {kind!r}")
 
@@ -175,7 +212,7 @@ def build_spec_row(
         "locale": DEFAULT_LOCALE,
         "language": DEFAULT_LANGUAGE,
         "problem": problem_text,
-        "answer": str(topic["answer"]).strip() if kind == "problem" and topic.get("answer") is not None else None,
+        "answer": answer_text,
         "transfer_problem": (
             str(topic["transfer_problem"]).strip()
             if kind == "problem" and topic.get("transfer_problem") is not None
@@ -198,6 +235,7 @@ def build_spec_row(
         ),
         "subject": subject_text,
         "subject_type": topic.get("type") if kind == "subject" else None,
+        "subject_domain": (topic.get("domain") or topic.get("source")) if kind == "subject" else None,
         "persona_name": persona_name,
         "persona_text": persona_text,
         "learner_system": learner_system,
@@ -205,6 +243,52 @@ def build_spec_row(
         "disclosure_style": disclosure_style,
         "patience": profile["patience"],
     }
+
+
+def _sample_subjects(
+    subjects: list[dict[str, Any]],
+    n_subject: int,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    """Sample ``n_subject`` topics evenly across domains (and section vs concept where present)."""
+    if not subjects or n_subject <= 0:
+        return []
+    by_domain: dict[str, list[dict[str, Any]]] = {}
+    for s in subjects:
+        dom = str(s.get("domain") or s.get("source") or "default")
+        by_domain.setdefault(dom, []).append(s)
+
+    domain_streams: dict[str, list[list[dict[str, Any]]]] = {}
+    for dom, items in by_domain.items():
+        secs = [x for x in items if x.get("granularity") == "section"]
+        cons = [x for x in items if x.get("granularity") == "concept"]
+        if secs and cons:
+            rng.shuffle(secs)
+            rng.shuffle(cons)
+            domain_streams[dom] = [secs, cons]
+        else:
+            shuffled = list(items)
+            rng.shuffle(shuffled)
+            domain_streams[dom] = [shuffled]
+
+    domains = sorted(domain_streams)
+    rng.shuffle(domains)
+    cursors: dict[tuple[str, int], int] = {}
+    dom_sub_idx: dict[str, int] = {d: 0 for d in domains}
+    out: list[dict[str, Any]] = []
+    for i in range(n_subject):
+        dom = domains[i % len(domains)]
+        sublists = domain_streams[dom]
+        sidx = dom_sub_idx[dom] % len(sublists)
+        dom_sub_idx[dom] += 1
+        pool = sublists[sidx]
+        key = (dom, sidx)
+        pos = cursors.get(key, 0)
+        if pos > 0 and pos % len(pool) == 0:
+            rng.shuffle(pool)
+        out.append(pool[pos % len(pool)])
+        cursors[key] = pos + 1
+    return out
 
 
 def _build_split(
@@ -240,8 +324,8 @@ def _build_split(
                 row_id=f"{split}-problem-{i:06d}",
             )
         )
-    for i in range(n_subject):
-        subj = subjects[i % len(subjects)]
+    chosen_subjects = _sample_subjects(subjects, n_subject, rng)
+    for i, subj in enumerate(chosen_subjects):
         persona = personas[rng.randrange(len(personas))]
         rows.append(
             build_spec_row(
@@ -282,9 +366,9 @@ def main() -> None:
     parser.add_argument("--personas-limit", type=int, default=20_000, help="Max personas to stream/load")
     parser.add_argument("--subjects-file", type=Path, default=SUBJECTS_PATH)
     parser.add_argument("--prompts-dir", type=Path, default=PROMPTS_DIR)
-    parser.add_argument("--train-rows", type=int, default=14_000, help="Total training rows (~70%% problems, 30%% subjects)")
+    parser.add_argument("--train-rows", type=int, default=14_000, help="Total training rows (~50%% problems, 50%% subjects)")
     parser.add_argument("--val-rows", type=int, default=400, help="Total validation rows")
-    parser.add_argument("--problem-ratio", type=float, default=0.7)
+    parser.add_argument("--problem-ratio", type=float, default=0.5)
     parser.add_argument("--incremental-ratio", type=float, default=0.6)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--sft-data-dir", type=Path, default=None, help="Path to sft-data-apertus2 repo for decon.py")
