@@ -7,7 +7,7 @@
  from collections import defaultdict
  from typing import Dict
  
-@@ -11,6 +13,44 @@
+@@ -11,6 +13,48 @@
              yield param
  
  
@@ -29,6 +29,10 @@
 +    view = raw[start : start + numel]
 +    if not pin or numel == 0:
 +        return view, raw, None
++    # Fault the pages in on the CPU first, under the process's memory policy (the srun binding to the CPU sockets).
++    # cudaHostRegister gives the range a "prefer" policy: pages it faulted in itself could fall back to a GPU's HBM
++    # node once the local socket is full. Pages already present are pinned where they are.
++    view.zero_()
 +    nbytes = -(-numel * 4 // _PAGE_BYTES) * _PAGE_BYTES
 +    cudart = torch.cuda.cudart()
 +    err = cudart.cudaHostRegister(view.data_ptr(), nbytes, 0)
@@ -52,7 +56,7 @@
  class HybridDeviceOptimizer(torch.optim.Optimizer):
      """
      HybridDeviceOptimizer is a custom optimizer designed to facilitate
-@@ -76,6 +116,9 @@
+@@ -76,6 +120,9 @@
          self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
          self.param_update_in_fp32 = param_update_in_fp32
          self.sub_optimizer_kwargs = kwargs
@@ -62,7 +66,7 @@
  
          self._init_sub_optimizers()
          self._register_load_state_dict_hooks()
-@@ -105,11 +148,14 @@
+@@ -105,11 +152,14 @@
                      continue
  
                  param.requires_grad = False
@@ -78,7 +82,7 @@
  
                  self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
              self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
-@@ -248,6 +294,25 @@
+@@ -248,6 +298,25 @@
                  cpu_optimizers.append(cpu_optimizer_cls([_cpu_param_group]))
          return cpu_optimizers
  
@@ -104,7 +108,7 @@
      def _get_sub_optimizer_param_groups(self, offload_fraction: float):
          params = []
          for group in self.param_groups:
-@@ -262,6 +327,26 @@
+@@ -262,6 +331,26 @@
          gpu_params_map_cpu_copy = {}
          cpu_copys_map_gpu_param = {}
          param_to_fp32_param = {}
@@ -131,7 +135,7 @@
          for group in self.param_groups:
              gpu_group = group.copy()
              cpu_group = group.copy()
-@@ -276,7 +361,15 @@
+@@ -276,7 +365,15 @@
                  if self.param_update_in_fp32 and param.dtype != torch.float32:
                      fp32_param = self.state.get(param, {}).get("master_param")
                  if offload_params_numel < offload_threshold and param.is_cuda:
@@ -148,7 +152,7 @@
                          param = param.detach().clone().cpu().pin_memory()
                      offload_params_numel += param.numel()
                      cpu_copy = True
-@@ -501,4 +594,8 @@
+@@ -501,4 +598,8 @@
              for param in _param_generator(optimizer):
                  param.grad = None
          self.cpu_copy_map_grad.clear()
