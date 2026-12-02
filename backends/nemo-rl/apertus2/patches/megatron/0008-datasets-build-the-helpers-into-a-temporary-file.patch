@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 2 Dec 2026 17:50:00 +0100
+Subject: [PATCH] datasets: build the C++ helpers into a temporary file and
+ rename it into place
+
+Megatron-Bridge compiles the dataset helpers on local rank 0 of every node
+(training/initialize.py). On a shared filesystem these builds write the same
+library at the same time when it does not exist yet (a fresh clone), and the
+linker fails with "final close failed: Stale file handle", which ends the
+worker. Each build now writes a file of its own (host and PID in the name) and
+renames it into place. The rename is atomic, and the barrier after the build
+keeps every rank from loading the library before all builds have finished.
+---
+ megatron/core/datasets/Makefile | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/megatron/core/datasets/Makefile b/megatron/core/datasets/Makefile
+--- a/megatron/core/datasets/Makefile
++++ b/megatron/core/datasets/Makefile
+@@ -10,4 +10,5 @@ SRC = helpers.cpp
+ default: $(OUT)
+
+ $(OUT): $(SRC)
+-	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $< -o $@
++	t=$@.tmp.$$(uname -n).$$$$; \
++	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $< -o $$t && mv -f $$t $@ || { rm -f $$t; exit 1; }

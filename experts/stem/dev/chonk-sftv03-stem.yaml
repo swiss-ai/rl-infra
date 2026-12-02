@@ -1,7 +1,10 @@
 # STEM expert on Chonk SFT v0.3 (recipes/chonk-sftv03.yaml): base.yaml's eight environments and run settings, on
-# 16 trainer + 16 vLLM nodes + 1 judge node.
+# 16 trainer + 16 vLLM nodes + 1 judge node, without checkpoints (rollout logs and validations only).
 #   PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 bash run.sh experts/stem/dev/chonk-sftv03-stem.yaml
 defaults: ../base.yaml
 recipe: recipes/chonk-sftv03.yaml
 size: expensive
 job_time: "3-00:00:00"
+
+checkpointing:
+  enabled: false
