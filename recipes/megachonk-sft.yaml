@@ -66,6 +66,10 @@ policy:
     # On 32 trainer nodes the step left ~10 GB cached and the refit's 3.05 GiB vocabulary gather then failed with 4 GB
     # free (job 4092607: allocated 60.6 GB, reserved 71.1 GB, outside PyTorch 19.8 GB, of which NCCL p2p 8-11 GB).
     empty_unused_memory_level: 2
+    # Free the grad buffers before each refit (NeMo-RL patch 0070; the next train step reallocates them): on 32 nodes the
+    # refit after the optimizer step needs ~61 GB + ~10 GB of gathered weights + the 3.05 GiB vocabulary gather, ~1-3 GB
+    # more than the GPU has next to ~19 GB outside PyTorch (jobs 4093557, 4093558). The fp32 grads are ~28 GB per GPU.
+    free_grads_before_refit: true
     gradient_accumulation_fusion: true
     apply_rope_fusion: false
     defer_fp32_logits: true

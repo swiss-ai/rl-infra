@@ -1,0 +1,56 @@
+From 088eda82390025ad3743930ddb4806ec9b55137b Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 2 Dec 2026 23:54:13 +0100
+Subject: [PATCH] GRPO: policy.megatron_cfg.free_grads_before_refit frees the
+ grad buffers before a non-colocated refit
+
+---
+ nemo_rl/algorithms/grpo.py        | 8 ++++++++
+ nemo_rl/models/policy/__init__.py | 5 +++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index fadc119e1..3327f1b25 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -2751,6 +2751,12 @@ def _clip_grpo_advantages(
+     return advantages
+ 
+ 
++def _free_grads_before_refit(policy: ColocatablePolicyInterface) -> bool:
++    """Whether policy.megatron_cfg.free_grads_before_refit asks for a non-colocated refit to free the grads."""
++    megatron_cfg = (getattr(policy, "cfg", None) or {}).get("megatron_cfg") or {}
++    return bool(megatron_cfg.get("enabled") and megatron_cfg.get("free_grads_before_refit", False))
++
++
+ def refit_policy_generation(
+     policy: ColocatablePolicyInterface,
+     policy_generation: GenerationInterface,
+@@ -2797,6 +2803,8 @@ def refit_policy_generation(
+     if colocated_inference:
+         policy.offload_before_refit()
+         policy_generation.prepare_for_generation(tags=["weights"])
++    elif _free_grads_before_refit(policy):
++        policy.offload_before_refit()
+ 
+     # Create a context manager that does nothing when timer is None
+     timer_context = (
+diff --git a/nemo_rl/models/policy/__init__.py b/nemo_rl/models/policy/__init__.py
+index 3e5e1d128..9338220c1 100644
+--- a/nemo_rl/models/policy/__init__.py
++++ b/nemo_rl/models/policy/__init__.py
+@@ -578,6 +578,11 @@ class MegatronConfig(TypedDict):
+     # sequence lengths (rope cache) or for MoE models with activation recompute
+     # (dispatcher reference cycles).
+     clear_memory_caches_before_refit: NotRequired[bool]
++    # Non-colocated refit only: free the grad buffers and empty the caches before the weights are gathered for the
++    # inference engine (offload_before_refit, as a colocated refit does every step); the next train step reallocates
++    # the grad buffers. The optimizer state stays where it is when it is CPU-offloaded. Gives the refit the room of
++    # the grad buffers (fp32 grads: 4 bytes per local parameter).
++    free_grads_before_refit: NotRequired[bool]
+     # FP8 quantization settings for the Megatron training backend.
+     fp8_cfg: NotRequired[Fp8Config]
+     # TE NVFP4 training settings. Unknown keys are rejected by Fp4Config so
+-- 
+2.43.0
+
