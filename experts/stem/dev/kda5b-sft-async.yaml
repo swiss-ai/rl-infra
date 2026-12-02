@@ -1,7 +1,7 @@
 # STEM expert on the KDA 5B SFT (recipes/kda5b-sft.yaml), async GRPO on two nodes: one trainer node, one vLLM node.
 # Seven of base.yaml's eight environments: openqa is left out, since its LLM judge needs nodes of its own. STEM's 512
 # prompts per step, openqa's 96 split over DAPO-Math, NuminaMath and multiple choice (128 each), 32 each Reasoning Gym,
-# Enigmata, ScienceWorld and chemistry. Context 16K, no validation, a checkpoint every 10 steps.
+# Enigmata, ScienceWorld and chemistry. Context 16K, 30 steps, validation and a checkpoint every 10 steps.
 #   bash run.sh experts/stem/dev/kda5b-sft-async.yaml                     (DEBUG=1: 3 steps)
 #   bash run.sh experts/stem/dev/kda5b-sft-async.yaml policy.megatron_cfg.optimizer.lr=5.0e-6
 defaults: ../base.yaml
@@ -10,10 +10,12 @@ size: cheap
 context: 16384
 job_time: "10:00:00"
 
+# 30 steps, validation (AIME 2024 x32, GPQA-Diamond x8, chemistry; base.yaml) at the start, every 10 steps and at the end.
 grpo:
-  val_at_start: false
-  val_at_end: false
-  val_period: 1000
+  max_num_steps: 30
+  val_at_start: true
+  val_at_end: true
+  val_period: 10
 
 checkpointing:
   save_period: 10
