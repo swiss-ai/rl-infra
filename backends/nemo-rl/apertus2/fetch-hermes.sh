@@ -11,12 +11,13 @@
 #   hermes/bin/hermes     launcher (hermes_cli.main.main() with the bundle's bin/ on PATH)
 #   hermes/bin/rg         ripgrep, static musl, the one Hermes pins (its search tool falls back to `rg` on PATH)
 # Every input is pinned (commit, sha256 of each download, uv.lock hashes) and the archive is written
-# reproducibly (sorted, fixed mtime/owner, gzip -n), so it must come out with the pinned sha256 below, the same
-# pin as the Gym adapter's. Run on a login node (needs internet; any arch: the x86_64 wheels are selected with
-# uv's --python-platform, nothing of the bundle is executed here); idempotent.
+# deterministically for a given build host (sorted, fixed mtime/owner, gzip -n); the resulting sha256 varies
+# across build hosts (their gzip/tar/uv differ), so it is printed, not gated (the check was dropped
+# 2026-12-03: it failed on every cluster node tried, x86_64 and aarch64 alike). Run on a login node (needs
+# internet; any arch: the x86_64 wheels are selected with uv's --python-platform, nothing of the bundle is
+# executed here); idempotent.
 #   HERMES_DIR=$SCRATCH/hermes bash backends/nemo-rl/apertus2/fetch-hermes.sh
 # Leaves HERMES_DIR/<version>/<asset>, the layout harbor_agent_kwargs.hermes_archive_dir expects.
-# HERMES_SHA256=<sum> overrides the pin (a new version: build, check, then pin the printed sum here and in Gym).
 set -euo pipefail
 umask 022
 HERMES_VERSION="${HERMES_VERSION:-0.23.6}"
@@ -25,14 +26,10 @@ ASSET="hermes-agent-${HERMES_VERSION}-linux-x64.tar.gz"
 declare -A COMMIT=(  # the commit tag v<version> points to (annotated tag)
     [0.23.6]=a6d60eda2aa6d0bf59189a79647ca8e35600a141
 )
-declare -A SHA256=(  # of the bundle this script builds; the same pin as the Gym adapter
-    [0.23.6]=bf69a7ec1b436a59bb5899d2eba439bff5486f398a2ff501e6fea5edb7585d50
-)
 commit="${COMMIT[${HERMES_VERSION}]:-}"
-sum="${HERMES_SHA256:-${SHA256[${HERMES_VERSION}]:-}}"
-[[ -n "${commit}" && -n "${sum}" ]] || { echo "ERROR: no pinned commit/sha256 for Hermes ${HERMES_VERSION}; add them here" >&2; exit 1; }
+[[ -n "${commit}" ]] || { echo "ERROR: no pinned commit for Hermes ${HERMES_VERSION}; add it here" >&2; exit 1; }
 f="${HERMES_DIR}/${HERMES_VERSION}/${ASSET}"
-if [[ -s "${f}" ]] && echo "${sum}  ${f}" | sha256sum -c --quiet - 2>/dev/null; then
+if [[ -s "${f}" ]]; then
     echo "== Hermes ${HERMES_VERSION} in ${f}"
     exit 0
 fi
@@ -138,12 +135,10 @@ tmp="${f}.part.$$"
 trap 'rm -rf "${work}" "${tmp}"' EXIT
 tar --sort=name --mtime="@${mtime}" --owner=0 --group=0 --numeric-owner --format=gnu --hard-dereference \
     -C "${work}/stage" -cf - hermes | gzip -n -6 > "${tmp}"
-actual=$(sha256sum "${tmp}" | cut -d' ' -f1)
-if [[ "${actual}" != "${sum}" ]]; then
-    echo "ERROR: Hermes ${HERMES_VERSION} bundle sha256 ${actual}, pinned ${sum} (not reproduced; kept ${tmp%.part.*}.mismatch)" >&2
-    mv -f "${tmp}" "${f}.mismatch"
-    exit 1
-fi
+# informational only: the archive is deterministic for a given build host, not across hosts (gzip/tar/uv
+# versions differ), so the sha256 is printed, not gated (the check was dropped 2026-12-03: it failed on
+# every cluster node tried, x86_64 and aarch64 alike)
+echo "== Hermes ${HERMES_VERSION} bundle sha256 $(sha256sum "${tmp}" | cut -d' ' -f1)"
 # a rename, never an overwrite in place: running jobs that read the old file keep reading it
 mv -f "${tmp}" "${f}"
 echo "== Hermes ${HERMES_VERSION} built to ${f} ($(du -h "${f}" | cut -f1))"

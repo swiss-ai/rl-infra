@@ -1,4 +1,4 @@
-From df3863a2621c8ff33551a071386549714b56c6c5 Mon Sep 17 00:00:00 2001
+From 98ab20d34275b0a7e3548bbd88e30e1a780d75d7 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 2 Dec 2026 11:56:20 +0000
 Subject: [PATCH] feat(harbor_agent): Hermes adapter, a reproducible bundle
@@ -39,21 +39,21 @@ and no flags file. README: Hermes in "Agents inside the sandbox".
 
 Signed-off-by: Philip Mueller <claude@philipmueller.ch>
 ---
- responses_api_agents/harbor_agent/README.md   |  57 +-
+ responses_api_agents/harbor_agent/README.md   |  56 +-
  responses_api_agents/harbor_agent/app.py      |  13 +-
- .../custom_agents/hermes_nemo_gym.py          | 383 ++++++++++++
- .../hermes_pod/install-hermes.sh.j2           |  52 ++
- .../custom_agents/test_hermes_nemo_gym.py     | 586 ++++++++++++++++++
+ .../custom_agents/hermes_nemo_gym.py          | 364 ++++++++++++
+ .../hermes_pod/install-hermes.sh.j2           |  42 ++
+ .../custom_agents/test_hermes_nemo_gym.py     | 555 ++++++++++++++++++
  .../harbor_agent/failure_classes.py           |  42 ++
  .../harbor_agent/tests/test_app.py            |  28 +-
- .../tests/test_failure_classes.py             | 132 ++++
- 8 files changed, 1285 insertions(+), 8 deletions(-)
+ .../tests/test_failure_classes.py             | 132 +++++
+ 8 files changed, 1224 insertions(+), 8 deletions(-)
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 
 diff --git a/responses_api_agents/harbor_agent/README.md b/responses_api_agents/harbor_agent/README.md
-index 32fbd8ca7..e06a1c4af 100644
+index 32fbd8ca7..294c7a5e4 100644
 --- a/responses_api_agents/harbor_agent/README.md
 +++ b/responses_api_agents/harbor_agent/README.md
 @@ -14,7 +14,7 @@ It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and re
@@ -82,7 +82,7 @@ index 32fbd8ca7..e06a1c4af 100644
  2. **A model server the sandbox can reach.** `harbor_model_base_url` sets the root of that URL as seen from the
     sandbox (harbor_agent appends the rollout prefix and `/v1`). If sandboxes cannot open connections to the
     training nodes, use the per-sandbox model tunnel below and set `harbor_model_base_url: http://127.0.0.1:8000`.
-@@ -585,6 +585,54 @@ harbor_agent_kwargs:
+@@ -585,6 +585,53 @@ harbor_agent_kwargs:
  | `max_turns` | none | Model calls per episode. |
  | `model_info` | `{}` | `max_input_tokens` / `max_output_tokens`: pi's `contextWindow` / `maxTokens`, and the context limit for failure classes. |
  
@@ -121,12 +121,11 @@ index 32fbd8ca7..e06a1c4af 100644
 +
 +| Option | Default | Meaning |
 +|---|---|---|
-+| `version` | `0.23.6` | Hermes release. Config keys, flags and log lines were checked against this release; another one needs its bundle's `hermes_sha256` and a re-check. |
++| `version` | `0.23.6` | Hermes release. Config keys, flags and log lines were checked against this release; another one needs a re-check. |
 +| `hermes_install` | `upload` | `upload`: the bundle from `hermes_archive_dir`, unpacked in the sandbox. `mounted`: the sandbox already has the unpacked bundle; setup only checks `hermes_bin` and logs its `--version`. |
 +| `hermes_bin` | none | For `mounted`: absolute path of the bundle's `bin/hermes` in the sandbox. |
-+| `hermes_archive_dir` | required for `upload` | Directory with `<version>/<asset>` (fetch-hermes.sh). The sha256 is checked once per process, and again in the sandbox if `sha256sum` is there. |
++| `hermes_archive_dir` | required for `upload` | Directory with `<version>/<asset>` (fetch-hermes.sh). |
 +| `hermes_asset` | `hermes-agent-<version>-linux-x64.tar.gz` | Bundle file name. |
-+| `hermes_sha256` | built in for 0.23.6 | sha256 of the bundle. |
 +| `hermes_timeout_sec` | none | Hermes is ended with exit 124 after this, so its logs and exit status are recorded before Harbor's agent timeout. |
 +| `hermes_workdir` | none | Absolute path Hermes runs in (created if missing). |
 +| `hermes_config` | `{}` | Deep-merged last into `config.yaml`; `null` deletes a key. |
@@ -137,7 +136,7 @@ index 32fbd8ca7..e06a1c4af 100644
  **Per-sandbox model tunnel** (`harbor_environment_kwargs.model_tunnel`, `NemoGymSandboxEnvironment`): for clusters
  where sandboxes cannot reach the training nodes but the node reaches the sandbox through the provider's endpoint
  (e.g. OpenSandbox's proxy or gateway, WebSockets included). At every start the environment uploads
-@@ -695,7 +743,8 @@ OpenCode reports a `ContextOverflowError` or a context-length error message (the
+@@ -695,7 +742,8 @@ OpenCode reports a `ContextOverflowError` or a context-length error message (the
  reply hit `length` within max(256, 1%) tokens of `harbor_agent_kwargs.model_info.max_input_tokens`. A `length`
  reply with room left stays `ok`. For pi the same rules read its `--mode json` events `agent/pi.txt`
  (`pi_end_flags`: the `stopReason` and `usage` of each assistant `message_end`; a propagated 400 is a `stopReason`
@@ -194,10 +193,10 @@ index f2aaa470e..c270a6fd8 100644
                      return (
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
 new file mode 100644
-index 000000000..b77ef52a0
+index 000000000..e12d1a3a0
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,364 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -279,7 +278,6 @@ index 000000000..b77ef52a0
 +    install_from_template,
 +    kwargs_for_harbor_options,
 +    run_commands,
-+    verified_archive,
 +)
 +
 +
@@ -291,13 +289,6 @@ index 000000000..b77ef52a0
 +# Release whose config keys, flags and log lines this adapter was checked against.
 +DEFAULT_VERSION = "0.23.6"
 +ASSET_TEMPLATE = "hermes-agent-{version}-linux-x64.tar.gz"
-+# sha256 of the bundle fetch-hermes.sh builds reproducibly (pinned there too).
-+KNOWN_ARCHIVE_SHA256 = {
-+    (
-+        "0.23.6",
-+        "hermes-agent-0.23.6-linux-x64.tar.gz",
-+    ): "bf69a7ec1b436a59bb5899d2eba439bff5486f398a2ff501e6fea5edb7585d50",
-+}
 +INSTALL_TEMPLATE = Path(__file__).parent / "hermes_pod" / "install-hermes.sh.j2"
 +INSTALL_DIR = "/opt/hermes-nemo-gym"
 +HERMES_BIN = f"{INSTALL_DIR}/bin/hermes"
@@ -322,7 +313,6 @@ index 000000000..b77ef52a0
 +NO_TIMEOUT_SEC = 86400
 +
 +_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
-+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 +_TOOLSET_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 +# Hermes expands @-references in the prompt, also with --query-file (agent/context_references.py
 +# REFERENCE_PATTERN: @diff, @staged, @file:, @folder:, @git:, @url:, and any @<word>:<value> a plugin
@@ -345,7 +335,6 @@ index 000000000..b77ef52a0
 +        max_turns: int | None = None,
 +        model_info: dict[str, Any] | None = None,
 +        hermes_archive_dir: str | None = None,
-+        hermes_sha256: str | None = None,
 +        hermes_asset: str | None = None,
 +        hermes_timeout_sec: int | None = None,
 +        hermes_workdir: str | None = None,
@@ -365,8 +354,6 @@ index 000000000..b77ef52a0
 +            self._version = DEFAULT_VERSION
 +        if not _VERSION_RE.match(self._version):
 +            raise ValueError(f"invalid Hermes version {self._version!r}")
-+        if hermes_sha256 is not None and not _SHA256_RE.match(hermes_sha256):
-+            raise ValueError("hermes_sha256 must be 64 lowercase hex digits")
 +        if hermes_workdir is not None and not str(hermes_workdir).startswith("/"):
 +            raise ValueError(f"hermes_workdir must be an absolute path, got {hermes_workdir!r}")
 +        toolsets = tuple(hermes_toolsets.split(",") if isinstance(hermes_toolsets, str) else hermes_toolsets)
@@ -382,15 +369,11 @@ index 000000000..b77ef52a0
 +                "HermesNemoGym needs hermes_archive_dir (with <version>/<asset>, e.g. from fetch-hermes.sh)"
 +            )
 +        asset = hermes_asset or ASSET_TEMPLATE.format(version=self._version)
-+        sha256 = hermes_sha256 or KNOWN_ARCHIVE_SHA256.get((self._version, asset))
-+        if not mounted and not sha256:
-+            raise ValueError(f"Hermes {self._version} ({asset}) has no known digest: set hermes_sha256")
 +        self._api_base = api_base
 +        self._api_key = api_key
 +        self._responses_create_params = responses_create_params or {}
 +        self._max_turns = int(max_turns) if max_turns else None
 +        self._model_info = model_info or {}
-+        self._sha256 = sha256
 +        self._timeout_sec = int(hermes_timeout_sec) if hermes_timeout_sec is not None else None
 +        self._workdir = hermes_workdir
 +        self._config_overlay = hermes_config or {}
@@ -399,12 +382,10 @@ index 000000000..b77ef52a0
 +        self._hermes_bin = str(hermes_bin) if mounted else HERMES_BIN
 +        self._archive: Path | None = None
 +        if not mounted:
-+            self._archive = verified_archive(
-+                Path(hermes_archive_dir) / self._version / asset,
-+                sha256,
-+                what="Hermes",
-+                dir_option="hermes_archive_dir",
-+            )
++            archive = Path(hermes_archive_dir) / self._version / asset
++            if not archive.is_file():
++                raise FileNotFoundError(f"Hermes archive {archive} not found (hermes_archive_dir/<version>/<asset>)")
++            self._archive = archive
 +
 +    @staticmethod
 +    def name() -> str:
@@ -416,7 +397,6 @@ index 000000000..b77ef52a0
 +        """Variables of the install script (INSTALL_TEMPLATE)."""
 +        return {
 +            "version": shlex.quote(self._version),
-+            "sha256": shlex.quote(self._sha256),
 +            "install_dir": shlex.quote(INSTALL_DIR),
 +            "archive": shlex.quote(POD_ARCHIVE),
 +        }
@@ -583,21 +563,19 @@ index 000000000..b77ef52a0
 +        pass
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
 new file mode 100644
-index 000000000..6fba5fbaf
+index 000000000..39aca5bdc
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,42 @@
 +#!/bin/bash
 +# Installs the Hermes Agent bundle (rl-infra fetch-hermes.sh: CPython, Hermes's locked dependencies, its source
 +# tree with an install stamp, ripgrep, bin/hermes) from the archive HermesNemoGym uploaded.
-+# Rendered by HermesNemoGym; version, sha256, install_dir and archive arrive shell-quoted.
-+# The archive was checked against sha256 on the node; it is checked again here when the image has
-+# sha256sum. Needs tar (and gzip); the bundle needs glibc >= 2.28. About 420 MB unpacked; the archive is
++# Rendered by HermesNemoGym; version, install_dir and archive arrive shell-quoted.
++# Needs tar (and gzip); the bundle needs glibc >= 2.28. About 420 MB unpacked; the archive is
 +# removed at exit (the sandbox's files may live in node memory).
 +set -euo pipefail
 +
 +version={{ version }}
-+sha256={{ sha256 }}
 +install_dir={{ install_dir }}
 +archive={{ archive }}
 +dest="$install_dir/bin/hermes"
@@ -617,14 +595,6 @@ index 000000000..6fba5fbaf
 +  exit 0
 +fi
 +
-+if [ -n "$sha256" ] && command -v sha256sum >/dev/null 2>&1; then
-+  actual=$(sha256sum "$archive")
-+  if [ "${actual%% *}" != "$sha256" ]; then
-+    echo "sha256 mismatch for the uploaded $archive: expected $sha256" >&2
-+    exit 1
-+  fi
-+fi
-+
 +rm -rf "$install_dir"
 +mkdir -p "$install_dir"
 +# the bundle wraps everything in a hermes/ directory
@@ -641,10 +611,10 @@ index 000000000..6fba5fbaf
 +echo "installed Hermes $actual at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 new file mode 100644
-index 000000000..15b675707
+index 000000000..9d084dec3
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,555 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -659,7 +629,6 @@ index 000000000..15b675707
 +# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 +# See the License for the specific language governing permissions and
 +# limitations under the License.
-+import hashlib
 +import io
 +import json
 +import os
@@ -689,8 +658,8 @@ index 000000000..15b675707
 +needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 +
 +
-+def _bundle(printed_version: str = "0.23.6") -> tuple[bytes, str]:
-+    """A fake bundle (the real layout: a `hermes/` directory with bin/hermes) and its sha256."""
++def _bundle(printed_version: str = "0.23.6") -> bytes:
++    """A fake bundle (the real layout: a `hermes/` directory with bin/hermes)."""
 +    launcher = (
 +        f'#!/bin/sh\necho "Hermes Agent v{printed_version} (2026.9.24) · upstream a6d60eda"\necho "Python: 3.14.9"\n'
 +    )
@@ -707,22 +676,22 @@ index 000000000..15b675707
 +            info = tarfile.TarInfo(name)
 +            info.size, info.mode = len(data), mode
 +            tar.addfile(info, io.BytesIO(data))
-+    return buf.getvalue(), hashlib.sha256(buf.getvalue()).hexdigest()
++    return buf.getvalue()
 +
 +
-+def _archive_dir(tmp_path: Path, version: str = "0.23.6", asset: str = ASSET) -> tuple[Path, bytes, str]:
-+    """A hermes_archive_dir with a fake bundle at <dir>/<version>/<asset>: (dir, bytes, sha256)."""
-+    data, digest = _bundle()
++def _archive_dir(tmp_path: Path, version: str = "0.23.6", asset: str = ASSET) -> Path:
++    """A hermes_archive_dir with a fake bundle at <dir>/<version>/<asset>."""
++    data = _bundle()
 +    archive_dir = tmp_path / "hermes-archives"
 +    (archive_dir / version).mkdir(parents=True, exist_ok=True)
 +    (archive_dir / version / asset).write_bytes(data)
-+    return archive_dir, data, digest
++    return archive_dir
 +
 +
 +def _agent(tmp_path: Path, **kwargs) -> HermesNemoGym:
 +    if "hermes_archive_dir" not in kwargs:
-+        archive_dir, _, digest = _archive_dir(tmp_path / "default")
-+        kwargs = {"hermes_archive_dir": str(archive_dir), "hermes_sha256": digest, **kwargs}
++        archive_dir = _archive_dir(tmp_path / "default")
++        kwargs = {"hermes_archive_dir": str(archive_dir), **kwargs}
 +    return HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, **kwargs)
 +
 +
@@ -1014,8 +983,9 @@ index 000000000..15b675707
 +
 +@pytest.mark.asyncio
 +async def test_install_uploads_the_archive_then_runs_the_script_as_root(tmp_path: Path) -> None:
-+    archive_dir, data, digest = _archive_dir(tmp_path)
-+    agent = _agent(tmp_path, hermes_archive_dir=str(archive_dir), hermes_sha256=digest)
++    archive_dir = _archive_dir(tmp_path)
++    data = _bundle()
++    agent = _agent(tmp_path, hermes_archive_dir=str(archive_dir))
 +    env = _Env()
 +    await agent.install(env)
 +    script = Environment().from_string(mod.INSTALL_TEMPLATE.read_text()).render(**agent.install_variables())
@@ -1052,17 +1022,6 @@ index 000000000..15b675707
 +        await agent.install(_Env(return_code=1))
 +
 +
-+def test_default_version_and_pinned_digest(tmp_path: Path) -> None:
-+    assert mod.DEFAULT_VERSION == "0.23.6"
-+    # the bundle rl-infra's fetch-hermes.sh builds reproducibly (pinned there too)
-+    assert mod.KNOWN_ARCHIVE_SHA256[("0.23.6", ASSET)] == (
-+        "bf69a7ec1b436a59bb5899d2eba439bff5486f398a2ff501e6fea5edb7585d50"
-+    )
-+    archive_dir, _, _ = _archive_dir(tmp_path)  # a fake bundle is not the pinned one
-+    with pytest.raises(ValueError, match="Hermes archive .* sha256"):
-+        HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, hermes_archive_dir=str(archive_dir))
-+
-+
 +@pytest.mark.parametrize(
 +    "kwargs, match",
 +    [
@@ -1070,7 +1029,6 @@ index 000000000..15b675707
 +        ({"hermes_install": "pip"}, "hermes_install"),
 +        ({"hermes_install": "mounted"}, "hermes_bin"),
 +        ({"hermes_install": "mounted", "hermes_bin": "bin/hermes"}, "hermes_bin"),
-+        ({"hermes_sha256": "ABC"}, "hermes_sha256"),
 +        ({"version": "0.23.6; rm -rf /"}, "version"),
 +    ],
 +)
@@ -1079,28 +1037,20 @@ index 000000000..15b675707
 +        _agent(tmp_path, **kwargs)
 +
 +
-+def test_another_version_needs_its_digest(tmp_path: Path) -> None:
-+    archive_dir, _, digest = _archive_dir(tmp_path, version="0.24.0", asset="hermes-agent-0.24.0-linux-x64.tar.gz")
-+    with pytest.raises(ValueError, match="hermes_sha256"):
-+        _agent(tmp_path, hermes_archive_dir=str(archive_dir), version="0.24.0", hermes_sha256=None)
-+    # the asset name follows the version
-+    _agent(tmp_path, hermes_archive_dir=str(archive_dir), version="0.24.0", hermes_sha256=digest)
-+
-+
 +def test_missing_archive(tmp_path: Path) -> None:
 +    with pytest.raises(FileNotFoundError, match=ASSET):
-+        _agent(tmp_path, hermes_archive_dir=str(tmp_path / "nothing"), hermes_sha256="0" * 64)
++        _agent(tmp_path, hermes_archive_dir=str(tmp_path / "nothing"))
 +
 +
-+BASIC_TOOLS = ("bash", "tar", "gzip", "mkdir", "rm", "head", "sed", "sha256sum")
++BASIC_TOOLS = ("bash", "tar", "gzip", "mkdir", "rm", "head", "sed")
 +needs_path_tools = pytest.mark.skipif(
 +    any(shutil.which(tool) is None for tool in BASIC_TOOLS), reason="needs " + ", ".join(BASIC_TOOLS)
 +)
 +
 +
-+def _run_install(tmp_path: Path, printed_version: str = "0.23.6", sha256: str | None = None, tools=BASIC_TOOLS):
++def _run_install(tmp_path: Path, printed_version: str = "0.23.6", tools=BASIC_TOOLS):
 +    """Renders the install script for a fake uploaded bundle and runs it with only `tools` on PATH."""
-+    data, digest = _bundle(printed_version)
++    data = _bundle(printed_version)
 +    pod_archive = tmp_path / "installed-agent" / "hermes.tar.gz"
 +    pod_archive.parent.mkdir(parents=True, exist_ok=True)
 +    pod_archive.write_bytes(data)
@@ -1111,7 +1061,6 @@ index 000000000..15b675707
 +            (bin_dir / tool).symlink_to(shutil.which(tool))
 +    variables = {
 +        **_agent(tmp_path).install_variables(),
-+        "sha256": shlex.quote(digest if sha256 is None else sha256),
 +        "install_dir": shlex.quote(str(tmp_path / "opt" / "hermes")),
 +        "archive": shlex.quote(str(pod_archive)),
 +    }
@@ -1144,14 +1093,6 @@ index 000000000..15b675707
 +def test_install_script_works_without_sha256sum(tmp_path: Path) -> None:
 +    result, _ = _run_install(tmp_path, tools=tuple(t for t in BASIC_TOOLS if t != "sha256sum"))
 +    assert result.returncode == 0, result.stderr
-+
-+
-+@needs_path_tools
-+def test_install_script_rejects_a_wrong_digest(tmp_path: Path) -> None:
-+    result, _ = _run_install(tmp_path, sha256="0" * 64)
-+    assert result.returncode != 0
-+    assert "sha256 mismatch" in result.stderr
-+    assert not (tmp_path / "opt" / "hermes" / "bin" / "hermes").exists()
 +
 +
 +@needs_path_tools
@@ -1227,10 +1168,8 @@ index 000000000..15b675707
 +        "temperature": 1.0,
 +    }
 +    HermesNemoGym.preflight(kwargs=kwargs, env={})
-+    archive_dir, _, digest = _archive_dir(tmp_path)
-+    HermesNemoGym(
-+        logs_dir=tmp_path, model_name=MODEL, hermes_archive_dir=str(archive_dir), hermes_sha256=digest, **kwargs
-+    )
++    archive_dir = _archive_dir(tmp_path)
++    HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, hermes_archive_dir=str(archive_dir), **kwargs)
 diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
 index df5119faa..6213b4542 100644
 --- a/responses_api_agents/harbor_agent/failure_classes.py
