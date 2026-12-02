@@ -1,0 +1,42 @@
+# STEM expert on MegaChonk SFT (recipes/megachonk-sft.yaml): a short run on all eight environments of base.yaml, to see
+# training rewards and validation rise. 128 prompts x 16 per step (24 each DAPO-Math, NuminaMath, multiple choice and
+# openqa (LLM judge), 8 each Reasoning Gym, Enigmata, ScienceWorld and chemistry), 32K, 20 steps, validation (AIME 2024
+# x32, GPQA-Diamond x8, chemistry hold-out: 2,790 answers) at the start, after step 10 and at the end, no checkpoints
+# (one is over 1 TB). 48 trainer nodes (TP4 x PP6 x EP32 x CP8; 32 run out of host memory at the first optimizer step,
+# job 4085348) + 32 vLLM (8 replicas) + 1 judge node = 81 nodes. At 32K three replicas generate about 2,048 answers in
+# 54 min (job 4086017), which would take 20 steps past the 12 h limit; eight take about 20 min, close to the
+# trainer's ~15 min per step. Collective refit: nccl_reshard hangs with more than one vLLM replica (job 4086953).
+#   bash run.sh experts/stem/dev/megachonk-sft-stem-short.yaml
+defaults: ../base.yaml
+recipe: recipes/megachonk-sft.yaml
+size: 48+32
+context: 32768
+job_time: "12:00:00"
+
+grpo:
+  num_prompts_per_step: 128
+  max_num_steps: 20
+  val_period: 10
+
+policy:
+  train_global_batch_size: 2048
+  megatron_cfg:
+    pipeline_model_parallel_size: 6
+    num_layers_in_first_pipeline_stage: 11
+    num_layers_in_last_pipeline_stage: 10
+    optimizer:
+      optimizer_offload_fraction: 0.6
+
+checkpointing:
+  enabled: false
+
+data:
+  num_prompts_per_dataloader:
+    DAPOMath17K: 24
+    run3-numina_clean: 24
+    run3-mcqa_science_cs: 24
+    openqa-openqa_science: 24
+    reasoning_gym-train: 8
+    train-enigmata_v1: 8
+    scienceworld-sciworld_act_train: 8
+    chem_faithful-train: 8
