@@ -1,0 +1,159 @@
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -1,4 +1,6 @@
+ # Copyright (c) 2025, NVIDIA CORPORATION and Alibaba PAI. All rights reserved.
++import warnings
++import weakref
+ from collections import defaultdict
+ from typing import Dict
+ 
+@@ -11,6 +13,44 @@
+             yield param
+ 
+ 
++_PAGE_BYTES = 4096
++
++
++def _page_locked_fp32(numel: int, pin: bool):
++    """Return ``(view, raw, registered_ptr)``: an exact-size fp32 host buffer of ``numel`` elements.
++
++    With ``pin`` the buffer is page-locked in place with cudaHostRegister. torch's pinned-host
++    allocator rounds every block up to a power of two and keeps freed blocks in its cache, and a
++    pageable buffer that the GPU reads (the fp32 masters, in the copy-back hook) is moved into the
++    GPU's HBM by GH200 access-counter migration, where it takes GPU memory outside PyTorch.
++    ``registered_ptr`` is None when the buffer stays pageable.
++    """
++    slack = 2 * _PAGE_BYTES // 4
++    raw = torch.empty(numel + slack, dtype=torch.float32, device="cpu")
++    start = ((-raw.data_ptr()) % _PAGE_BYTES) // 4
++    view = raw[start : start + numel]
++    if not pin or numel == 0:
++        return view, raw, None
++    nbytes = -(-numel * 4 // _PAGE_BYTES) * _PAGE_BYTES
++    cudart = torch.cuda.cudart()
++    err = cudart.cudaHostRegister(view.data_ptr(), nbytes, 0)
++    if err != cudart.cudaError.success:
++        warnings.warn(
++            f"cudaHostRegister of {nbytes / 2**30:.2f} GiB failed ({err}); the buffer stays pageable"
++        )
++        return view, raw, None
++    return view, raw, view.data_ptr()
++
++
++def _release_page_locked(buffers):
++    """Unregister and drop the host buffers in ``buffers`` (a list of ``(raw, ptr)``)."""
++    cudart = torch.cuda.cudart()
++    for _raw, ptr in buffers:
++        if ptr is not None:
++            cudart.cudaHostUnregister(ptr)
++    buffers.clear()
++
++
+ class HybridDeviceOptimizer(torch.optim.Optimizer):
+     """
+     HybridDeviceOptimizer is a custom optimizer designed to facilitate
+@@ -76,6 +116,9 @@
+         self.overlap_cpu_optimizer_d2h_h2d = overlap_cpu_optimizer_d2h_h2d
+         self.param_update_in_fp32 = param_update_in_fp32
+         self.sub_optimizer_kwargs = kwargs
++        self._host_buffers = []
++        self._grad_buffer = None
++        weakref.finalize(self, _release_page_locked, self._host_buffers)
+ 
+         self._init_sub_optimizers()
+         self._register_load_state_dict_hooks()
+@@ -105,11 +148,14 @@
+                     continue
+ 
+                 param.requires_grad = False
++                if not self.cpu_copy_map_grad:
++                    # First grad of a step with no CPU grads yet: allocate them all at once.
++                    self._allocate_cpu_grads()
+                 if param not in self.cpu_copy_map_grad:
+                     self.cpu_copy_map_grad[param] = torch.empty(
+                         param.shape, dtype=param.dtype, pin_memory=self.pin_cpu_grads, device="cpu"
+                     )
+-                    param.grad = self.cpu_copy_map_grad[param]
++                param.grad = self.cpu_copy_map_grad[param]
+ 
+                 self.cpu_copy_map_grad[param].data.copy_(grad, non_blocking=True)
+             self._cpu_optimizer_map_data_event[optimizer] = self._d2h_stream.record_event()
+@@ -248,6 +294,25 @@
+                 cpu_optimizers.append(cpu_optimizer_cls([_cpu_param_group]))
+         return cpu_optimizers
+ 
++    def _allocate_cpu_grads(self):
++        """Give the fp32 CPU params their grads as views of one exact-size page-locked buffer."""
++        params = [
++            p
++            for optimizer in self.cpu_optimizers
++            for p in _param_generator(optimizer)
++            if p.dtype == torch.float32
++        ]
++        total = sum(p.numel() for p in params)
++        if total == 0:
++            return
++        buffer, raw, ptr = _page_locked_fp32(total, self.pin_cpu_grads)
++        self._grad_buffer = (raw, ptr)
++        self._host_buffers.append(self._grad_buffer)
++        offset = 0
++        for p in params:
++            self.cpu_copy_map_grad[p] = buffer[offset : offset + p.numel()].view(p.shape)
++            offset += p.numel()
++
+     def _get_sub_optimizer_param_groups(self, offload_fraction: float):
+         params = []
+         for group in self.param_groups:
+@@ -262,6 +327,26 @@
+         gpu_params_map_cpu_copy = {}
+         cpu_copys_map_gpu_param = {}
+         param_to_fp32_param = {}
++        # The fp32 masters of offloaded (b)f16 params are slices of one exact-size page-locked
++        # buffer (_page_locked_fp32) instead of a pinned (b)f16 copy left in the pinned cache plus
++        # a pageable fp32 clone. Masters that a checkpoint load already made are reused as before.
++        master_numel = 0
++        counted = 0
++        for group in self.param_groups:
++            for param in group["params"]:
++                if counted < offload_threshold and param.is_cuda:
++                    if (
++                        self.param_update_in_fp32
++                        and param.dtype != torch.float32
++                        and self.state.get(param, {}).get("master_param") is None
++                    ):
++                        master_numel += param.numel()
++                    counted += param.numel()
++        master_buffer = None
++        master_offset = 0
++        if master_numel:
++            master_buffer, raw, ptr = _page_locked_fp32(master_numel, self.pin_cpu_params)
++            self._host_buffers.append((raw, ptr))
+         for group in self.param_groups:
+             gpu_group = group.copy()
+             cpu_group = group.copy()
+@@ -276,7 +361,15 @@
+                 if self.param_update_in_fp32 and param.dtype != torch.float32:
+                     fp32_param = self.state.get(param, {}).get("master_param")
+                 if offload_params_numel < offload_threshold and param.is_cuda:
+-                    if fp32_param is None:
++                    if fp32_param is None and master_buffer is not None and (
++                        self.param_update_in_fp32 and param.dtype != torch.float32
++                    ):
++                        fp32_param = master_buffer[
++                            master_offset : master_offset + param.numel()
++                        ].view(param.shape)
++                        master_offset += param.numel()
++                        fp32_param.copy_(param.detach())
++                    elif fp32_param is None:
+                         param = param.detach().clone().cpu().pin_memory()
+                     offload_params_numel += param.numel()
+                     cpu_copy = True
+@@ -501,4 +594,8 @@
+             for param in _param_generator(optimizer):
+                 param.grad = None
+         self.cpu_copy_map_grad.clear()
++        if self._grad_buffer is not None:
++            _release_page_locked([self._grad_buffer])
++            self._host_buffers[:] = [b for b in self._host_buffers if b is not self._grad_buffer]
++            self._grad_buffer = None
+         torch._C._host_emptyCache()
