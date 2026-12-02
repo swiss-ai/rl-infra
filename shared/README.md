@@ -10,4 +10,4 @@ Pieces that several experts take in. A piece only one expert uses goes into that
 | `prompts/` | Few-shot prompts (GSM8K, the STEM mix) |
 | `scripts/` | Judge model staging, checkpoint conversion, few-shot stripping; `analysis/` (rollouts, timings), `network/` (network tests), `sandbox/` (OpenSandbox pod probes) |
 | `debug/` | `score-text.yaml`: the trainer's log-probabilities of plain text, not a training task |
-| `sft-checkpoint/` | How the SFT checkpoint export was made (its README) |
+| `sft-checkpoint/` | Hand-run tests of an SFT checkpoint before RL starts from it: HF conversion, a vLLM server on one node, chat, AIME, an audit of tokenized SFT data. Not used by RL runs. Its README is also the reference for the Apertus 2 message format |

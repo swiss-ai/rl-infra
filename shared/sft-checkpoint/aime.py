@@ -17,7 +17,7 @@ import os
 import re
 import statistics
 
-HF_HOME = os.environ.get("HF_HOME", f"/scratch/{os.environ['USER']}/huggingface")
+HF_HOME = os.environ.get("HF_HOME") or f"{os.environ.get('SCRATCH') or '/scratch/' + os.environ['USER']}/huggingface"
 PARQUET = f"{HF_HOME}/hub/datasets--BytedTsinghua-SIA--AIME-2024/snapshots/*/data/aime-2024.parquet"
 INTEGER = re.compile(r"-?\d[\d,]*")
 FINAL = re.compile(r"Answer:\s*(.*)|\\boxed\{([^{}]*)\}")

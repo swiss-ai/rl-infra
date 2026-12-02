@@ -7,21 +7,22 @@ base did, so GRPO configs written for the base do not carry over (see
 
 ## Running it
 
-`setup.sh` needs no job. It builds everything under `/scratch/$USER/chonk-sft`, and running it again
+`setup.sh` needs no job. It builds everything under `$SCRATCH/chonk-sft` (`SFT_ROOT`), and running it again
 restores whatever the scratch purge removed.
 
 ```bash
-cd ~/projects/rl-infra/shared/sft-checkpoint && bash setup.sh
+# From the repository root, on any site (sites/<SITE>.env):
+bash shared/sft-checkpoint/setup.sh
+PY=$SCRATCH/chonk-sft/venv/bin/python                 # the venv setup.sh makes
 
-# Serve an HF export on one node; it is ready in about 10 minutes.
-cd /scratch/$USER/chonk-sft
-sbatch --export=ALL,MODEL=<export>,IMAGE=<image> ~/projects/rl-infra/shared/sft-checkpoint/serve.sbatch
-tail -f logs/chonk-serve-<jobid>.out                  # wait for READY
+# Serve an HF export on one node, in the stack's container; it is ready in about 10 minutes.
+MODEL=<export> JOB_TIME=04:00:00 JOB_NAME=chonk-serve CHECK_SCRIPT=shared/sft-checkpoint/serve.sh \
+    bash backends/nemo-rl/diagnostics/check_env_job.sh
+tail -f $SCRATCH/nemo-rl/slurm/<jobid>-chonk-serve.out  # wait for READY
 
 # From the login node, which can reach the compute nodes:
-venv/bin/python ~/projects/rl-infra/shared/sft-checkpoint/chat.py
-venv/bin/python ~/projects/rl-infra/shared/sft-checkpoint/chat.py \
-    --prompts ~/projects/rl-infra/shared/sft-checkpoint/prompts.jsonl
+$PY shared/sft-checkpoint/chat.py
+$PY shared/sft-checkpoint/chat.py --prompts shared/sft-checkpoint/prompts.jsonl
 ```
 
 `chat.py` shows each message as it is generated, labelled with its type, and keeps the history until
@@ -32,14 +33,13 @@ venv/bin/python ~/projects/rl-infra/shared/sft-checkpoint/chat.py \
 A newer checkpoint has to be converted to HF first, which takes one node for about 5 minutes:
 
 ```bash
-RUN=<run's checkpoints> JOB=<export sbatch script> IMAGE=<image> bash ~/projects/rl-infra/shared/sft-checkpoint/convert.sh 8075
-cd /scratch/$USER/chonk-sft
-sbatch --export=ALL,MODEL=$PWD/models/chonk-lc-16k-v0.1-ep1-iter_0008075,IMAGE=<image> \
-    ~/projects/rl-infra/shared/sft-checkpoint/serve.sbatch
+RUN=<run's checkpoints> JOB=<export sbatch script> IMAGE=<image> bash shared/sft-checkpoint/convert.sh 8075
+MODEL=$SCRATCH/chonk-sft/models/chonk-lc-16k-v0.1-ep1-iter_0008075 JOB_TIME=04:00:00 JOB_NAME=chonk-serve \
+    CHECK_SCRIPT=shared/sft-checkpoint/serve.sh bash backends/nemo-rl/diagnostics/check_env_job.sh
 ```
 
 `endpoint` holds the most recent server, so give `chat.py --endpoint http://<node>:8011` to pick one
-when serving two checkpoints. They need to run on separate nodes, which `--exclusive` guarantees.
+when serving two checkpoints. Each server is a one-node job and has its node to itself.
 
 A server takes about 22 ms per step, or 45 tokens/s on one conversation, once the first request has
 compiled its kernels, which takes up to a minute. Steps stay fast under load (63 ms at 32 requests).
@@ -48,10 +48,10 @@ compiled its kernels, which takes up to a minute. Steps stay fast under load (63
 grades the `claim`, and 120 samples take about 8 minutes:
 
 ```bash
-venv/bin/python ~/projects/rl-infra/shared/sft-checkpoint/aime.py prompts --repeat 4 > aime.jsonl
-venv/bin/python ~/projects/rl-infra/shared/sft-checkpoint/chat.py --prompts aime.jsonl --workers 120 \
+$PY shared/sft-checkpoint/aime.py prompts --repeat 4 > $SCRATCH/chonk-sft/aime.jsonl
+$PY shared/sft-checkpoint/chat.py --prompts $SCRATCH/chonk-sft/aime.jsonl --workers 120 \
     --temperature 1 --top-p 1 --max-tokens 16000
-venv/bin/python ~/projects/rl-infra/shared/sft-checkpoint/aime.py grade results/<file>.jsonl
+$PY shared/sft-checkpoint/aime.py grade $SCRATCH/chonk-sft/results/<file>.jsonl
 ```
 
 ## The Apertus 2 format
@@ -192,7 +192,7 @@ Some consequences for testing, all from the sample:
 ## Test results
 
 From 2026-10-31, on `iter_0004845` and `iter_0008075`, which are 25% and 42% through the first epoch.
-Results are in `results` under `/scratch/$USER/chonk-sft`.
+Results are in `results` under `$SCRATCH/chonk-sft`.
 
 **AIME 2024**, `iter_0008075`: 29.6% (71 of 240 samples, 8 per problem) at temperature 1 with up to
 16,000 tokens, graded on `claim`; the standard error across the 30 problems is about 6 points. 19

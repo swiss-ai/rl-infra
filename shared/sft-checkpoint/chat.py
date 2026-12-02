@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Talk to an Apertus 2 checkpoint that serve.sbatch is serving, through vLLM's native completions.
+"""Talk to an Apertus 2 checkpoint that serve.sh is serving, through vLLM's native completions.
 
 Run it with the venv from setup.sh (apertus-common needs Python 3.13), on the login node:
     venv/bin/python chat.py                              # interactive
@@ -43,7 +43,7 @@ from apertus_common import (  # noqa: E402
     load_encoding,
 )
 
-ROOT = Path(os.environ.get("ROOT", f"/scratch/{os.environ['USER']}/chonk-sft"))
+ROOT = Path(os.environ.get("SFT_ROOT") or f"{os.environ.get('SCRATCH') or '/scratch/' + os.environ['USER']}/chonk-sft")
 MAX_BURSTS = 8  # for one --prompts line, so that a model that keeps calling a tool still ends
 
 
