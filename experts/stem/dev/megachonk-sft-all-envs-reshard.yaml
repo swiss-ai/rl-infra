@@ -1,9 +1,9 @@
-# The eight-environment STEM debug task (megachonk-sft-all-envs.yaml) with the nccl_reshard refit: each trainer rank
+# The eight-environment STEM debug task (megachonk-sft-all-envs-pp6.yaml: 48 trainer nodes, PP6) with the nccl_reshard refit: each trainer rank
 # sends its shards straight to the vLLM ranks that hold them, quantized to block FP8 on receive (NeMo-RL patches
 # 0063-0069), instead of broadcasting every full tensor. The image has no nccl.m2n.reshard, so xferdtensor runs its
 # Python implementation (NRL_XFERDTENSOR_PYTHON). The refit probe logs time and peak memory per refit.
-#   SIZE=32+16 DEBUG=1 bash run.sh experts/stem/dev/megachonk-sft-all-envs-reshard.yaml policy.generation.max_new_tokens=8192
-defaults: megachonk-sft-all-envs.yaml
+#   SIZE=48+12 DEBUG=1 bash run.sh experts/stem/dev/megachonk-sft-all-envs-reshard.yaml policy.generation.max_new_tokens=8192
+defaults: megachonk-sft-all-envs-pp6.yaml
 
 policy:
   generation:
