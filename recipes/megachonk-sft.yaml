@@ -62,6 +62,10 @@ policy:
     expert_model_parallel_size: 32
     sequence_parallel: true
     activation_checkpointing: true
+    # Also empty PyTorch's cache after the optimizer step (level 2; the default 1 only empties it after forward/backward).
+    # On 32 trainer nodes the step left ~10 GB cached and the refit's 3.05 GiB vocabulary gather then failed with 4 GB
+    # free (job 4092607: allocated 60.6 GB, reserved 71.1 GB, outside PyTorch 19.8 GB, of which NCCL p2p 8-11 GB).
+    empty_unused_memory_level: 2
     gradient_accumulation_fusion: true
     apply_rope_fusion: false
     defer_fp32_logits: true
