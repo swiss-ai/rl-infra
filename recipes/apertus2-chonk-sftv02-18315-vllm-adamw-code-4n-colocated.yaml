@@ -1,6 +1,7 @@
 # The Lean GRPO recipe (apertus2-chonk-sftv02-18315-vllm-adamw-code-12n.yaml) on 4 nodes: trainer and vLLM on the
-# same 16 GPUs, taking turns (backends/nemo-rl/lean-kimina/fournode/, stage 2). NOT YET RUN: the stage-2 probe job
-# is its first test, and stage 1 measures the vLLM memory share and the scratch speed it relies on.
+# same 16 GPUs, taking turns, synchronous GRPO (backends/nemo-rl/lean-kimina/fournode/). Validated on 2026-12-02 at
+# 128 x 8 rollouts and 16K tokens: a checkpoint after every step, resume and validation (jobs 4086418, 4086881),
+# about 1,110 s per step.
 #
 # Precision is today's: fp32 master weights and Adam moments, bf16 weights and matmuls in training (no fp8 expert
 # offload: its coarse-grained mode, the one NeMo-RL supports, computes experts in fp8 and its extra pinned fp8 copies
@@ -8,8 +9,9 @@
 #
 # What makes it fit (fournode/stage2/budget.py --pp 4 --option bf16-scratch-mv --stage-layers 12 10 10 10):
 #   GPU   PP4 with at most 10 MoE layers per stage: 47 GB static, 76-90 GB peak on the heaviest stage
-#   host  Adam's m and v in files on scratch (ScratchAdamW, Megatron patch 0007 + NeMo-RL patch 0034): 435 GB on the
-#         heaviest node instead of about 650; each step reads and writes about 440 GB per node on scratch
+#   host  the fp32 master weights and Adam's m and v in files on scratch (ScratchAdamW with SCRATCH_ADAM_MASTER=1:
+#         Megatron patches 0007, 0009-0012, NeMo-RL patches 0034, 0036, 0037): the host keeps a few chunk buffers
+#         per rank; each step reads and writes about 650 GB per node on scratch
 #   net   each PP4 stage is one node, so the expert all-to-all (EP4) stays on NVLink
 # Checkpoints hard-link the moment files into <step>/policy/weights/optimizer-scratch/; a resume needs the same
 # layout (4 nodes, PP4 12/10/10/10, EP4). The 200-step run's checkpoints (8 trainer nodes, dp_reshardable) cannot
@@ -39,7 +41,15 @@ policy:
       # 0.88 ran on dedicated vLLM nodes; colocated, the trainer's CUDA context and NCCL buffers stay. Set from
       # stage 1's sleep/wake measurement.
       gpu_memory_utilization: 0.75
+      env_vars:
+        # Sleep level 2 discards vLLM's weights during training (the refit rewrites them). Level 1 keeps a full fp8
+        # copy per node in pinned host memory (174 GB), which overflows the host at start-up (NeMo-RL patch 0035).
+        NRL_VLLM_SLEEP_LEVEL: "2"
   megatron_cfg:
+    env_vars:
+      # The fp32 master weights live on scratch with m and v (Megatron patch 0009). In host memory, they and the
+      # pinned fp32 gradient copies of every step (~110 GB per node) overflow the Ray head node.
+      SCRATCH_ADAM_MASTER: "1"
     pipeline_model_parallel_size: 4
     expert_model_parallel_size: 4            # 16 GPUs / PP4: one node per stage
     # 42 layers, the first 3 dense: 12 (3 dense + 9 MoE, + embedding) / 10 / 10 / 10 (+ output layer). The 11/11/11/9
