@@ -10,6 +10,7 @@ expert's files. Each active recipe is one file that builds only on NeMo-RL's own
 | Recipe | Model | Used by |
 |---|---|---|
 | `chonk-sftv02.yaml` | Chonk SFT v0.2 (iteration 18,315), async GRPO: 512 x 16, one optimizer step, lr 2e-6 constant, staleness 4, vLLM FP8 | STEM, and the templates of medical, safety, knowledge, translation |
+| `chonk-sftv03.yaml` | Chonk SFT v0.3 (iteration 17,903, SFT at 131,072 tokens): `chonk-sftv02.yaml` with the new checkpoint | STEM dev task `experts/stem/dev/chonk-sftv03-stem.yaml` |
 | `megachonk.yaml` | MegaChonk pretraining checkpoint (iteration 42,000), pretraining format; TP4 x PP8 x EP16 (32 trainer nodes or more), vLLM replicas of 8 nodes, staleness 2 | template: no expert yet; needs a tier with 32+ trainer nodes |
 
 `sft_export` names an SFT checkpoint (relative to $SCRATCH or absolute; a symlink works); run.sh stages it and sets
