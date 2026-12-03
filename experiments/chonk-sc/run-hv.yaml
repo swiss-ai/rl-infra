@@ -1,0 +1,15 @@
+# Run HV (run-agent-v.sh AGENT=hermes): Hermes Agent on the verified tasks. Merged last, after
+# ../harbor-capture-sc/hermes-sc.yaml and run-agent-v.yaml; the counterpart of run-pv.yaml.
+# - Working directory: unset, the task image's WORKDIR (Hermes's cwd is in its system prompt).
+# - Time: Harbor's agent cap is 1800 s; Hermes is ended at 1740 s so its exit status and logs are recorded and the
+#   verifier runs. HERMES_TIMEOUT_SEC overrides; at long context (CTX > 24576) run-agent-v.sh sets it to
+#   AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
+# - Install (hermes-sc.yaml): the bundle fetch-hermes.sh builds into HERMES_DIR, uploaded into every sandbox.
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_kwargs:
+            hermes_workdir: null
+            hermes_timeout_sec: ${oc.decode:${oc.env:HERMES_TIMEOUT_SEC,1740}}
