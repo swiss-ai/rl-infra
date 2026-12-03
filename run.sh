@@ -27,8 +27,10 @@
 #              CP (context / tokens_per_gpu, rounded up to a power of 2), packing (= context), KCP above CP 4
 #              and the memory fraction
 #   size:      nodes: a tier of the recipe's base layout (`nodes:` in the recipe; Chonk 8 trainer x 8 vLLM):
-#              lite (base trainer, half the vLLM), cheap (the base), expensive (twice the base), ultra
-#              (expensive with twice the vLLM); or explicit counts, <trainer>+<vLLM> (e.g. 16+32)
+#              lite (base trainer, half the vLLM; with a single vLLM node, one node with its GPUs split in half),
+#              cheap (the base), expensive (twice the base), ultra (expensive with twice the vLLM); or explicit
+#              counts, <trainer>+<vLLM> (e.g. 16+32); or one node with its GPUs split, <trainer GPUs>g+<vLLM GPUs>g
+#              (e.g. 2g+2g)
 #   job_time:  Slurm time limit; a checkpointing run saves and stops 30 minutes before it
 #   pydeps:    a list of extra Python packages for the job (pip requirement strings), installed in an overlay
 #              of their own (backends/nemo-rl/job/pydeps.sh)
@@ -154,8 +156,28 @@ if [[ -n "$(yq r "${TMP}/merged.yaml" env.llm_judge 2>/dev/null)" ]]; then
     [[ " ${SERVERS[*]-} " == *" ${want} "* ]] \
         || { echo "ERROR: env.llm_judge.judge_pool is '${want}', not one of the run's judge servers (${SERVERS[*]-none})" >&2; exit 1; }
 fi
+TRAIN_GPUS=""; GEN_GPUS=""
 if [[ -n "${SIZE}" ]]; then
-    if [[ "${SIZE}" =~ ^([0-9]+)\+([0-9]+)$ ]]; then
+    # lite on a base layout with a single vLLM node (MiniChonk 1 x 1): half of it is less than a node, so lite is one
+    # node with its GPUs split in half.
+    LAYOUT="${SIZE}"; BI="$(cfg nodes.inference)"
+    if [[ "${SIZE}" == lite && "${BI}" =~ ^[0-9]+$ ]] && (( BI < 2 )); then
+        LAYOUT="$(( GPUS_PER_NODE / 2 ))g+$(( GPUS_PER_NODE / 2 ))g"
+    fi
+    if [[ "${LAYOUT}" =~ ^([0-9]+)g\+([0-9]+)g$ ]]; then
+        # One node, its GPUs split between the trainer and vLLM (NeMo-RL's single-node layout for inference that is
+        # not colocated: both run at the same time, so async GRPO works), e.g. 2g+2g.
+        TRAIN_GPUS="${BASH_REMATCH[1]}"; GEN_GPUS="${BASH_REMATCH[2]}"
+        (( TRAIN_GPUS > 0 && GEN_GPUS > 0 && TRAIN_GPUS + GEN_GPUS == GPUS_PER_NODE )) \
+            || { echo "ERROR: size ${SIZE}: trainer and vLLM GPUs must be at least 1 each and add up to the node's ${GPUS_PER_NODE}" >&2; exit 1; }
+        (( JUDGE == 0 )) || { echo "ERROR: size ${SIZE} is one node; judge servers need nodes of their own" >&2; exit 1; }
+        TRAIN=1; GEN=0
+        # The trainer's experts go over its own GPUs at most (a recipe's EP is set for whole nodes).
+        EP="$(cfg policy.megatron_cfg.expert_model_parallel_size)"
+        if [[ "${EP}" =~ ^[0-9]+$ ]] && (( EP > TRAIN_GPUS )); then
+            OVR+=(policy.megatron_cfg.expert_model_parallel_size="${TRAIN_GPUS}")
+        fi
+    elif [[ "${LAYOUT}" =~ ^([0-9]+)\+([0-9]+)$ ]]; then
         TRAIN="${BASH_REMATCH[1]}"; GEN="${BASH_REMATCH[2]}"
     else
         BT="$(cfg nodes.trainer)"; BI="$(cfg nodes.inference)"
@@ -172,7 +194,12 @@ if [[ -n "${SIZE}" ]]; then
         esac
     fi
     NODES=$(( TRAIN + GEN + JUDGE ))
-    OVR+=(cluster.num_nodes="${NODES}" policy.generation.colocated.resources.num_nodes="${GEN}")
+    if [[ -n "${TRAIN_GPUS}" ]]; then
+        OVR+=(cluster.num_nodes=1 policy.generation.colocated.resources.num_nodes=null
+              policy.generation.colocated.resources.gpus_per_node="${GEN_GPUS}")
+    else
+        OVR+=(cluster.num_nodes="${NODES}" policy.generation.colocated.resources.num_nodes="${GEN}")
+    fi
 else
     NODES="$(cfg cluster.num_nodes)"
     GEN=0; [[ "$(cfg policy.generation.colocated.enabled)" == false ]] && GEN="$(cfg policy.generation.colocated.resources.num_nodes)"
@@ -193,7 +220,7 @@ if [[ -n "${CONTEXT}" ]]; then
     [[ -n "${TPG}" ]] || { echo "ERROR: context: needs context_parallel.tokens_per_gpu in the recipe" >&2; exit 1; }
     CP=1; while (( CP * TPG < CONTEXT )); do CP=$(( CP * 2 )); done
     PACK="${CONTEXT}"; MEMFRAC="$(cfg context_parallel.memory_fraction)"
-    PP="$(cfg policy.megatron_cfg.pipeline_model_parallel_size)"; RANKS=$(( TRAIN * GPUS_PER_NODE / ${PP:-1} ))
+    PP="$(cfg policy.megatron_cfg.pipeline_model_parallel_size)"; RANKS=$(( ${TRAIN_GPUS:-$(( TRAIN * GPUS_PER_NODE ))} / ${PP:-1} ))
     (( RANKS % CP == 0 )) || { echo "ERROR: CP ${CP} (context ${CONTEXT}) does not divide the ${RANKS} trainer ranks of a pipeline stage" >&2; exit 1; }
     # Every packed sequence is padded to a multiple of 2 x CP, times TP with sequence parallelism (NeMo-RL's check).
     PAD=$(( CP > 1 ? 2 * CP : 2 )); TP="$(cfg policy.megatron_cfg.tensor_model_parallel_size)"
@@ -290,7 +317,11 @@ fi
 
 echo "Task:    ${TASK}"
 echo "Recipe:  ${R}"
-echo "Nodes:   ${NODES} = ${TRAIN} trainer + ${GEN} vLLM + ${JUDGE} judge${SIZE:+ (tier ${SIZE})}"
+if [[ -n "${TRAIN_GPUS}" ]]; then
+    echo "Nodes:   1 = ${TRAIN_GPUS} trainer GPUs + ${GEN_GPUS} vLLM GPUs (size ${SIZE})"
+else
+    echo "Nodes:   ${NODES} = ${TRAIN} trainer + ${GEN} vLLM + ${JUDGE} judge${SIZE:+ (tier ${SIZE})}"
+fi
 [[ -n "${CONTEXT}" ]] && echo "Context: ${CONTEXT} tokens: CP ${CP} ($( (( CP > 4 )) && echo kcp || echo head)), packing ${PACK}, memory fraction ${MEMFRAC:-not set}"
 echo "Run:     ${RUN} ($([[ "${DEBUG}" == 1 ]] && echo debug || echo full) run, time limit ${JOB_TIME})"
 echo "Config:  ${CFG}"
