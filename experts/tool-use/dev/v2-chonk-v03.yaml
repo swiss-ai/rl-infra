@@ -1,0 +1,31 @@
+# Tool use v2 on Chonk SFT v0.3 at 64K context: 128 x 8 = 1,024 rollouts per step on the cleaned 7-gym mix
+# (tool_use/v3), with uniform turn-efficiency shaping, 25% parallel output shuffling, ToolGrow-KB, and EnvScaler.
+# Inherits node tier, checkpoints, validation schedule, and one-epoch stopping from ../base.yaml and experts/main.yaml.
+#   DRY_RUN=1 bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
+#   DEBUG=1 bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
+#   HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#     bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
+defaults:
+  - ../base.yaml
+  - /capstor/store/cscs/swissai/infra01/datasets/tool_use_rl_apertus_v2/mixes/tool_use/v3/task.yaml
+
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903
+context: 65536
+
+grpo:
+  num_prompts_per_step: 128
+  val_period: 40  # steps 0, 40, 80, 120 (saves ~3h vs val_period 20 while keeping 20-step checkpoints)
+  async_grpo:
+    max_trajectory_age_steps: 2
+
+policy:
+  train_global_batch_size: 1024  # 128 x 8: one optimizer step per GRPO step
+  megatron_cfg:
+    optimizer:
+      weight_decay: 0.0  # Chonk was pretrained and SFT-trained with Muon (recipes/README.md)
+
+checkpointing:
+  load_replay_buffer: false
+
+env:
+  train_off_head: true  # keep trainer off the Ray head node at 64K to avoid host OOM (patch 0042)
