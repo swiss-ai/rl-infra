@@ -18,3 +18,4 @@ policy:
 env:
   # The base task replaces the env section (_override_), so the recipe's env.train_off_head is set again here.
   train_off_head: true
+  train_cpus_per_gpu: 72

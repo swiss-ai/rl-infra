@@ -226,3 +226,6 @@ env:
   # cluster, and the environment actors the driver creates (ScienceWorld coordinator 35 GB, math, Reasoning Gym,
   # Enigmata, judge env) land there with it instead of next to a trainer process on a full CPU socket.
   train_off_head: true
+  # Trainer bundles reserve all CPUs of their node (4 GPUs x 72 = 288; NeMo-RL patch 0071), so environment actors
+  # and their workers, which ask for one CPU, go to the inference and judge nodes.
+  train_cpus_per_gpu: 72

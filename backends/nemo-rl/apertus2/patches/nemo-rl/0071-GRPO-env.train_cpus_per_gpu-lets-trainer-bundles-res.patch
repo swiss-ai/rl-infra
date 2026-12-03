@@ -1,0 +1,74 @@
+From 723af704c7705b848f718cac46026e604c47025a Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Thu, 3 Dec 2026 18:47:57 +0100
+Subject: [PATCH] GRPO: env.train_cpus_per_gpu lets trainer bundles reserve the
+ node CPUs, keeping environment actors off trainer nodes
+
+---
+ nemo_rl/algorithms/grpo.py             | 5 +++++
+ nemo_rl/distributed/virtual_cluster.py | 9 +++++++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 3327f1b25..eff471b93 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -1186,6 +1186,11 @@ def setup(
+             port_range_high=cluster_config.get("master_port_range_high"),
+             segment_size=segment_size,
+             node_resource_constraints=node_resource_constraints,
++            # env.train_cpus_per_gpu: each trainer bundle reserves that many CPUs. With all of a node's CPUs
++            # reserved (e.g. 72 on a 4-GPU, 288-CPU GH200 node), environment actors and their workers, which ask
++            # for one CPU and give no placement, go to the inference and judge nodes instead of taking host
++            # memory next to the trainer's CPU-offloaded optimizer state.
++            num_cpus_per_bundle=env_configs.get("train_cpus_per_gpu"),
+         )
+         # When domain constraints are set, eagerly create placement groups
+         # so training claims the constrained nodes before inference can grab them.
+diff --git a/nemo_rl/distributed/virtual_cluster.py b/nemo_rl/distributed/virtual_cluster.py
+index 539d5414f..df83044b5 100644
+--- a/nemo_rl/distributed/virtual_cluster.py
++++ b/nemo_rl/distributed/virtual_cluster.py
+@@ -934,9 +934,13 @@ class RayVirtualCluster:
+         port_range_high: Optional[int] = None,
+         segment_size: int | None = None,
+         node_resource_constraints: list[dict[str, float]] | None = None,
++        num_cpus_per_bundle: int | None = None,
+     ):
+         """Initialize a virtual cluster using Ray placement groups.
+ 
++        num_cpus_per_bundle: CPUs each bundle reserves (default max_colocated_worker_groups). Reserving all of a
++        node's CPUs keeps actors that ask for a CPU and no placement (environments, their workers) off the node.
++
+         Args:
+             bundle_ct_per_node_list: List specifying GPU bundles per node
+                                     (e.g., [2,2] creates 2 nodes with 2 GPU bundles each)
+@@ -976,6 +980,7 @@ class RayVirtualCluster:
+                 "num_gpus_per_node must be greater than 0 if using GPUs"
+             )
+         self.max_colocated_worker_groups = max_colocated_worker_groups
++        self.num_cpus_per_bundle = num_cpus_per_bundle or max_colocated_worker_groups
+         self.name = name
+         self.placement_group_strategy = placement_group_strategy
+         self.port_range_low = (
+@@ -1050,7 +1055,7 @@ class RayVirtualCluster:
+             sum(self._bundle_ct_per_node_list) if self.use_gpus else 0
+         )
+         total_requested_cpus = (
+-            sum(self._bundle_ct_per_node_list) * self.max_colocated_worker_groups
++            sum(self._bundle_ct_per_node_list) * self.num_cpus_per_bundle
+         )
+ 
+         # Validate resources
+@@ -1064,7 +1069,7 @@ class RayVirtualCluster:
+                 f"Not enough CPUs available. Requested {total_requested_cpus} CPUs, but only {total_available_cpus} are available in the cluster."
+             )
+ 
+-        num_cpus_per_bundle = self.max_colocated_worker_groups
++        num_cpus_per_bundle = self.num_cpus_per_bundle
+         # num_gpus_per_bundle == 1 indicates that there is 1 GPU per process
+         num_gpus_per_bundle = 1 if self.use_gpus else 0
+ 
+-- 
+2.43.0
+
