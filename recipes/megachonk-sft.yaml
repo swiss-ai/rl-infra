@@ -220,3 +220,9 @@ loss_fn:
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: tis
   truncated_importance_sampling_ratio: 2.0
+
+env:
+  # Trainer off the Ray head node (NeMo-RL patch 0042): the head node, where the driver runs, goes to the inference
+  # cluster, and the environment actors the driver creates (ScienceWorld coordinator 35 GB, math, Reasoning Gym,
+  # Enigmata, judge env) land there with it instead of next to a trainer process on a full CPU socket.
+  train_off_head: true
