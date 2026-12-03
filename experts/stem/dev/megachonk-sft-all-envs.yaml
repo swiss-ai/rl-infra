@@ -2,7 +2,7 @@
 # short debug runs (3 steps). 64 prompts per step: 12 each from DAPO-Math, NuminaMath, multiple choice and openqa
 # (LLM judge), 4 each from Reasoning Gym, Enigmata, ScienceWorld (multi-turn, act tool) and chemistry. Everything else
 # (datasets, environments, judge server, frames, thinking high) is base.yaml's.
-#   SIZE=32+4 DEBUG=1 bash run.sh experts/stem/dev/megachonk-sft-all-envs.yaml policy.generation.max_new_tokens=8192
+#   SIZE=32+4 DEBUG=1 bash run.sh experts/stem/dev/megachonk-sft-all-envs.yaml
 # 32 trainer nodes + one 4-node vLLM replica + the judge node = 37 nodes.
 defaults: ../base.yaml
 recipe: recipes/megachonk-sft.yaml
