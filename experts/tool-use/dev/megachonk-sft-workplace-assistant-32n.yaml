@@ -15,3 +15,6 @@ policy:
       # ~61 GB + ~10-13 GB of gathered weights (job 4093557: OOM at the cap); the recipe empties the cache after the
       # optimizer step (empty_unused_memory_level 2), which leaves NCCL its room, as in the STEM task.
       NRL_CUDA_MEMORY_FRACTION: ""
+env:
+  # The base task replaces the env section (_override_), so the recipe's env.train_off_head is set again here.
+  train_off_head: true
