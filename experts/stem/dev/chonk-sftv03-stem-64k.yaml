@@ -1,0 +1,17 @@
+# STEM expert on Chonk SFT v0.3 at 64K (prompt + answer): the run of chonk-sftv03-stem.yaml (base.yaml's eight
+# environments, thinking high, 135 steps, validation every 20 steps) with CP 8 over KCP on 16 trainer nodes,
+# 32 vLLM nodes and 1 judge node. Checkpoints: weights only every 30 steps and at the end, the last 2 kept.
+#   RUN=sftv03-stem-64k-49n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#   bash run.sh experts/stem/dev/chonk-sftv03-stem-64k.yaml
+# The hang watchdog's limits are raised as docs/long-context.md gives them from 64K on (an answer can take close to
+# an hour): 4 h without driver output, 6 h during a validation.
+defaults: ../base.yaml
+recipe: recipes/chonk-sftv03.yaml
+size: ultra
+job_time: "3-00:00:00"
+context: 65536
+
+checkpointing:
+  save_period: 30
+  keep_top_k: 2
