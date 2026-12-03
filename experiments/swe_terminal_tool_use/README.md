@@ -100,8 +100,24 @@ WANDB_PROJECT=grpo-dev WANDB_ENTITY=apertus \
 bash run.sh envs/harbor-verified-sft.yaml harbor_data_dir=$DATA
 ```
 
-For the 128K variant, swap the task file for `envs/harbor-verified-sft-128K-context.yaml`; it asks for
-32 nodes rather than 12, so give it a correspondingly longer `JOB_TIME`.
+**The 128K variant cannot be launched through `run.sh` directly.** Use the wrapper beside this README:
+
+```bash
+RUN=<name> JOB_TIME=02:00:00 THINKING=low \
+bash experiments/swe_terminal_tool_use/launch-128k-kcp.sh
+```
+
+It supplies the KCP environment (`MEGATRON_DIR` on the `rl-kcp` Megatron checkout, a `PIN_FILE` at that
+commit, and a `CONTAINER_SPEC` with `fla-0.5.2` ahead of the image's copy) that
+`policy.megatron_cfg.model_overrides.linear_attention_cp_impl: kcp` needs; bare `run.sh` loads the stock
+Megatron-Bridge and dies ~7 min in with `linear_attention_cp_impl does not match a configurable field on
+... Apertus2ModelProvider` (job 4093037). `THINKING` takes `low`, `medium` or `high`; `DRY_RUN=1` prints
+the job without submitting. It asks for 32 nodes rather than 12.
+
+**Caveat, both variants:** `~/.edf/<EDF>.toml` is a single shared file that `setup.sh` rewrites on every
+launch, so the last setup wins — preparing a 16K run replaces the KCP `PYTHONPATH` with the stock one and
+vice versa. A running job keeps the EDF it launched with, so only the next job is affected; re-run the
+wrapper before relaunching at 128K if a 16K run was set up in between.
 
 `DRY_RUN=1` shows the job without submitting it. On success, `run.sh` prints the job ID and the paths
 of the training log, the metrics and the final weights. Any other setting can be overridden the same
