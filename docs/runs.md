@@ -798,3 +798,44 @@ Job 1280697 (`chem-rdkit-sft.yaml` as committed): 14 nodes, 8 trainer + 6 vLLM.
 python3.12 experts/stem/scripts/prepare_chem_rdkit.py /scratch/hanint09/chem/data/faithful-qwen-v1/rows $SCRATCH/chem-rdkit/native --val-rows 512
 RUN=chem-rdkit-run4s100-dapo-dynsamp JOB_TIME=10:00:00 bash run.sh experts/stem/dev/chem-rdkit-sft.yaml
 ```
+
+## MiniChonk after SFT, STEM (six single-turn environments), async GRPO
+
+MiniChonk (the 5B KDA MoE) after SFT (chonk-sft-v0.2 mix with the v0.3 hyperparameters, iteration 4,440) on
+`recipes/minichonk.yaml`, tier cheap: one trainer node (Megatron EP4, Adam on the GPU) and one vLLM node (4 BF16
+replicas), staleness 2, 128 prompts x 16 per step, context 16K. Task `experts/stem/dev/minichonk.yaml`: base.yaml
+without openqa (its judge needs nodes of its own) and ScienceWorld (the native full-batch barrier makes its episodes
+set the step time). Seed 42 in both runs. The 30-step runs and the one-node run used an earlier base of this repository
+(restructure-megachonk-rl, 905c07c: the same pinned commits, environment patches numbered 0052-0061), the same
+settings under the names `recipes/kda5b-sft.yaml` and `experts/stem/dev/kda5b-sft-async*.yaml`, and the export on
+scratch. On restructure, a 2-step smoke test of tiers cheap and lite (16 prompts, answers capped at 2,048 tokens,
+the export on capstor) passed: jobs 4094806 (cheap, EP4) and 4094809 (lite, EP2 set by run.sh), 10-11 min each,
+generation KL error 0.0015-0.0018.
+
+Job 4085989, 2 nodes, lr 2e-6 (3 h 55 with 4 validations):
+
+```bash
+RUN=minichonk-stem-lr2.0e-6 PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 bash run.sh experts/stem/dev/minichonk.yaml \
+    policy.megatron_cfg.optimizer.lr=2.0e-6
+```
+
+Job 4085993, 2 nodes, lr 5e-6 (2 h 51 with 4 validations):
+
+```bash
+RUN=minichonk-stem-lr5.0e-6 PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 bash run.sh experts/stem/dev/minichonk.yaml \
+    policy.megatron_cfg.optimizer.lr=5.0e-6
+```
+
+- **Validation accuracy** (AIME 2024 x32, GPQA-Diamond x8, chemistry; steps 0, 10, 20, 30):
+  - lr 2e-6: 0.106, 0.132, 0.157, 0.167 (GPQA 0.172 to 0.272, chemistry 0.077 to 0.134);
+  - lr 5e-6: 0.102, 0.175, 0.174, 0.171 (GPQA 0.169 to 0.273, chemistry 0.061 to 0.171).
+- **What changed**: answers that end inside 16K. Truncated rollouts per step (of 2,048) fell from 857 to 167 (2e-6) and
+  from 870 to 1 (5e-6); mean length from 11.3K to 6.6K and from 11.4K to 2.6K tokens. Training reward stayed at
+  0.08-0.14 in both runs. AIME stays at 0.002-0.007.
+- **Speed**: generation-bound; trainer 35-95 s per step, steps 60-650 s; generation KL error 0.0015-0.0024.
+
+Job 4085998, tier lite (one node: trainer 2 GPUs, vLLM 2), 3 debug steps, 365-932 s per step:
+
+```bash
+SIZE=lite PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 DEBUG=1 bash run.sh experts/stem/dev/minichonk.yaml
+```
