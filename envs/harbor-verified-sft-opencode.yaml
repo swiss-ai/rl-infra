@@ -49,13 +49,13 @@ data_plane:
 
 async_rl:
   sampler:
-    name: in_order
-    # 0 = synchronous (all rollouts in the step finish before training).
-    max_lookahead_versions: 0
+    name: ready_first
+    # Async lookahead window (in dispatch batches); ready_first never discards stragglers.
+    max_staleness_versions: 4
   recompute_kv_cache_after_weight_updates: true
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: ${grpo.num_prompts_per_step}
-  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step},5}
   rollout_failure:
     max_infra_attempts_per_prompt: 2
     max_data_attempts_per_prompt: 2
