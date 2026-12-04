@@ -105,7 +105,7 @@ index 00000000..563e5575
 +
 +# Keep CODEX_HOME outside /tmp (Codex refuses to create helper PATH aliases under /tmp) and inside
 +# /logs/agent so it is writable by any task image user and collected with trial logs.
-+CODEX_HOME = "/logs/agent/codex-home"
++CODEX_HOME = "/installed-agent/codex-home"
 +LOG_FILE = "/logs/agent/codex.txt"
 +TIMEOUT_KILL_AFTER_SEC = 10
 +# High auto-compact threshold to disable automatic mid-rollout compaction under token capture.

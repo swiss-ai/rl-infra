@@ -158,6 +158,7 @@ env:
         vllm_model:
           # Codex sends role: "developer" messages; map to "system" for Apertus 2 chat template.
           replace_developer_role_with_system: true
+          ignore_unsupported_responses_fields: true
           uses_interleaved_reasoning: false
           # REQUIRED: Codex sends no temperature/top_p for custom providers; NeMo-RL asserts train profile.
           sampling_overrides:

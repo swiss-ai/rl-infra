@@ -1,0 +1,37 @@
+--- a/responses_api_models/vllm_model/app.py
++++ b/responses_api_models/vllm_model/app.py
+@@ -188,6 +188,9 @@
+     # ``uses_reasoning_parser``.
+     preserve_reasoning_in_assistant_content: bool = False
+     replace_developer_role_with_system: bool = False
++    # Strip Responses-only request fields (include, reasoning.summary/context/generate_summary)
++    # that harnesses like Codex CLI always send and that have no Chat Completions equivalent.
++    ignore_unsupported_responses_fields: bool = False
+ 
+     # Whether or not the model can generate a reasoning output, and called again to produce additional reasoning output.
+     sequential_reasoning_allowed: bool = True
+@@ -427,8 +430,23 @@
+         if self.config.is_responses_native:
+             return await self._responses_native(request, body)
+ 
++        converter_body = body
++        if self.config.ignore_unsupported_responses_fields:
++            updates: Dict[str, Any] = {}
++            if body.include is not None:
++                updates["include"] = None
++            if body.reasoning is not None:
++                effort = (
++                    body.reasoning.get("effort")
++                    if isinstance(body.reasoning, dict)
++                    else getattr(body.reasoning, "effort", None)
++                )
++                updates["reasoning"] = {"effort": effort} if effort is not None else None
++            if updates:
++                converter_body = body.model_copy(update=updates)
++
+         # Response Create Params -> Chat Completion Create Params
+-        chat_completion_create_params = self._converter.responses_to_chat_completion_create_params(body)
++        chat_completion_create_params = self._converter.responses_to_chat_completion_create_params(converter_body)
+         body.model = self.config.model
+ 
+         # Chat Completion Create Params -> Chat Completion
