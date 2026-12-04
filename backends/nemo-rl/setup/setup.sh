@@ -90,10 +90,19 @@ checkout_at "${BRIDGE_URL}" "${BRIDGE_DIR}" "${BRIDGE_COMMIT}" "${BRIDGE_REF}"
 if [[ -n "${PYDEPS_APERTUS2:-}" ]]; then
     checkout_at "${APERTUS_COMMON_URL}" "${PYDEPS_APERTUS2}" "${APERTUS_COMMON_COMMIT}" "${APERTUS_COMMON_REF}"
 fi
+# A patch applied here is recorded in the clone's git folder (rl-infra-applied, one patch hash per line) and skipped
+# afterwards. A later patch may change lines an earlier one touched (0009-0012 and 0003-0004 in hybrid_optimizer.py),
+# and then the earlier one no longer reverses cleanly; the reverse check only decides for patches applied before the
+# record existed.
+ledger="$(git -C "${MEGATRON_DIR}" rev-parse --absolute-git-dir)/rl-infra-applied"
 for p in "${BACKEND_DIR}"/patches/megatron/*.patch; do
-    if git -C "${MEGATRON_DIR}" apply --reverse --check "${p}" 2>/dev/null; then continue; fi
-    git -C "${MEGATRON_DIR}" apply "${p}"
-    echo "== Megatron-LM: applied $(basename "${p}")"
+    h="$(git hash-object "${p}")"
+    grep -qxF "${h}" "${ledger}" 2>/dev/null && continue
+    if ! git -C "${MEGATRON_DIR}" apply --reverse --check "${p}" 2>/dev/null; then
+        git -C "${MEGATRON_DIR}" apply "${p}"
+        echo "== Megatron-LM: applied $(basename "${p}")"
+    fi
+    echo "${h}" >> "${ledger}"
 done
 # vLLM runner with swiss-ai/vllm#24, mounted over the image's copy (see the pin).
 if [[ "$(git hash-object "${VLLM_RUNNER}" 2>/dev/null)" != "${VLLM_RUNNER_BLOB}" ]]; then
