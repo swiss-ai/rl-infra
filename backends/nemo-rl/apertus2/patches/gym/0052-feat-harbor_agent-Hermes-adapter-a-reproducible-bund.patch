@@ -1,4 +1,4 @@
-From 656e046dd7ecf9ee4abdd440cc3dba3ccba844c5 Mon Sep 17 00:00:00 2001
+From 9c317376f4269b37528dbd2d6aa8021c33804f37 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 2 Dec 2026 11:56:20 +0000
 Subject: [PATCH] feat(harbor_agent): Hermes adapter, a reproducible bundle
@@ -17,17 +17,30 @@ against the Gym model server, like PiNemoGym:
 - check_model_credentials: overridden to a no-op — the model endpoint is the Gym server through the
   sandbox tunnel and needs no OpenAI-style credential; Harbor's resolution for the hermes agent type
   failed job 1082473 at Job.create (MissingModelCredentialError: "no model API key selected").
+
+- gym_capture_hook (hermes_pod/): kept served history for token capture — upstream Gym PR #7231
+  ported to the v0.23.6 runtime. The hook (installed by the install script into the unpacked
+  bundle's site-packages with a .pth sorting after hermes-agent.pth, auto-loading at every hermes
+  start) stores the served content/reasoning fields on each assistant row (ReasoningParamsMixin
+  ._build_assistant_message, the outer row builder after Hermes's own stamping) and restores them
+  for earlier turns in the request copy only (chat_completion_helpers._build_api_kwargs_for_mode,
+  every request including the summary), and keeps the served tool call ids (normalize_provider_
+  tool_call_ids patched to an identity in the three modules that reference it). Job 1082664
+  rejected 10 of 32 rollouts as unresolved_parent because Hermes's rewrites broke the capture
+  lineage. Tests: 50 passed, 1 skipped.
 ---
  responses_api_agents/harbor_agent/README.md   |  56 +-
  responses_api_agents/harbor_agent/app.py      |  13 +-
- .../custom_agents/hermes_nemo_gym.py          | 371 ++++++++++++
- .../hermes_pod/install-hermes.sh.j2           |  42 ++
- .../custom_agents/test_hermes_nemo_gym.py     | 561 ++++++++++++++++++
+ .../custom_agents/hermes_nemo_gym.py          | 378 +++++++++++
+ .../hermes_pod/gym_capture_hook.py            | 113 ++++
+ .../hermes_pod/install-hermes.sh.j2           |  52 ++
+ .../custom_agents/test_hermes_nemo_gym.py     | 603 ++++++++++++++++++
  .../harbor_agent/failure_classes.py           |  42 ++
  .../harbor_agent/tests/test_app.py            |  28 +-
- .../tests/test_failure_classes.py             | 132 +++++
- 8 files changed, 1237 insertions(+), 8 deletions(-)
+ .../tests/test_failure_classes.py             | 132 ++++
+ 9 files changed, 1409 insertions(+), 8 deletions(-)
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 
@@ -172,10 +185,10 @@ index f2aaa470e..c270a6fd8 100644
                      return (
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
 new file mode 100644
-index 000000000..3f5af9ecb
+index 000000000..9032e77a9
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,378 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -269,6 +282,10 @@ index 000000000..3f5af9ecb
 +DEFAULT_VERSION = "0.23.6"
 +ASSET_TEMPLATE = "hermes-agent-{version}-linux-x64.tar.gz"
 +INSTALL_TEMPLATE = Path(__file__).parent / "hermes_pod" / "install-hermes.sh.j2"
++# kept served history for token capture (ported from upstream Gym PR #7231): uploaded next to the
++# bundle and installed by the install script into the unpacked bundle's site-packages with a .pth
++HOOK_MODULE = Path(__file__).parent / "hermes_pod" / "gym_capture_hook.py"
++HOOK_POD_ARCHIVE = "/installed-agent/gym_capture_hook.py"
 +INSTALL_DIR = "/opt/hermes-nemo-gym"
 +HERMES_BIN = f"{INSTALL_DIR}/bin/hermes"
 +# where the adapter uploads the bundle (the install script removes it)
@@ -385,6 +402,7 @@ index 000000000..3f5af9ecb
 +            "version": shlex.quote(self._version),
 +            "install_dir": shlex.quote(INSTALL_DIR),
 +            "archive": shlex.quote(POD_ARCHIVE),
++            "hook": shlex.quote(HOOK_POD_ARCHIVE),
 +        }
 +
 +    async def install(self, environment: BaseEnvironment) -> None:
@@ -392,6 +410,8 @@ index 000000000..3f5af9ecb
 +            await check_mounted_binary(self, environment, "hermes", self._hermes_bin)
 +            return
 +        await environment.upload_file(source_path=self._archive, target_path=POD_ARCHIVE)
++        # the capture hook rides along (installed into the unpacked bundle by the script below)
++        await environment.upload_file(source_path=HOOK_MODULE, target_path=HOOK_POD_ARCHIVE)
 +        # as root: it writes to INSTALL_DIR
 +        await install_from_template(self, environment, INSTALL_TEMPLATE, self.install_variables())
 +
@@ -547,16 +567,136 @@ index 000000000..3f5af9ecb
 +        # Harbor's Hermes converts its session export into an ATIF trajectory.json, which harbor_agent would turn
 +        # into output items; as for PiNemoGym, the model server's capture holds the rollout instead.
 +        pass
+diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
+new file mode 100644
+index 000000000..e797e9f3c
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
+@@ -0,0 +1,113 @@
++"""Kept served history for token capture.
++
++Hermes (v0.23.6) rewrites the history it stores and re-sends: it removes thinking blocks,
++strips the whitespace around the text, and renames the model server's ``chatcmpl-tool-*``
++tool call ids in a turn with two or more calls. The Gym model server's token capture matches
++each request against the served history, so every Hermes call after the first fails capture
++(``rollout_failed:unresolved_parent``; job 1082664: 10 of 32 rollouts rejected).
++
++This module keeps the served content and reasoning fields on each assistant row and restores
++them for earlier turns in the request copy only, after Hermes's last rewrite; it keeps the
++served tool call ids. Hermes's stored history and its result keep Hermes's own text.
++
++Ported from NVIDIA-NeMo/Gym PR #7231 (``yifuw/hermes-capture-keep-history``), adapted to the
++v0.23.6 runtime: the storage hook wraps ``ReasoningParamsMixin._build_assistant_message``
++(the outer row builder, after Hermes's own stamping — the row goes through
++``stamp_reasoning_tokens`` and ``withhold_held_row`` first, so the key is added last), the
++restoration hook wraps ``chat_completion_helpers._build_api_kwargs_for_mode`` (every request,
++the summary included, is built through here), and the tool call ids are kept by patching
++``normalize_provider_tool_call_ids`` in the three modules that reference it. The request
++assembly's message sanitizer (``_sanitize_messages``) fixes string values in place but never
++drops or rebuilds keys, so the key survives to the request builder.
++
++Installed by HermesNemoGym's install script into the unpacked bundle's site-packages with a
++``.pth`` that sorts after ``hermes-agent.pth`` (the agent package must be importable),
++auto-loading at every hermes start.
++"""
++
++_SERVED_MESSAGE_KEY = "gym_served_message"
++_SERVED_REASONING_FIELDS = ("reasoning_content", "reasoning")
++
++
++def _served_message(raw) -> dict:
++    """The content and reasoning fields of one served Chat Completions message, as the model
++    server sent them."""
++    extra = getattr(raw, "model_extra", None) or {}
++    served = {"content": getattr(raw, "content", None)}
++    for key in _SERVED_REASONING_FIELDS:
++        value = getattr(raw, key, None)
++        if value is None:
++            value = extra.get(key)
++        if value is not None:
++            served[key] = value
++    return served
++
++
++def _send_served_messages(api_messages: list) -> None:
++    """Send each earlier assistant turn back as it was served, in this request only.
++
++    Hermes's stored history and its result keep Hermes's own text. Tool calls are left as
++    Hermes sends them (the id patch below keeps the served ids already).
++    """
++    for index, message in enumerate(api_messages):
++        if not isinstance(message, dict) or _SERVED_MESSAGE_KEY not in message:
++            continue
++        message = {**message}
++        served = message.pop(_SERVED_MESSAGE_KEY)
++        if isinstance(served, dict) and message.get("role") == "assistant":
++            # Capture reads a null and an empty content the same way; a string is valid
++            # without tool calls too.
++            message["content"] = served.get("content") or ""
++            for key in _SERVED_REASONING_FIELDS:
++                if key in served:
++                    message[key] = served[key]
++                else:
++                    message.pop(key, None)
++        api_messages[index] = message
++
++
++def _keep_served_tool_call_ids(tool_calls: list) -> list:
++    return tool_calls
++
++
++def _install() -> None:
++    from agent import (
++        chat_completion_helpers,
++        message_sanitization,
++        turn_tool_round,
++        turn_tool_validation,
++    )
++    from agent.reasoning_params import ReasoningParamsMixin
++
++    # Storage: the served fields on every assistant row, added last so they survive Hermes's
++    # own stamping of the row.
++    _original_build_assistant_message = ReasoningParamsMixin._build_assistant_message
++
++    def _build_assistant_message(self, assistant_message, finish_reason):
++        row = _original_build_assistant_message(self, assistant_message, finish_reason)
++        row[_SERVED_MESSAGE_KEY] = _served_message(assistant_message)
++        return row
++
++    ReasoningParamsMixin._build_assistant_message = _build_assistant_message
++
++    # Restoration: for earlier turns in the request copy only, after Hermes's last rewrite
++    # (every request, the summary included, is built through here).
++    _original_build_api_kwargs_for_mode = chat_completion_helpers._build_api_kwargs_for_mode
++
++    def _build_api_kwargs_for_mode(agent, api_messages, tools_for_api=None):
++        _send_served_messages(api_messages)
++        return _original_build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
++
++    chat_completion_helpers._build_api_kwargs_for_mode = _build_api_kwargs_for_mode
++
++    # Keep the tool call ids the model server served: Hermes renames chatcmpl-tool-* to a
++    # digest in a turn with two or more calls, and the capture matches the served ids.
++    for module in (message_sanitization, turn_tool_round, turn_tool_validation):
++        if hasattr(module, "normalize_provider_tool_call_ids"):
++            module.normalize_provider_tool_call_ids = _keep_served_tool_call_ids
++
++
++try:
++    _install()
++except ImportError:  # not running inside the Hermes runtime (the agent package is absent)
++    pass
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
 new file mode 100644
-index 000000000..39aca5bdc
+index 000000000..dd36c899c
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,52 @@
 +#!/bin/bash
 +# Installs the Hermes Agent bundle (rl-infra fetch-hermes.sh: CPython, Hermes's locked dependencies, its source
-+# tree with an install stamp, ripgrep, bin/hermes) from the archive HermesNemoGym uploaded.
-+# Rendered by HermesNemoGym; version, install_dir and archive arrive shell-quoted.
++# tree with an install stamp, ripgrep, bin/hermes) from the archive HermesNemoGym uploaded, plus the capture
++# hook (kept served history for token capture, ported from upstream Gym PR #7231).
++# Rendered by HermesNemoGym; version, install_dir, archive and hook arrive shell-quoted.
 +# Needs tar (and gzip); the bundle needs glibc >= 2.28. About 420 MB unpacked; the archive is
 +# removed at exit (the sandbox's files may live in node memory).
 +set -euo pipefail
@@ -564,10 +704,11 @@ index 000000000..39aca5bdc
 +version={{ version }}
 +install_dir={{ install_dir }}
 +archive={{ archive }}
++hook={{ hook }}
 +dest="$install_dir/bin/hermes"
 +
 +cleanup() {
-+  rm -f "$archive"
++  rm -f "$archive" "$hook"
 +}
 +trap cleanup EXIT
 +
@@ -589,6 +730,14 @@ index 000000000..39aca5bdc
 +  echo "no executable $dest in the uploaded archive" >&2
 +  exit 1
 +fi
++# the capture hook: kept served history for token capture (upstream Gym PR #7231, ported to the
++# v0.23.6 runtime). The .pth sorts after the bundle's hermes-agent.pth (the agent package must be
++# importable at site initialization), so the hook auto-loads at every hermes start.
++site="$install_dir/python/lib/python3.14/site-packages"
++if [ -f "$hook" ]; then
++  cp "$hook" "$site/gym_capture_hook.py"
++  echo "import gym_capture_hook" > "$site/zz-gym-capture-hook.pth"
++fi
 +actual=$(version_of "$dest" || true)
 +if [ "$actual" != "$version" ]; then
 +  echo "Hermes version mismatch: wanted $version, $dest --version printed: $("$dest" --version 2>&1 | head -n 1)" >&2
@@ -597,10 +746,10 @@ index 000000000..39aca5bdc
 +echo "installed Hermes $actual at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 new file mode 100644
-index 000000000..185fc81fd
+index 000000000..0cff7cdd7
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,603 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -621,8 +770,10 @@ index 000000000..185fc81fd
 +import shlex
 +import shutil
 +import subprocess
++import sys
 +import tarfile
 +from pathlib import Path
++from types import SimpleNamespace
 +
 +import pytest
 +
@@ -975,7 +1126,12 @@ index 000000000..185fc81fd
 +    env = _Env()
 +    await agent.install(env)
 +    script = Environment().from_string(mod.INSTALL_TEMPLATE.read_text()).render(**agent.install_variables())
-+    assert env.uploads == [(data, mod.POD_ARCHIVE), (script.encode(), "/installed-agent/install.sh")]
++    hook_bytes = mod.HOOK_MODULE.read_bytes()
++    assert env.uploads == [
++        (data, mod.POD_ARCHIVE),
++        (hook_bytes, mod.HOOK_POD_ARCHIVE),
++        (script.encode(), "/installed-agent/install.sh"),
++    ]
 +    assert env.calls[-1]["command"] == "bash /installed-agent/install.sh"
 +    assert env.calls[-1]["user"] == "root"
 +
@@ -1162,6 +1318,41 @@ index 000000000..185fc81fd
 +    """Harbor's hermes agent requires an OpenAI credential at Job.create; ours talks to the Gym model
 +    server through the sandbox tunnel and needs none (job 1082473 failed on exactly this check)."""
 +    assert HermesNemoGym.check_model_credentials(object(), kwargs={}, env={}) is None
++
++
++def test_capture_hook_keeps_served_history() -> None:
++    """The capture hook (upstream Gym PR #7231 ported to our bundle): the served content and
++    reasoning fields are stored on each assistant row and restored for earlier turns in the
++    request copy only, after Hermes's last rewrite, and the tool call ids are kept as served —
++    job 1082664 rejected 10 of 32 rollouts as unresolved_parent because Hermes's rewrites broke
++    the capture lineage."""
++    hook_dir = Path(mod.__file__).parent / "hermes_pod"
++    sys.path.insert(0, str(hook_dir))
++    try:
++        import gym_capture_hook as hook
++    finally:
++        sys.path.pop(0)
++
++    # storage: the served fields of one served Chat Completions message (content, reasoning_content)
++    raw = SimpleNamespace(content="served text", reasoning_content="served reasoning", model_extra={})
++    served = hook._served_message(raw)
++    assert served == {"content": "served text", "reasoning_content": "served reasoning"}
++
++    # restoration: an earlier assistant turn is sent back as it was served, in this request only;
++    # Hermes's own text and its reasoning key are replaced by the served form (the capture matches
++    # the served bytes, so any rewrite gives no_match).
++    api_messages = [
++        {"role": "user", "content": "q"},
++        {"role": "assistant", "content": "  hermes text  ", "reasoning": "hermes reasoning",
++         "gym_served_message": served},
++        {"role": "user", "content": "r"},
++    ]
++    hook._send_served_messages(api_messages)
++    assert api_messages[1] == {"role": "assistant", "content": "served text",
++                               "reasoning_content": "served reasoning"}
++
++    # the tool call ids are kept as the model server served them (no digest rename)
++    assert hook._keep_served_tool_call_ids([1, 2]) == [1, 2]
 diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
 index df5119faa..6213b4542 100644
 --- a/responses_api_agents/harbor_agent/failure_classes.py
