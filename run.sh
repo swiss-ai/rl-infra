@@ -58,16 +58,21 @@ if [[ -n "${SFT_EXPORT}" ]]; then
     fi
 fi
 
-# In-sandbox agents (OpenCode) use a per-sandbox chisel reverse tunnel: the client runs on the node.
+# In-sandbox agents (OpenCode, Codex) use a per-sandbox chisel reverse tunnel: the client runs on the node.
 if grep -q "model_tunnel:" "${TASK}"; then
     export CHISEL_VERSION="${CHISEL_VERSION:-1.12.0}" CHISEL_DIR="${CHISEL_DIR:-${SCRATCH}/chisel}"
+fi
+# In-sandbox Codex uploads the release archive from CODEX_DIR into each pod (no registry layer).
+if grep -q "codex_archive_dir:" "${TASK}"; then
+    export CODEX_VERSION="${CODEX_VERSION:-0.174.0}" CODEX_DIR="${CODEX_DIR:-${SCRATCH}/codex}"
 fi
 
 LOG="${OUT}/setup.log"
 echo "== setup (log: ${LOG})"
 { SKIP_VLLM_IMAGE=1 bash "${APERTUS2_DIR}/setup.sh" && bash "${ROOT}/experiments/grpo-chonk/stage_model.sh" \
     && { [[ -z "${TASK_SCRIPT}" ]] || bash "${APERTUS2_DIR}/setup-gym.sh"; } \
-    && { [[ -z "${CHISEL_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-chisel.sh"; }; } \
+    && { [[ -z "${CHISEL_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-chisel.sh"; } \
+    && { [[ -z "${CODEX_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-codex.sh"; }; } \
     > "${LOG}" 2>&1 || { tail -n 20 "${LOG}"; echo "ERROR: setup failed, see ${LOG}" >&2; exit 1; }
 
 # The task is merged over the recipe, so it can also override any recipe setting. Its copy drops

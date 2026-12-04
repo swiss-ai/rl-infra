@@ -1,0 +1,659 @@
+From 25b63e5aa80263b656946054c8217fe04e2d2eb9 Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <cwstas2007@hotmail.com>
+Date: Fri, 4 Dec 2026 20:49:13 +0100
+Subject: [PATCH] feat(harbor_agent): Codex adapter for in-pod GRPO rollouts
+
+---
+ .../custom_agents/codex_nemo_gym.py           | 320 ++++++++++++++++++
+ .../codex_pod/install-codex-binary.sh.j2      | 130 +++++++
+ .../harbor_agent/tests/test_codex_nemo_gym.py | 174 ++++++++++
+ 3 files changed, 624 insertions(+)
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/codex_pod/install-codex-binary.sh.j2
+ create mode 100644 responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py
+
+diff --git a/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
+new file mode 100644
+index 00000000..563e5575
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
+@@ -0,0 +1,320 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Harbor's installed Codex CLI agent, pointed at a NeMo Gym model server.
++
++Harbor's own Codex agent defaults to hosted OpenAI endpoints and npm installation. This subclass
++declares one OpenAI Responses API provider (`nemogym`) whose `base_url` is the `api_base` that
++harbor_agent passes (the model server, with the rollout's capture prefix when token capture is on),
++so every call of the in-sandbox Codex CLI reaches the Gym model server and can be attributed to its
++rollout.
++
++Under token capture a rollout without a terminal witness (Codex returns no ATIF output items) is
++masked as soon as its calls form more than one root or chain. The configuration therefore disables
++auto-compaction, sub-agents (`[agents].enabled = false`), web search, analytics, update checks, and
++HTTP/stream retries (a retry would be an extra captured call). Sampling parameters are not set here;
++set them with the Gym model server's `sampling_overrides`.
++
++Codex config keys and CLI flags below were checked against `openai/codex` release `rust-v0.174.0`
++(`codex-x86_64-unknown-linux-musl.tar.gz`, static musl Rust binary). Another version may name them
++differently, so `version` defaults to that release.
++
++`codex_install: upload` (the default) uploads the release archive from `codex_archive_dir` (fetched
++once per run on the cluster) into each sandbox, extracts `/usr/local/bin/codex`, and removes the
++archive on exit so sandboxes need no internet, no Node/npm, and no pre-built registry layer.
++"""
++
++import copy
++import functools
++import hashlib
++import re
++import shlex
++from pathlib import Path
++from typing import Any, Mapping
++
++import toml
++from harbor.agents.installed.base import with_prompt_template
++from harbor.agents.installed.codex import Codex
++from harbor.environments.base import BaseEnvironment
++from harbor.models.agent.context import AgentContext
++
++from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    ExecInput,
++    check_mounted_binary,
++    drop_shared_kwargs,
++    install_from_template,
++    kwargs_for_harbor_options,
++    run_commands,
++)
++
++
++PROVIDER_ID = "nemogym"
++
++# Release whose config schema, flags and CLI this adapter was checked against.
++DEFAULT_VERSION = "0.174.0"
++# Static musl x86_64 Rust binary (works on any Linux x86_64 task image regardless of glibc/musl).
++DEFAULT_ASSET = "codex-x86_64-unknown-linux-musl.tar.gz"
++DEFAULT_ARCHIVE_MEMBER = "codex-x86_64-unknown-linux-musl"
++RELEASE_URL = "https://github.com/openai/codex/releases/download/rust-v{version}/{asset}"
++# sha256 of release archives as listed by the GitHub release API ("digest" of the asset).
++KNOWN_ARCHIVE_SHA256 = {
++    ("0.174.0", "codex-x86_64-unknown-linux-musl.tar.gz"): (
++        "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1"
++    ),
++}
++# upload: the adapter uploads the release archive from codex_archive_dir (fetched once per run on
++# the cluster), so the pod needs no internet and no registry layer; binary: the pod downloads it;
++# npm: Harbor's default nvm+npm install; mounted: the sandbox already has the binary at codex_bin.
++INSTALL_METHODS = ("upload", "binary", "npm", "mounted")
++BINARY_INSTALL_TEMPLATE = Path(__file__).parent / "codex_pod" / "install-codex-binary.sh.j2"
++BINARY_INSTALL_DIR = "/usr/local/bin"
++# where codex_install: upload puts the release archive in the pod (the install script removes it)
++POD_ARCHIVE = "/installed-agent/codex.tar.gz"
++NVM_PREFIX = "[ -f ~/.nvm/nvm.sh ] && . ~/.nvm/nvm.sh; "
++
++# Keep CODEX_HOME outside /tmp (Codex refuses to create helper PATH aliases under /tmp) and inside
++# /logs/agent so it is writable by any task image user and collected with trial logs.
++CODEX_HOME = "/logs/agent/codex-home"
++LOG_FILE = "/logs/agent/codex.txt"
++TIMEOUT_KILL_AFTER_SEC = 10
++# High auto-compact threshold to disable automatic mid-rollout compaction under token capture.
++DISABLE_AUTO_COMPACT_TOKENS = 999_999_999
++# Generous idle timeout (30 min) for buffered SSE stream replay while vLLM finishes generation.
++STREAM_IDLE_TIMEOUT_MS = 1_800_000
++
++_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
++_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
++
++PIPEFAIL_IF_SUPPORTED = "(set -o pipefail) 2>/dev/null && set -o pipefail; "
++# Under gVisor, nproc/sched_getaffinity reports the host CPU count (e.g. 256 CPUs). Restricting CPU
++# affinity to 2 virtual CPUs (when taskset is present) caps runtime thread pools while gVisor still
++# schedules guest threads across host CPUs.
++CPU_AFFINITY_PREFIX = "(command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 $$ >/dev/null 2>&1 || true); "
++
++
++def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
++    """`base` updated by `overlay`, recursing into dicts; a None value in `overlay` deletes the key."""
++    merged = copy.deepcopy(base)
++    for key, value in overlay.items():
++        if value is None:
++            merged.pop(key, None)
++        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
++            merged[key] = deep_merge(merged[key], value)
++        else:
++            merged[key] = copy.deepcopy(value)
++    return merged
++
++
++@functools.lru_cache(maxsize=8)
++def _file_sha256(path: str, size: int, mtime_ns: int) -> str:
++    digest = hashlib.sha256()
++    with open(path, "rb") as f:
++        for chunk in iter(lambda: f.read(1 << 20), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++def verified_archive(path: Path, sha256: str) -> Path:
++    """`path` if it is a file with that sha256. Hashed once per process (and size and mtime)."""
++    if not path.is_file():
++        raise FileNotFoundError(f"Codex archive {path} not found (codex_archive_dir/<version>/<asset>)")
++    stat = path.stat()
++    actual = _file_sha256(str(path), stat.st_size, stat.st_mtime_ns)
++    if actual != sha256:
++        raise ValueError(f"Codex archive {path}: sha256 {actual}, expected {sha256}")
++    return path
++
++
++class CodexNemoGym(Codex):
++    @classmethod
++    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
++        # Harbor 0.25 checks the config's kwargs before any trial (Job.create); ours are taken by __init__
++        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
++
++    def __init__(
++        self,
++        *args: Any,
++        api_base: str | None = None,
++        api_key: str = "EMPTY",
++        responses_create_params: dict[str, Any] | None = None,
++        max_turns: int | None = None,
++        model_info: dict[str, Any] | None = None,
++        codex_config: dict[str, Any] | None = None,
++        codex_timeout_sec: int | None = None,
++        codex_install: str = "upload",
++        codex_sha256: str | None = None,
++        codex_asset: str = DEFAULT_ASSET,
++        codex_archive_member: str = DEFAULT_ARCHIVE_MEMBER,
++        codex_archive_dir: str | None = None,
++        codex_workdir: str | None = None,
++        codex_bin: str | None = None,
++        **kwargs: Any,
++    ) -> None:
++        super().__init__(*args, **drop_shared_kwargs(kwargs))
++        if not api_base:
++            raise ValueError("CodexNemoGym needs api_base (harbor_agent passes the model server URL)")
++        if codex_install not in INSTALL_METHODS:
++            raise ValueError(f"codex_install must be one of {INSTALL_METHODS}, got {codex_install!r}")
++        if codex_timeout_sec is not None and int(codex_timeout_sec) <= 0:
++            raise ValueError(f"codex_timeout_sec must be positive, got {codex_timeout_sec!r}")
++        if self._version is None:
++            self._version = DEFAULT_VERSION
++        if not _VERSION_RE.match(self._version):
++            raise ValueError(f"invalid Codex version {self._version!r}")
++        if codex_sha256 is not None and not _SHA256_RE.match(codex_sha256):
++            raise ValueError("codex_sha256 must be 64 lowercase hex digits")
++        if codex_workdir is not None and not str(codex_workdir).startswith("/"):
++            raise ValueError(f"codex_workdir must be an absolute path, got {codex_workdir!r}")
++        if codex_install == "mounted" and not str(codex_bin or "").startswith("/"):
++            raise ValueError(
++                f"codex_install 'mounted' needs codex_bin as an absolute path, got {codex_bin!r}"
++            )
++        self._api_base = api_base
++        self._api_key = api_key
++        # Kept for reference; sampling values reach vLLM through vllm_model.sampling_overrides.
++        self._responses_create_params = responses_create_params or {}
++        self._max_turns = max_turns
++        self._model_info = model_info or {}
++        self._codex_config_overlay = codex_config or {}
++        self._timeout_sec = int(codex_timeout_sec) if codex_timeout_sec is not None else None
++        self._install_method = codex_install
++        self._asset = codex_asset
++        self._archive_member = codex_archive_member
++        self._workdir = codex_workdir
++        self._codex_bin = str(codex_bin) if codex_install == "mounted" else "codex"
++        self._sha256 = codex_sha256 or KNOWN_ARCHIVE_SHA256.get((self._version, codex_asset))
++        self._archive: Path | None = None
++        if codex_install == "upload":
++            if not codex_archive_dir:
++                raise ValueError("codex_install 'upload' needs codex_archive_dir (with <version>/<asset>)")
++            if not self._sha256:
++                raise ValueError(f"codex_install 'upload' of Codex {self._version} needs codex_sha256")
++            self._archive = verified_archive(Path(codex_archive_dir) / self._version / codex_asset, self._sha256)
++
++    @staticmethod
++    def name() -> str:
++        return "codex-nemo-gym"
++
++    # --- install -------------------------------------------------------------------------------
++
++    def install_variables(self) -> dict[str, str]:
++        """Variables of the binary install script (BINARY_INSTALL_TEMPLATE)."""
++        return {
++            "version": shlex.quote(self._version),
++            "url": shlex.quote(RELEASE_URL.format(version=self._version, asset=self._asset)),
++            "sha256": shlex.quote(self._sha256 or ""),
++            "install_dir": shlex.quote(BINARY_INSTALL_DIR),
++            "archive_member": shlex.quote(self._archive_member),
++            "archive": shlex.quote(POD_ARCHIVE if self._archive is not None else ""),
++        }
++
++    async def install(self, environment: BaseEnvironment) -> None:
++        if self._install_method == "npm":
++            await super().install(environment)
++            return
++        if self._install_method == "mounted":
++            await check_mounted_binary(self, environment, "codex", self._codex_bin)
++            return
++        if self._archive is not None:
++            await environment.upload_file(source_path=self._archive, target_path=POD_ARCHIVE)
++        # as root: it writes to BINARY_INSTALL_DIR
++        await install_from_template(self, environment, BINARY_INSTALL_TEMPLATE, self.install_variables())
++
++    # --- configuration -------------------------------------------------------------------------
++
++    def _codex_model(self) -> str:
++        if not self.model_name:
++            raise ValueError("CodexNemoGym needs a model name")
++        return self.model_name
++
++    def codex_config(self) -> dict[str, Any]:
++        config: dict[str, Any] = {
++            "model_provider": PROVIDER_ID,
++            "web_search": "disabled",
++            "check_for_update_on_startup": False,
++            "disable_paste_burst": True,
++            # Disable mid-rollout auto-compaction so token capture sees one continuous chain.
++            "model_auto_compact_token_limit": DISABLE_AUTO_COMPACT_TOKENS,
++            "analytics": {"enabled": False},
++            # Disable sub-agents cleanly (Codex 0.174.0 uses [agents].enabled instead of deprecated
++            # [features].multi_agent).
++            "agents": {"enabled": False},
++            "features": {"multi_agent_v2": False},
++            "model_providers": {
++                PROVIDER_ID: {
++                    "name": "NeMo Gym model server",
++                    "base_url": self._api_base,
++                    "env_key": "OPENAI_API_KEY",
++                    "wire_api": "responses",
++                    # No retries: a retried request is a duplicate captured call that forks the chain.
++                    "request_max_retries": 0,
++                    "stream_max_retries": 0,
++                    "stream_idle_timeout_ms": STREAM_IDLE_TIMEOUT_MS,
++                }
++            },
++        }
++        context = self._model_info.get("max_input_tokens") or self._model_info.get("max_tokens")
++        if context:
++            config["model_context_window"] = int(context)
++        return deep_merge(config, self._codex_config_overlay)
++
++    def codex_env(self) -> dict[str, str]:
++        return {
++            "CODEX_HOME": CODEX_HOME,
++            "OPENAI_API_KEY": self._api_key,
++            # Ensure an ambient CODEX_API_KEY never supersedes OPENAI_API_KEY.
++            "CODEX_API_KEY": "",
++            # Cap Rust runtime thread pools under gVisor's host-wide CPU view.
++            "TOKIO_WORKER_THREADS": "2",
++            "RAYON_NUM_THREADS": "2",
++        }
++
++    # --- run -----------------------------------------------------------------------------------
++
++    def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
++        config_toml = toml.dumps(self.codex_config())
++        setup_cmd = (
++            f"mkdir -p {shlex.quote(CODEX_HOME)} {shlex.quote(str(Path(LOG_FILE).parent))} && "
++            f"printf '%s' {shlex.quote(config_toml)} > {shlex.quote(CODEX_HOME + '/config.toml')}"
++        )
++        argv: list[str] = []
++        if self._timeout_sec is not None:
++            argv += ["timeout", "-k", str(TIMEOUT_KILL_AFTER_SEC), str(self._timeout_sec)]
++        argv += [
++            self._codex_bin,
++            "exec",
++            "--dangerously-bypass-approvals-and-sandbox",
++            "--skip-git-repo-check",
++            "--model",
++            self._codex_model(),
++            "--json",
++            "--",
++            instruction,
++        ]
++        run_cmd = f"{PIPEFAIL_IF_SUPPORTED}{CPU_AFFINITY_PREFIX}{shlex.join(argv)} 2>&1 </dev/null | tee {LOG_FILE}"
++        if self._install_method == "npm":
++            run_cmd = NVM_PREFIX + run_cmd
++        if self._workdir:
++            workdir = shlex.quote(self._workdir)
++            run_cmd = f"mkdir -p {workdir} && cd {workdir}; {run_cmd}"
++        command = f"{setup_cmd} && ({run_cmd})"
++        return [ExecInput(command=command, env=self.codex_env())]
++
++    @with_prompt_template
++    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
++        await run_commands(self, environment, self.create_run_agent_commands(instruction))
++
++    def populate_context_post_run(self, context: AgentContext) -> None:
++        # Tokens come from Gym model-server capture, not from ATIF trajectory conversion.
++        pass
+diff --git a/responses_api_agents/harbor_agent/custom_agents/codex_pod/install-codex-binary.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/codex_pod/install-codex-binary.sh.j2
+new file mode 100644
+index 00000000..21062936
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/codex_pod/install-codex-binary.sh.j2
+@@ -0,0 +1,130 @@
++#!/bin/bash
++# Installs the standalone Codex CLI binary (static musl Rust binary, no Node/npm) from its GitHub release.
++# Rendered by CodexNemoGym; version, url, sha256, install_dir, archive_member and archive arrive shell-quoted.
++# codex_install: upload: the adapter uploaded the release archive to `archive` (checked against sha256
++# on the node; checked again here when the image has sha256sum); needs only tar. The archive is removed
++# at exit: the sandbox's files live in node memory.
++# codex_install: binary (archive empty): downloads with the first of python3, curl, wget that works;
++# needs tar, and sha256sum after curl/wget.
++set -euo pipefail
++
++version={{ version }}
++url={{ url }}
++sha256={{ sha256 }}
++install_dir={{ install_dir }}
++archive_member={{ archive_member }}
++uploaded={{ archive }}
++dest="$install_dir/codex"
++work=""
++
++cleanup() {
++  if [ -n "$work" ]; then rm -rf "$work"; fi
++  if [ -n "$uploaded" ]; then rm -f "$uploaded"; fi
++}
++trap cleanup EXIT
++
++version_matches() {
++  local got="$1"
++  [ "$got" = "codex-cli $version" ] || [ "$got" = "$version" ]
++}
++
++if [ -x "$dest" ] && version_matches "$("$dest" --version 2>/dev/null || true)"; then
++  echo "codex $version already installed at $dest"
++  exit 0
++fi
++
++work=$(mktemp -d)
++archive="${uploaded:-$work/codex.tar.gz}"
++
++# Any Python 3 (task images ship 3.5 and later): no f-strings, no assignment expressions.
++download_python3() {
++  python3 - "$url" "$archive" "$sha256" <<'PY'
++import hashlib
++import sys
++import time
++from urllib.request import urlopen
++
++url, out, want = sys.argv[1:4]
++digest = None
++for attempt in range(1, 4):
++    try:
++        digest = hashlib.sha256()
++        response = urlopen(url, timeout=120)
++        try:
++            with open(out, "wb") as f:
++                while True:
++                    chunk = response.read(1 << 20)
++                    if not chunk:
++                        break
++                    f.write(chunk)
++                    digest.update(chunk)
++        finally:
++            response.close()
++        break
++    except Exception as e:
++        if attempt == 3:
++            sys.exit("download of %s failed: %s" % (url, e))
++        sys.stderr.write("download attempt %d failed: %s\n" % (attempt, e))
++        time.sleep(5 * attempt)
++got = digest.hexdigest()
++print("downloaded %s sha256 %s" % (url, got))
++if want and got != want:
++    sys.exit("sha256 mismatch for %s: expected %s, got %s" % (url, want, got))
++PY
++}
++
++check_sha256() {
++  if [ -n "$sha256" ]; then
++    echo "$sha256  $archive" | sha256sum -c -
++  fi
++}
++
++download_curl() {
++  curl -fsSL --retry 3 -o "$archive" "$url" && check_sha256
++}
++
++download_wget() {
++  wget -q --tries=3 -O "$archive" "$url" && check_sha256
++}
++
++download() {
++  local tried="" tool
++  for tool in python3 curl wget; do
++    command -v "$tool" >/dev/null 2>&1 || continue
++    tried="$tried $tool"
++    rm -f "$archive"
++    if "download_$tool"; then
++      return 0
++    fi
++    echo "download with $tool failed" >&2
++  done
++  if [ -z "$tried" ]; then
++    echo "installing codex needs python3, curl or wget in the task image" >&2
++  else
++    echo "download of $url failed with:$tried" >&2
++  fi
++  return 1
++}
++
++if [ -n "$uploaded" ]; then
++  if [ -n "$sha256" ] && command -v sha256sum >/dev/null 2>&1; then
++    actual=$(sha256sum "$archive")
++    if [ "${actual%% *}" != "$sha256" ]; then
++      echo "sha256 mismatch for the uploaded $archive: expected $sha256" >&2
++      exit 1
++    fi
++  fi
++  echo "using the uploaded $archive"
++else
++  download || exit 1
++fi
++
++tar -xzf "$archive" -C "$work" "$archive_member"
++mkdir -p "$install_dir"
++install -m 755 "$work/$archive_member" "$dest"
++actual=$("$dest" --version)
++if ! version_matches "$actual"; then
++  echo "codex version mismatch: wanted $version, $dest --version printed $actual" >&2
++  exit 1
++fi
++echo "installed codex ($actual) at $dest"
+diff --git a/responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py b/responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py
+new file mode 100644
+index 00000000..ff2fbc27
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py
+@@ -0,0 +1,174 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++import hashlib
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++import toml
++from jinja2 import Template
++
++from responses_api_agents.harbor_agent.custom_agents.codex_nemo_gym import (
++    BINARY_INSTALL_TEMPLATE,
++    CODEX_HOME,
++    CPU_AFFINITY_PREFIX,
++    DEFAULT_ARCHIVE_MEMBER,
++    DEFAULT_ASSET,
++    DEFAULT_VERSION,
++    KNOWN_ARCHIVE_SHA256,
++    LOG_FILE,
++    PIPEFAIL_IF_SUPPORTED,
++    POD_ARCHIVE,
++    PROVIDER_ID,
++    CodexNemoGym,
++    deep_merge,
++)
++
++
++def _make_archive(tmp_path: Path, version: str = DEFAULT_VERSION, asset: str = DEFAULT_ASSET, content: bytes = b"fake-tar") -> tuple[Path, str]:
++    archive_dir = tmp_path / "codex_archives"
++    target = archive_dir / version / asset
++    target.parent.mkdir(parents=True, exist_ok=True)
++    target.write_bytes(content)
++    return archive_dir, hashlib.sha256(content).hexdigest()
++
++
++def _make_agent(tmp_path: Path, **overrides) -> CodexNemoGym:
++    archive_dir, sha = _make_archive(tmp_path)
++    kwargs = {
++        "logs_dir": tmp_path / "logs",
++        "model_name": "apertus2-test",
++        "api_base": "http://127.0.0.1:8000/ng-rollout/r0/v1",
++        "codex_install": "upload",
++        "codex_archive_dir": str(archive_dir),
++        "codex_sha256": sha,
++    }
++    kwargs.update(overrides)
++    return CodexNemoGym(**kwargs)
++
++
++def test_preflight_accepts_custom_and_shared_kwargs(tmp_path: Path):
++    archive_dir, sha = _make_archive(tmp_path)
++    CodexNemoGym.preflight(
++        kwargs={
++            "api_base": "http://127.0.0.1:8000/v1",
++            "api_key": "EMPTY",
++            "codex_install": "upload",
++            "codex_archive_dir": str(archive_dir),
++            "codex_sha256": sha,
++            "codex_timeout_sec": 1740,
++            "codex_config": {"web_search": "disabled"},
++            "model_info": {"max_input_tokens": 16384},
++            "version": DEFAULT_VERSION,
++        }
++    )
++
++
++def test_upload_requires_archive_and_valid_checksum(tmp_path: Path):
++    with pytest.raises(ValueError, match="codex_archive_dir"):
++        CodexNemoGym(
++            logs_dir=tmp_path / "logs",
++            model_name="m",
++            api_base="http://127.0.0.1:8000/v1",
++            codex_install="upload",
++        )
++
++    archive_dir, _ = _make_archive(tmp_path)
++    with pytest.raises(ValueError, match="sha256"):
++        CodexNemoGym(
++            logs_dir=tmp_path / "logs",
++            model_name="m",
++            api_base="http://127.0.0.1:8000/v1",
++            codex_install="upload",
++            codex_archive_dir=str(archive_dir),
++            codex_sha256="0" * 64,
++        )
++
++    with pytest.raises(FileNotFoundError):
++        CodexNemoGym(
++            logs_dir=tmp_path / "logs",
++            model_name="m",
++            api_base="http://127.0.0.1:8000/v1",
++            codex_install="upload",
++            codex_archive_dir=str(tmp_path / "missing"),
++            codex_sha256=KNOWN_ARCHIVE_SHA256[(DEFAULT_VERSION, DEFAULT_ASSET)],
++        )
++
++
++def test_codex_config_toml_and_overlay(tmp_path: Path):
++    agent = _make_agent(
++        tmp_path,
++        model_info={"max_input_tokens": 16384, "max_output_tokens": 6144},
++        codex_config={"disable_paste_burst": None, "model_providers": {PROVIDER_ID: {"stream_idle_timeout_ms": 900000}}},
++    )
++    cfg = agent.codex_config()
++    assert cfg["model_provider"] == PROVIDER_ID
++    assert cfg["web_search"] == "disabled"
++    assert cfg["check_for_update_on_startup"] is False
++    assert "disable_paste_burst" not in cfg
++    assert cfg["agents"] == {"enabled": False}
++    assert cfg["analytics"] == {"enabled": False}
++    assert cfg["model_context_window"] == 16384
++    provider = cfg["model_providers"][PROVIDER_ID]
++    assert provider["base_url"] == "http://127.0.0.1:8000/ng-rollout/r0/v1"
++    assert provider["wire_api"] == "responses"
++    assert provider["request_max_retries"] == 0
++    assert provider["stream_max_retries"] == 0
++    assert provider["stream_idle_timeout_ms"] == 900000
++    # Must serialize cleanly to valid TOML and round-trip.
++    parsed = toml.loads(toml.dumps(cfg))
++    assert parsed["model_providers"][PROVIDER_ID]["wire_api"] == "responses"
++
++
++def test_codex_env_and_run_command(tmp_path: Path):
++    agent = _make_agent(tmp_path, codex_timeout_sec=1740, codex_workdir="/workspace")
++    env = agent.codex_env()
++    assert env["CODEX_HOME"] == CODEX_HOME
++    assert env["OPENAI_API_KEY"] == "EMPTY"
++    assert env["CODEX_API_KEY"] == ""
++    assert env["TOKIO_WORKER_THREADS"] == "2"
++    assert env["RAYON_NUM_THREADS"] == "2"
++
++    cmds = agent.create_run_agent_commands("-fix the bug")
++    assert len(cmds) == 1
++    cmd = cmds[0].command
++    assert f"mkdir -p {CODEX_HOME}" in cmd
++    assert "config.toml" in cmd
++    assert PIPEFAIL_IF_SUPPORTED in cmd
++    assert CPU_AFFINITY_PREFIX in cmd
++    assert "timeout -k 10 1740 codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model apertus2-test --json -- '-fix the bug'" in cmd
++    assert f"| tee {LOG_FILE}" in cmd
++    assert "mkdir -p /workspace && cd /workspace;" in cmd
++
++
++def test_install_template_renders_valid_script(tmp_path: Path):
++    agent = _make_agent(tmp_path)
++    vars_ = agent.install_variables()
++    rendered = Template(BINARY_INSTALL_TEMPLATE.read_text()).render(**vars_)
++    assert f"archive_member={DEFAULT_ARCHIVE_MEMBER}" in rendered
++    assert f"uploaded={POD_ARCHIVE}" in rendered
++    assert "codex-cli $version" in rendered
++    assert "rm -f \"$uploaded\"" in rendered
++
++
++@pytest.mark.asyncio
++async def test_install_upload_uploads_archive_and_runs_template(tmp_path: Path, monkeypatch):
++    agent = _make_agent(tmp_path)
++    env = SimpleNamespace(upload_file=AsyncMock())
++    install_mock = AsyncMock()
++    monkeypatch.setattr(
++        "responses_api_agents.harbor_agent.custom_agents.codex_nemo_gym.install_from_template",
++        install_mock,
++    )
++    await agent.install(env)
++    env.upload_file.assert_awaited_once_with(source_path=agent._archive, target_path=POD_ARCHIVE)
++    install_mock.assert_awaited_once()
++
++
++def test_deep_merge_and_populate_context_noop(tmp_path: Path):
++    merged = deep_merge({"a": {"x": 1, "y": 2}, "b": 3}, {"a": {"y": None, "z": 4}})
++    assert merged == {"a": {"x": 1, "z": 4}, "b": 3}
++    agent = _make_agent(tmp_path)
++    ctx = SimpleNamespace()
++    assert agent.populate_context_post_run(ctx) is None
+-- 
+2.43.0
+
