@@ -1,4 +1,4 @@
-From 43417c7ddb70c6c887580fd2dd9836f3fec5b493 Mon Sep 17 00:00:00 2001
+From 2ad0eacc604b8daf6bc7a6d47115ff46f907b76d Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 2 Dec 2026 11:56:20 +0000
 Subject: [PATCH] feat(harbor_agent): Hermes adapter, a reproducible bundle
@@ -39,13 +39,13 @@ against the Gym model server, like PiNemoGym:
  responses_api_agents/harbor_agent/README.md   |  56 +-
  responses_api_agents/harbor_agent/app.py      |  13 +-
  .../custom_agents/hermes_nemo_gym.py          | 378 +++++++++++
- .../hermes_pod/gym_capture_hook.py            | 116 ++++
+ .../hermes_pod/gym_capture_hook.py            | 105 +++
  .../hermes_pod/install-hermes.sh.j2           |  52 ++
- .../custom_agents/test_hermes_nemo_gym.py     | 603 ++++++++++++++++++
+ .../custom_agents/test_hermes_nemo_gym.py     | 629 ++++++++++++++++++
  .../harbor_agent/failure_classes.py           |  42 ++
  .../harbor_agent/tests/test_app.py            |  28 +-
  .../tests/test_failure_classes.py             | 132 ++++
- 9 files changed, 1412 insertions(+), 8 deletions(-)
+ 9 files changed, 1427 insertions(+), 8 deletions(-)
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
@@ -576,10 +576,10 @@ index 000000000..9032e77a9
 +        pass
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
 new file mode 100644
-index 000000000..74aebab2c
+index 000000000..7bbd39663
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,105 @@
 +"""Kept served history for token capture.
 +
 +Hermes (v0.23.6) rewrites the history it stores and re-sends: it removes thinking blocks,
@@ -608,21 +608,11 @@ index 000000000..74aebab2c
 +"""
 +
 +_SERVED_MESSAGE_KEY = "gym_served_message"
-+_SERVED_REASONING_FIELDS = ("reasoning_content", "reasoning")
 +
 +
 +def _served_message(raw) -> dict:
-+    """The content and reasoning fields of one served Chat Completions message, as the model
-+    server sent them."""
-+    extra = getattr(raw, "model_extra", None) or {}
-+    served = {"content": getattr(raw, "content", None)}
-+    for key in _SERVED_REASONING_FIELDS:
-+        value = getattr(raw, key, None)
-+        if value is None:
-+            value = extra.get(key)
-+        if value is not None:
-+            served[key] = value
-+    return served
++    """The served Chat Completions message, as the model server sent it."""
++    return {"content": getattr(raw, "content", None)}
 +
 +
 +def _send_served_messages(api_messages: list) -> None:
@@ -640,14 +630,13 @@ index 000000000..74aebab2c
 +            # Capture reads a null and an empty content the same way; a string is valid
 +            # without tool calls too.
 +            message["content"] = served.get("content") or ""
-+            for key in _SERVED_REASONING_FIELDS:
-+                if key in served:
-+                    message[key] = served[key]
-+                # NB: a key the served form lacks keeps Hermes's own value: the model
-+                # server's request schema requires the key's presence (without it the
-+                # pydantic union falls through to the developer param and rejects the
-+                # request with HTTP 422, job 1084811) and the vllm_model patch drops a
-+                # client's own reasoning fields before the capture fingerprint anyway.
++        # The capture fingerprint excludes reasoning entirely, and the model server's
++        # request schema forbids it on assistant messages (reasoning_content must be
++        # null): restoring content + served tool call ids is all capture needs, and
++        # nothing about reasoning may be carried on the wire.
++        message.pop("reasoning", None)
++        if message.get("reasoning_content") is not None:
++            message.pop("reasoning_content", None)
 +        api_messages[index] = message
 +
 +
@@ -756,10 +745,10 @@ index 000000000..dd36c899c
 +echo "installed Hermes $actual at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 new file mode 100644
-index 000000000..d6590fe96
+index 000000000..4bbc31d1b
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,629 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -1331,11 +1320,13 @@ index 000000000..d6590fe96
 +
 +
 +def test_capture_hook_keeps_served_history() -> None:
-+    """The capture hook (upstream Gym PR #7231 ported to our bundle): the served content and
-+    reasoning fields are stored on each assistant row and restored for earlier turns in the
-+    request copy only, after Hermes's last rewrite, and the tool call ids are kept as served —
-+    job 1082664 rejected 10 of 32 rollouts as unresolved_parent because Hermes's rewrites broke
-+    the capture lineage."""
++    """The capture hook (upstream Gym PR #7231 ported to our bundle): the served content is stored
++    on each assistant row and restored for earlier turns in the request copy only, after Hermes's
++    last rewrite, and the tool call ids are kept as served — job 1082664 rejected 10 of 32
++    rollouts as unresolved_parent because Hermes's rewrites broke the capture lineage. NOT
++    restored: reasoning fields — the model server's request schema forbids `reasoning` and a
++    non-null `reasoning_content` on assistant messages (HTTP 422, jobs 1084811/1084852) and the
++    capture fingerprint excludes reasoning entirely."""
 +    hook_dir = Path(mod.__file__).parent / "hermes_pod"
 +    sys.path.insert(0, str(hook_dir))
 +    try:
@@ -1343,26 +1334,50 @@ index 000000000..d6590fe96
 +    finally:
 +        sys.path.pop(0)
 +
-+    # storage: the served fields of one served Chat Completions message (content, reasoning_content)
++    # storage: the served content of one served Chat Completions message
 +    raw = SimpleNamespace(content="served text", reasoning_content="served reasoning", model_extra={})
 +    served = hook._served_message(raw)
-+    assert served == {"content": "served text", "reasoning_content": "served reasoning"}
++    assert served == {"content": "served text"}
 +
-+    # restoration: an earlier assistant turn is sent back as it was served, in this request only;
-+    # Hermes's own text and its reasoning key are replaced by the served form (the capture matches
-+    # the served bytes, so any rewrite gives no_match).
++    # restoration: an earlier assistant turn is sent back with its served content, in this
++    # request only; Hermes's own text and any reasoning fields are removed (schema + capture).
 +    api_messages = [
 +        {"role": "user", "content": "q"},
 +        {"role": "assistant", "content": "  hermes text  ", "reasoning": "hermes reasoning",
-+         "gym_served_message": served},
++         "reasoning_content": "hermes echo", "gym_served_message": served},
 +        {"role": "user", "content": "r"},
 +    ]
 +    hook._send_served_messages(api_messages)
-+    assert api_messages[1] == {"role": "assistant", "content": "served text",
-+                               "reasoning": "hermes reasoning", "reasoning_content": "served reasoning"}
++    assert api_messages[1] == {"role": "assistant", "content": "served text"}
 +
 +    # the tool call ids are kept as the model server served them (no digest rename)
 +    assert hook._keep_served_tool_call_ids([1, 2]) == [1, 2]
++
++
++def test_capture_hook_restoration_passes_the_model_server_schema() -> None:
++    """The restored request must satisfy the model server's request schema AND match the capture
++    fingerprint: restored content + served tool call ids, no reasoning fields (the schema forbids
++    `reasoning` and a non-null `reasoning_content`; the fingerprint excludes reasoning) — a
++    restoration that re-adds reasoning is accepted by the capture but rejected with HTTP 422
++    (jobs 1084811, 1084852)."""
++    hook_dir = Path(mod.__file__).parent / "hermes_pod"
++    sys.path.insert(0, str(hook_dir))
++    try:
++        import gym_capture_hook as hook
++    finally:
++        sys.path.pop(0)
++
++    from nemo_gym.openai_utils import NeMoGymChatCompletionCreateParamsNonStreaming as Params
++
++    api_messages = [
++        {"role": "system", "content": "s"},
++        {"role": "user", "content": "q"},
++        {"role": "assistant", "content": "  rewritten  ", "reasoning": "hermes",
++         "reasoning_content": "echo", "gym_served_message": {"content": "served text"}},
++        {"role": "user", "content": "r"},
++    ]
++    hook._send_served_messages(api_messages)
++    Params.model_validate({"messages": api_messages, "model": "policy"})  # must not raise
 diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
 index df5119faa..6213b4542 100644
 --- a/responses_api_agents/harbor_agent/failure_classes.py
