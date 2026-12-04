@@ -227,7 +227,7 @@ env:
               image_auth_registry: rl-registry.swissai.svc.cscs.ch
               resource_requests:
                 cpu: 0.5
-                memory_mib: 4096
+                memory_mib: 2500
                 disk_gib: 0.5
             sandbox_ttl_s: 3600
           harbor_agent_max_timeout: 1800

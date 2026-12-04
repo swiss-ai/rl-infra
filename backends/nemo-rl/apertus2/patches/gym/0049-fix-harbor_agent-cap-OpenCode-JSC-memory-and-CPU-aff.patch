@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <kpitas@cscs.ch>
+Date: Sat, 4 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fix(harbor_agent): cap OpenCode Bun/JSC memory and CPU affinity under gVisor
+
+Under gVisor, /proc/meminfo and sched_getaffinity report the host's full RAM
+(251 GiB) and CPUs (256) rather than the pod's cgroup limits. Bun/JSC sizes
+its GC heap and thread pools against those host numbers, causing each
+opencode process to grow to ~2.5-3.0 GiB RSS with ~400 OS threads per pod
+and OOM Breithorn nodes at >400 concurrent pods.
+
+Cap the JSC heap (JSC_forceRAMSize=128 MiB, JSC_gcMaxHeapSize=256 MiB,
+BUN_OPTIONS=--smol), cap libuv/rayon thread pools, and restrict guest CPU
+affinity via guarded `taskset -pc 0-1 $$` (~679 MiB peak RSS, 15 threads).
+---
+diff --git a/responses_api_agents/harbor_agent/custom_agents/opencode_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/opencode_nemo_gym.py
+--- a/responses_api_agents/harbor_agent/custom_agents/opencode_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/opencode_nemo_gym.py
+@@ -108,6 +108,12 @@
+ # named user). A plain `set -o pipefail` is a special-builtin error in a shell without it (older
+ # dash), which ends a non-interactive shell before OpenCode starts. Probe in a subshell first.
+ PIPEFAIL_IF_SUPPORTED = "(set -o pipefail) 2>/dev/null && set -o pipefail; "
++# Under gVisor, /proc/meminfo and sched_getaffinity report the host's RAM and CPUs (e.g. 251 GiB /
++# 256 CPUs) rather than the pod's cgroup limits. Bun/JSC sizes its GC heap and thread pools against
++# those host numbers (~2.5-3.0 GiB RSS, ~400 threads per pod). Restricting CPU affinity to 2 virtual
++# CPUs (when taskset is present) caps runtime thread pools to ~15 threads while gVisor still
++# schedules guest threads across host CPUs.
++CPU_AFFINITY_PREFIX = "(command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 $$ >/dev/null 2>&1 || true); "
+ 
+ 
+ def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+@@ -346,6 +352,13 @@
+             "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+             # as in Harbor's OpenCode agent (flag.ts:31)
+             "OPENCODE_FAKE_VCS": "git",
++            # Cap Bun/JavaScriptCore heap and runtime thread pools against host-wide gVisor
++            # /proc/meminfo and nproc values.
++            "BUN_OPTIONS": "--smol",
++            "JSC_forceRAMSize": "134217728",
++            "JSC_gcMaxHeapSize": "268435456",
++            "UV_THREADPOOL_SIZE": "2",
++            "RAYON_NUM_THREADS": "2",
+         }
+         limits = self.model_limits()
+         if limits:
+@@ -377,7 +390,7 @@
+         # stdin from /dev/null: with a non-TTY stdin `opencode run` reads it to EOF before doing
+         # anything (cli/cmd/run.ts:399), and the sandbox exec leaves it open. pipefail keeps
+         # OpenCode's exit status (e.g. 124 from timeout) instead of tee's.
+-        command = f"{PIPEFAIL_IF_SUPPORTED}{shlex.join(argv)} 2>&1 </dev/null | tee {LOG_FILE}"
++        command = f"{PIPEFAIL_IF_SUPPORTED}{CPU_AFFINITY_PREFIX}{shlex.join(argv)} 2>&1 </dev/null | tee {LOG_FILE}"
+         if self._workdir:
+             # OpenCode's project is its cwd; the sandbox exec starts in / (or $HOME), where OpenCode
+             # warns "failed to initialize fff ... file system root or home directory" and the whole
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_opencode_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_opencode_nemo_gym.py
+--- a/responses_api_agents/harbor_agent/custom_agents/test_opencode_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_opencode_nemo_gym.py
+@@ -68,7 +68,7 @@
+ def test_run_command(tmp_path: Path) -> None:
+     (cmd,) = _agent(tmp_path).create_run_agent_commands("print 'hi' > /app/out.txt")
+     assert cmd.command == (
+-        f"{mod.PIPEFAIL_IF_SUPPORTED}opencode --model nemogym/{MODEL} run --format=json --title 'NeMo Gym' "
++        f"{mod.PIPEFAIL_IF_SUPPORTED}{mod.CPU_AFFINITY_PREFIX}opencode --model nemogym/{MODEL} run --format=json --title 'NeMo Gym' "
+         "-- 'print '\"'\"'hi'\"'\"' > /app/out.txt' 2>&1 </dev/null | tee /logs/agent/opencode.txt"
+     )
+     assert "timeout" not in cmd.command
+@@ -78,7 +78,7 @@
+ def test_run_command_timeout_wrapper_and_debug_logs(tmp_path: Path) -> None:
+     (cmd,) = _agent(tmp_path, opencode_timeout_sec=870, opencode_debug=True).create_run_agent_commands("-x")
+     assert cmd.command.startswith(
+-        f"{mod.PIPEFAIL_IF_SUPPORTED}timeout -k 10 870 opencode --model nemogym/{MODEL} run "
++        f"{mod.PIPEFAIL_IF_SUPPORTED}{mod.CPU_AFFINITY_PREFIX}timeout -k 10 870 opencode --model nemogym/{MODEL} run "
+     )
+     assert "--title 'NeMo Gym' --print-logs --log-level DEBUG -- -x 2>&1 </dev/null |" in cmd.command
+ 
+@@ -187,6 +187,11 @@
+         "OPENCODE_DISABLE_AUTOUPDATE": "true",
+         "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+         "OPENCODE_FAKE_VCS": "git",
++        "BUN_OPTIONS": "--smol",
++        "JSC_forceRAMSize": "134217728",
++        "JSC_gcMaxHeapSize": "268435456",
++        "UV_THREADPOOL_SIZE": "2",
++        "RAYON_NUM_THREADS": "2",
+         "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": "4096",
+     }
+ 
+@@ -370,10 +375,10 @@
+     )
+     assert [c["command"] for c in env.calls] == ["bash /installed-agent/install.sh"]
+     (cmd,) = agent.create_run_agent_commands("x")
+-    assert f"{mod.PIPEFAIL_IF_SUPPORTED}{MOUNTED_BIN} --model nemogym/" in cmd.command
++    assert f"{mod.PIPEFAIL_IF_SUPPORTED}{mod.CPU_AFFINITY_PREFIX}{MOUNTED_BIN} --model nemogym/" in cmd.command
+     # the default install still runs `opencode` from PATH
+     (cmd,) = _agent(tmp_path).create_run_agent_commands("x")
+-    assert f"{mod.PIPEFAIL_IF_SUPPORTED}opencode --model" in cmd.command
++    assert f"{mod.PIPEFAIL_IF_SUPPORTED}{mod.CPU_AFFINITY_PREFIX}opencode --model" in cmd.command
+ 
+ 
+ @pytest.mark.asyncio
