@@ -1,18 +1,30 @@
-OpenSandbox provider: a limit below its request is raised to the request. resource_requests is
-one map for every sandbox, the limits come from each task.toml, and Kubernetes rejects a pod whose
-request exceeds its limit ("spec.containers[0].resources.requests: Invalid value: "3Gi": must be
-less than or equal to memory limit of 2Gi"). OpenSandbox then leaves the sandbox Pending until
-POD_READY_TIMEOUT (600 s), Gym retries, and the trial ends in EnvironmentStartTimeoutError while it
-holds a harbor_agent concurrency slot: with memory_mib 3072, 255 of 588 task images (2 GiB limit)
-never started and only ~1068 of 1800 slots had a sandbox (run t2-verified-1k-20261127-135337).
-Applies to cpu, memory_mib and disk_gib; a resource without a limit keeps none; each distinct raise
-is logged once at INFO.
+From 921c26172b5ec70b550ea07dc6aef298ea454134 Mon Sep 17 00:00:00 2001
+From: Philip Mueller <claude@philipmueller.ch>
+Date: Mon, 30 Nov 2026 08:29:02 +0000
+Subject: [PATCH] feat(opensandbox): a limit below its request is raised to the
+ request
+
+resource_requests is one map for every sandbox, the limits come from each task.toml, and
+Kubernetes rejects a pod whose request exceeds its limit ("spec.containers[0].resources.requests:
+Invalid value: "3Gi": must be less than or equal to memory limit of 2Gi"). OpenSandbox then leaves
+the sandbox Pending until POD_READY_TIMEOUT (600 s), Gym retries, and the trial ends in
+EnvironmentStartTimeoutError while it holds a harbor_agent concurrency slot: with memory_mib 3072,
+255 of 588 task images (2 GiB limit) never started and only ~1068 of 1800 slots had a sandbox.
+
+Applies to cpu, memory_mib and disk_gib; a resource without a limit keeps none; each distinct
+raise is logged once at INFO.
+
+Signed-off-by: Philip Mueller <claude@philipmueller.ch>
+---
+ .../sandbox/providers/opensandbox/provider.py | 34 ++++++++++++++--
+ tests/unit_tests/test_opensandbox_provider.py | 39 +++++++++++++++++++
+ 2 files changed, 70 insertions(+), 3 deletions(-)
 
 diff --git a/nemo_gym/sandbox/providers/opensandbox/provider.py b/nemo_gym/sandbox/providers/opensandbox/provider.py
-index 51ea6020b..c23bcac18 100644
+index cc51fce31..767911e8a 100644
 --- a/nemo_gym/sandbox/providers/opensandbox/provider.py
 +++ b/nemo_gym/sandbox/providers/opensandbox/provider.py
-@@ -340,6 +340,29 @@ def _resource_map(resources: SandboxResources) -> dict[str, str]:
+@@ -404,6 +404,29 @@ def _resource_map(resources: SandboxResources) -> dict[str, str]:
      return values
  
  
@@ -42,7 +54,7 @@ index 51ea6020b..c23bcac18 100644
  def _metadata_value(value: Any) -> str:
      normalized = METADATA_VALUE_RE.sub("_", str(value)).strip("._-")
      normalized = normalized[:63].strip("._-")
-@@ -1341,15 +1364,20 @@ class OpenSandboxProvider:
+@@ -1436,15 +1459,20 @@ class OpenSandboxProvider:
          Sandbox, _, _, _, _ = _require_opensandbox_sdk()
          options = OpenSandboxProviderOptions.from_mapping(spec.provider_options)
  
@@ -64,13 +76,13 @@ index 51ea6020b..c23bcac18 100644
 +        if requests is not None:
 +            kwargs["resource_requests"] = _resource_map(requests)
          if spec.image is not None:
-             kwargs["image"] = _to_image_spec(spec.image, options.image_auth)
+             kwargs["image"] = _to_image_spec(spec.image, options.image_auth, options.image_auth_registry)
          if options.snapshot_id is not None:
 diff --git a/tests/unit_tests/test_opensandbox_provider.py b/tests/unit_tests/test_opensandbox_provider.py
-index b09126e63..efee74af9 100644
+index a57e9c573..bbcf75c93 100644
 --- a/tests/unit_tests/test_opensandbox_provider.py
 +++ b/tests/unit_tests/test_opensandbox_provider.py
-@@ -274,6 +274,45 @@ async def test_direct_create_passes_resource_requests_to_sdk_create(
+@@ -312,6 +312,45 @@ async def test_direct_create_passes_resource_requests_to_sdk_create(
          )
  
  
@@ -116,3 +128,6 @@ index b09126e63..efee74af9 100644
  async def test_direct_create_passes_image_auth_to_sdk_create(
      fake_opensandbox_sdk: None,
  ) -> None:
+-- 
+2.56.0
+

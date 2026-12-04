@@ -23,6 +23,8 @@ source "${ROOT}/sites/load.sh" && rl_infra_load "${APERTUS2_DIR}/env"
 export ACCOUNT PARTITION="${PARTITION:-${RUN_PARTITION:-${DEFAULT_PARTITION}}}" JOB_TIME="${JOB_TIME:-05:00:00}" SCRATCH
 # HOME inside the container is not yours; task files find your files under ${oc.env:RL_USER_HOME}.
 export RL_USER_HOME="${HOME}"
+# The pods' user and run labels (task files: ${oc.env:NEMO_GYM_USER,rl-infra} / ${oc.env:NEMO_GYM_RUN_ID}).
+export NEMO_GYM_USER="${NEMO_GYM_USER:-${USER}}" NEMO_GYM_RUN_ID="${NEMO_GYM_RUN_ID:-${RUN}}"
 mkdir -p "${OUT}/configs"
 # pydeps.sh replaces an overlay when its list changes, and running jobs import from it, so a task
 # with a script gets an overlay of its own.
@@ -45,7 +47,8 @@ if [[ -n "${SFT_EXPORT}" ]]; then
     export PYDEPS="${PYDEPS}-apertus2"
     # Relative to SCRATCH, or absolute for an export that stays where it is (e.g. in the store).
     [[ "${SFT_EXPORT}" == /* ]] && SRC="${SFT_EXPORT}" || SRC="${SCRATCH}/${SFT_EXPORT}"
-    export SRC DST="${SCRATCH}/models/$(basename "${SFT_EXPORT}")"
+    STAGE_AS="$(yq r "${RECIPE}" sft_stage_as)"
+    export SRC DST="${SCRATCH}/models/${STAGE_AS:-$(basename "${SFT_EXPORT}")}"
     # An export that already carries the modeling code (MODELING_SOURCE) is linked whole and only read;
     # stage_model.sh checks its hfconverter commit and auto_map.
     if [[ -f "${SRC}/MODELING_SOURCE" ]]; then
@@ -55,10 +58,16 @@ if [[ -n "${SFT_EXPORT}" ]]; then
     fi
 fi
 
+# In-sandbox agents (OpenCode) use a per-sandbox chisel reverse tunnel: the client runs on the node.
+if grep -q "model_tunnel:" "${TASK}"; then
+    export CHISEL_VERSION="${CHISEL_VERSION:-1.12.0}" CHISEL_DIR="${CHISEL_DIR:-${SCRATCH}/chisel}"
+fi
+
 LOG="${OUT}/setup.log"
 echo "== setup (log: ${LOG})"
 { SKIP_VLLM_IMAGE=1 bash "${APERTUS2_DIR}/setup.sh" && bash "${ROOT}/experiments/grpo-chonk/stage_model.sh" \
-    && { [[ -z "${TASK_SCRIPT}" ]] || bash "${APERTUS2_DIR}/setup-gym.sh"; }; } \
+    && { [[ -z "${TASK_SCRIPT}" ]] || bash "${APERTUS2_DIR}/setup-gym.sh"; } \
+    && { [[ -z "${CHISEL_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-chisel.sh"; }; } \
     > "${LOG}" 2>&1 || { tail -n 20 "${LOG}"; echo "ERROR: setup failed, see ${LOG}" >&2; exit 1; }
 
 # The task is merged over the recipe, so it can also override any recipe setting. Its copy drops

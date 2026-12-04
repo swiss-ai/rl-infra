@@ -83,7 +83,7 @@ policy:
     thinking_token_budget: null
     output_format: apertus2
     # Thinking high, as every Apertus 2 run since 2026-11-19.
-    system_prompt_file: ${oc.env:RL_INFRA_DIR}/envs/apertus2-system-high.json
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/envs/apertus2-system.json
     stop_token_ids: [12]
     stop_strings: null
     vllm_cfg:
@@ -182,7 +182,7 @@ env:
           # concurrency: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
           # About the ~300 sandboxes the cluster runs at once (it starts about 1.2 pods per second); a
           # higher cap only adds sandboxes waiting to start, which time out after 600 s and are recreated.
-          concurrency: 1600
+          concurrency: 400
           harbor_datasets:
             # The alias is the left half of every row's instance_id.
             verified:
