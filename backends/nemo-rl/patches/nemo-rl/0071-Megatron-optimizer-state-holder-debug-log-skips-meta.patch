@@ -1,0 +1,33 @@
+From 8dcc0c54d5afa6a2baf1b4969edbe42299cf735a Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 2 Dec 2026 04:49:17 +0100
+Subject: [PATCH] Megatron: optimizer-state-holder debug log skips meta tensors
+
+With SCRATCH_ADAM_MASTER=1 the largest optimizer-state tensor is a meta fp32 master placeholder
+(no storage): every other meta tensor counted as its alias, and the gc.get_objects() scan after
+each checkpoint save took about 6 min on rank 0 while the other ranks waited. Only real tensors
+are candidates now; nothing changes when the master is in host memory.
+---
+ nemo_rl/models/policy/workers/megatron_policy_worker.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 34b5d2480..6170a4994 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -1569,7 +1569,11 @@ class MegatronPolicyWorkerImpl(
+         else:
+             optimizer_state = self.optimizer._get_state()
+         state_dicts = [state for _, state in optimizer_state.items()]
+-        tensors = [v for s in state_dicts for v in s.values() if torch.is_tensor(v)]
++        # Meta tensors (ScratchAdamW's fp32 master placeholders, SCRATCH_ADAM_MASTER=1) have no storage: as the
++        # target, every other meta tensor would count as an alias and the scan below took ~6 min per save.
++        tensors = [
++            v for s in state_dicts for v in s.values() if torch.is_tensor(v) and not v.is_meta
++        ]
+         if not tensors:
+             return
+         target = max(tensors, key=lambda v: v.numel())
+-- 
+2.43.0
+
