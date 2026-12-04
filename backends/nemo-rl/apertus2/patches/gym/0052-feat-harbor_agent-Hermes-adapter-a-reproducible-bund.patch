@@ -1,4 +1,4 @@
-From 9c317376f4269b37528dbd2d6aa8021c33804f37 Mon Sep 17 00:00:00 2001
+From 43417c7ddb70c6c887580fd2dd9836f3fec5b493 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 2 Dec 2026 11:56:20 +0000
 Subject: [PATCH] feat(harbor_agent): Hermes adapter, a reproducible bundle
@@ -28,17 +28,24 @@ against the Gym model server, like PiNemoGym:
   tool_call_ids patched to an identity in the three modules that reference it). Job 1082664
   rejected 10 of 32 rollouts as unresolved_parent because Hermes's rewrites broke the capture
   lineage. Tests: 50 passed, 1 skipped.
+
+- fix: keep the row's own reasoning key when the served form lacks it — the model server's
+  request schema requires the key's presence (without it the pydantic union falls through to
+  the developer param and rejects the request with HTTP 422, job 1084811: all 32 episodes
+  ended at the first assistant turn); the capture itself was perfect (32/32 valid rows, 0
+  unresolved_parent). The vllm_model patch drops a client's own reasoning fields before the
+  capture fingerprint anyway. Tests: 50 passed, 1 skipped.
 ---
  responses_api_agents/harbor_agent/README.md   |  56 +-
  responses_api_agents/harbor_agent/app.py      |  13 +-
  .../custom_agents/hermes_nemo_gym.py          | 378 +++++++++++
- .../hermes_pod/gym_capture_hook.py            | 113 ++++
+ .../hermes_pod/gym_capture_hook.py            | 116 ++++
  .../hermes_pod/install-hermes.sh.j2           |  52 ++
  .../custom_agents/test_hermes_nemo_gym.py     | 603 ++++++++++++++++++
  .../harbor_agent/failure_classes.py           |  42 ++
  .../harbor_agent/tests/test_app.py            |  28 +-
  .../tests/test_failure_classes.py             | 132 ++++
- 9 files changed, 1409 insertions(+), 8 deletions(-)
+ 9 files changed, 1412 insertions(+), 8 deletions(-)
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/hermes_pod/install-hermes.sh.j2
@@ -569,10 +576,10 @@ index 000000000..9032e77a9
 +        pass
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
 new file mode 100644
-index 000000000..e797e9f3c
+index 000000000..74aebab2c
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_pod/gym_capture_hook.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,116 @@
 +"""Kept served history for token capture.
 +
 +Hermes (v0.23.6) rewrites the history it stores and re-sends: it removes thinking blocks,
@@ -636,8 +643,11 @@ index 000000000..e797e9f3c
 +            for key in _SERVED_REASONING_FIELDS:
 +                if key in served:
 +                    message[key] = served[key]
-+                else:
-+                    message.pop(key, None)
++                # NB: a key the served form lacks keeps Hermes's own value: the model
++                # server's request schema requires the key's presence (without it the
++                # pydantic union falls through to the developer param and rejects the
++                # request with HTTP 422, job 1084811) and the vllm_model patch drops a
++                # client's own reasoning fields before the capture fingerprint anyway.
 +        api_messages[index] = message
 +
 +
@@ -746,7 +756,7 @@ index 000000000..dd36c899c
 +echo "installed Hermes $actual at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 new file mode 100644
-index 000000000..0cff7cdd7
+index 000000000..d6590fe96
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 @@ -0,0 +1,603 @@
@@ -1349,7 +1359,7 @@ index 000000000..0cff7cdd7
 +    ]
 +    hook._send_served_messages(api_messages)
 +    assert api_messages[1] == {"role": "assistant", "content": "served text",
-+                               "reasoning_content": "served reasoning"}
++                               "reasoning": "hermes reasoning", "reasoning_content": "served reasoning"}
 +
 +    # the tool call ids are kept as the model server served them (no digest rename)
 +    assert hook._keep_served_tool_call_ids([1, 2]) == [1, 2]
