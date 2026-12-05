@@ -15,10 +15,10 @@ Subject: [PATCH] feat(harbor_agent): OpenHands SDK adapter for in-pod GRPO
 
 diff --git a/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
 new file mode 100644
-index 00000000..98af3de6
+index 00000000..c3c17b25
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,367 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -89,6 +89,49 @@ index 00000000..98af3de6
 +# affinity to 2 virtual CPUs (when taskset is present) caps runtime thread pools while gVisor still
 +# schedules guest threads across host CPUs.
 +CPU_AFFINITY_PREFIX = "(command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 $$ >/dev/null 2>&1 || true); "
++
++# Injected into the uploaded runner so ActionEvent.tool_call preserves the exact raw tool_call
++# emitted by the LLM (name + arguments) while still executing the normalized action and tool_name.
++# Without this, OpenHands SDK alias normalization (e.g. str_replace -> file_editor, bash -> terminal)
++# rewrites assistant history between turns and breaks NeMo Gym token-capture parent lineage.
++_RAW_TOOL_CALL_HOOK = """
++def _install_raw_tool_call_preservation():
++    from openhands.sdk.agent.agent import Agent as _OHAgent
++    from openhands.sdk.event import ActionEvent as _OHActionEvent
++
++    _orig_get_action_event = _OHAgent._get_action_event
++
++    def _preserving_get_action_event(self, tool_call, *args, **kwargs):
++        raw_tc = tool_call
++        if "on_event" in kwargs and callable(kwargs["on_event"]):
++            orig_cb = kwargs["on_event"]
++
++            def _cb(ev):
++                if isinstance(ev, _OHActionEvent) and ev.action is not None and ev.tool_call_id == raw_tc.id:
++                    ev = ev.model_copy(update={"tool_call": raw_tc})
++                return orig_cb(ev)
++
++            kwargs["on_event"] = _cb
++        elif len(args) >= 3 and callable(args[2]):
++            orig_cb = args[2]
++
++            def _cb(ev):
++                if isinstance(ev, _OHActionEvent) and ev.action is not None and ev.tool_call_id == raw_tc.id:
++                    ev = ev.model_copy(update={"tool_call": raw_tc})
++                return orig_cb(ev)
++
++            args = args[:2] + (_cb,) + args[3:]
++
++        res = _orig_get_action_event(self, tool_call, *args, **kwargs)
++        if isinstance(res, _OHActionEvent) and res.action is not None and res.tool_call_id == raw_tc.id:
++            res = res.model_copy(update={"tool_call": raw_tc})
++        return res
++
++    _OHAgent._get_action_event = _preserving_get_action_event
++
++
++_install_raw_tool_call_preservation()
++"""
 +
 +# Connection keys owned by Harbor/NeMo Gym; never allow openhands_llm_config overlays to override them.
 +_PROTECTED_LLM_KEYS = frozenset(
@@ -254,6 +297,17 @@ index 00000000..98af3de6
 +    def _runner_script_path(self) -> Path:
 +        return Path(harbor_openhands_sdk.__file__).parent / "openhands_sdk_runner.py"
 +
++    @staticmethod
++    def _build_runner_script(runner_source: str) -> str:
++        anchor = "if __name__ == \"__main__\":"
++        if anchor in runner_source:
++            return runner_source.replace(anchor, _RAW_TOOL_CALL_HOOK + "\n" + anchor, 1)
++        return runner_source + "\n" + _RAW_TOOL_CALL_HOOK
++
++    def populate_context_post_run(self, context: AgentContext) -> None:
++        # Tokens come from Gym model-server capture, not from ATIF trajectory conversion.
++        pass
++
 +    async def install(self, environment: BaseEnvironment) -> None:
 +        if self._install_method == "upload":
 +            archive = self._local_archive()
@@ -277,7 +331,7 @@ index 00000000..98af3de6
 +
 +        runner_src = self._runner_script_path()
 +        local_runner = self.logs_dir / "run_agent.py"
-+        local_runner.write_text(runner_src.read_text())
++        local_runner.write_text(self._build_runner_script(runner_src.read_text()))
 +        await environment.upload_file(source_path=local_runner, target_path=REMOTE_RUNNER_PATH)
 +        await environment.exec(command=f"chmod 755 {shlex.quote(REMOTE_RUNNER_PATH)}", user="root")
 +
@@ -361,10 +415,10 @@ index 00000000..63ef9ba0
 +    "import openhands.sdk, openhands.tools.terminal, openhands.tools.file_editor, openhands.tools.task_tracker"
 diff --git a/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
 new file mode 100644
-index 00000000..30aed88b
+index 00000000..676c9ccf
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,160 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Unit tests for OpenHandsNemoGym."""
@@ -507,6 +561,21 @@ index 00000000..30aed88b
 +
 +def test_check_model_credentials_allows_empty_host_env():
 +    assert OpenHandsNemoGym.check_model_credentials(None, kwargs={}, env={}) is None
--- 
-2.43.0
-
++
++
++def test_populate_context_post_run_is_noop(tmp_path: Path) -> None:
++    from harbor.models.agent.context import AgentContext
++
++    agent = _make_agent(tmp_path)
++    ctx = AgentContext()
++    agent.populate_context_post_run(ctx)
++    assert ctx.is_empty()
++
++
++def test_build_runner_script_injects_raw_tool_call_hook() -> None:
++    src = "def main():\n    pass\n\nif __name__ == \"__main__\":\n    main()\n"
++    patched = OpenHandsNemoGym._build_runner_script(src)
++    hook_idx = patched.index("_install_raw_tool_call_preservation()")
++    main_idx = patched.index("if __name__ == \"__main__\":")
++    assert hook_idx < main_idx
++    compile(patched, "run_agent.py", "exec")

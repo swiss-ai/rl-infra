@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <kpitas@cscs.ch>
+Date: Mon, 20 Apr 2026 00:00:00 +0000
+Subject: [PATCH] fix(token_id_capture): recognize OpenHands malformed tool-call echo
+
+OpenHands SDK replaces unparseable tool-call JSON arguments with
+{"_openhands_malformed_tool_call": true, "error": "..."} when echoing
+assistant history on subsequent turns. Map this sentinel to
+_UNPARSEABLE_ARGUMENTS in _tool_identity (matching OpenCode's invalid
+tool repair) so multi-turn token-capture lineage stays resolved.
+---
+diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
+--- a/nemo_gym/token_id_capture/fingerprint.py
++++ b/nemo_gym/token_id_capture/fingerprint.py
+@@ -272,6 +272,8 @@
+         repaired = _repaired_tool_name(arguments)
+         if repaired is not None:
+             return call_id, repaired, _UNPARSEABLE_ARGUMENTS
++    if call_id and _is_openhands_malformed_tool_call(arguments):
++        return call_id, name, _UNPARSEABLE_ARGUMENTS
+     if call_id and isinstance(arguments, str) and not _is_json(arguments):
+         return call_id, name, _UNPARSEABLE_ARGUMENTS
+     return call_id, name, canonicalize_tool_arguments(arguments)
+@@ -292,6 +294,20 @@
+     return tool
+ 
+ 
++def _is_openhands_malformed_tool_call(arguments: Any) -> bool:
++    """Return True when OpenHands SDK replaced unparseable tool arguments with its error sentinel."""
++    if isinstance(arguments, str):
++        try:
++            arguments = json.loads(arguments)
++        except (TypeError, ValueError):
++            return False
++    return (
++        isinstance(arguments, dict)
++        and arguments.get("_openhands_malformed_tool_call") is True
++        and isinstance(arguments.get("error"), str)
++    )
++
++
+ def _is_json(value: str) -> bool:
+     try:
+         json.loads(value)
+diff --git a/tests/unit_tests/test_conversation_fingerprint.py b/tests/unit_tests/test_conversation_fingerprint.py
+--- a/tests/unit_tests/test_conversation_fingerprint.py
++++ b/tests/unit_tests/test_conversation_fingerprint.py
+@@ -143,3 +143,32 @@
+         assistant_fingerprint(responses_with_empty_message),
+     }
+     assert len(fingerprints) == 1
++
++
++def test_openhands_malformed_tool_call_matches_served_unparseable_arguments():
++    served = {
++        "role": "assistant",
++        "content": None,
++        "tool_calls": [
++            {
++                "id": "chatcmpl-tool-b1c7577218717315",
++                "type": "function",
++                "function": {"name": "task_tracker", "arguments": "{\"command\":\"view\"},{\"extra\":1}"},
++            }
++        ],
++    }
++    echoed = {
++        "role": "assistant",
++        "content": None,
++        "tool_calls": [
++            {
++                "id": "chatcmpl-tool-b1c7577218717315",
++                "type": "function",
++                "function": {
++                    "name": "task_tracker",
++                    "arguments": "{\"_openhands_malformed_tool_call\": true, \"error\": \"Extra data\"}",
++                },
++            }
++        ],
++    }
++    assert assistant_fingerprint([served]) == assistant_fingerprint([echoed])

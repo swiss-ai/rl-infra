@@ -157,6 +157,9 @@ env:
       responses_api_models:
         vllm_model:
           uses_interleaved_reasoning: false
+          # Propagate 400 context-overflow errors so vllm_model does not return a synthetic
+          # chtcmpl-123 response without ng_commit_coords (which poisons token-capture lineage).
+          propagate_context_overflow_errors: true
           # Belt-and-suspenders: ensure every OpenHands chat-completions request matches train sampling.
           sampling_overrides:
             temperature: ${policy.generation.temperature}
