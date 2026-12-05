@@ -66,13 +66,18 @@ fi
 if grep -q "codex_archive_dir:" "${TASK}"; then
     export CODEX_VERSION="${CODEX_VERSION:-0.174.0}" CODEX_DIR="${CODEX_DIR:-${SCRATCH}/codex}"
 fi
+# In-sandbox OpenHands SDK uploads the portable x86_64 bundle from OPENHANDS_DIR into each pod.
+if grep -q "openhands_archive_dir:" "${TASK}"; then
+    export OPENHANDS_VERSION="${OPENHANDS_VERSION:-1.66.0}" OPENHANDS_DIR="${OPENHANDS_DIR:-${SCRATCH}/openhands}"
+fi
 
 LOG="${OUT}/setup.log"
 echo "== setup (log: ${LOG})"
 { SKIP_VLLM_IMAGE=1 bash "${APERTUS2_DIR}/setup.sh" && bash "${ROOT}/experiments/grpo-chonk/stage_model.sh" \
     && { [[ -z "${TASK_SCRIPT}" ]] || bash "${APERTUS2_DIR}/setup-gym.sh"; } \
     && { [[ -z "${CHISEL_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-chisel.sh"; } \
-    && { [[ -z "${CODEX_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-codex.sh"; }; } \
+    && { [[ -z "${CODEX_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-codex.sh"; } \
+    && { [[ -z "${OPENHANDS_DIR:-}" ]] || bash "${APERTUS2_DIR}/fetch-openhands.sh"; }; } \
     > "${LOG}" 2>&1 || { tail -n 20 "${LOG}"; echo "ERROR: setup failed, see ${LOG}" >&2; exit 1; }
 
 # The task is merged over the recipe, so it can also override any recipe setting. Its copy drops
