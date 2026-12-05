@@ -1,23 +1,9 @@
-From 25b63e5aa80263b656946054c8217fe04e2d2eb9 Mon Sep 17 00:00:00 2001
-From: Konstantinos Pitas <cwstas2007@hotmail.com>
-Date: Fri, 4 Dec 2026 20:49:13 +0100
-Subject: [PATCH] feat(harbor_agent): Codex adapter for in-pod GRPO rollouts
-
----
- .../custom_agents/codex_nemo_gym.py           | 320 ++++++++++++++++++
- .../codex_pod/install-codex-binary.sh.j2      | 130 +++++++
- .../harbor_agent/tests/test_codex_nemo_gym.py | 174 ++++++++++
- 3 files changed, 624 insertions(+)
- create mode 100644 responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
- create mode 100644 responses_api_agents/harbor_agent/custom_agents/codex_pod/install-codex-binary.sh.j2
- create mode 100644 responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py
-
 diff --git a/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
 new file mode 100644
-index 00000000..563e5575
+index 00000000..7659bd36
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,322 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -265,7 +251,12 @@ index 00000000..563e5575
 +            "check_for_update_on_startup": False,
 +            "disable_paste_burst": True,
 +            # Disable mid-rollout auto-compaction so token capture sees one continuous chain.
++            # Codex 0.174.0 forces compaction whenever active_context_tokens reaches
++            # model_context_window * effective_context_window_percent / 100 even if
++            # model_auto_compact_token_limit is huge, so both limits must be raised.
++            "model_context_window": DISABLE_AUTO_COMPACT_TOKENS,
 +            "model_auto_compact_token_limit": DISABLE_AUTO_COMPACT_TOKENS,
++            "model_post_turn_compact_threshold_percent": 0,
 +            "analytics": {"enabled": False},
 +            # Disable sub-agents cleanly (Codex 0.174.0 uses [agents].enabled instead of deprecated
 +            # [features].multi_agent).
@@ -284,9 +275,6 @@ index 00000000..563e5575
 +                }
 +            },
 +        }
-+        context = self._model_info.get("max_input_tokens") or self._model_info.get("max_tokens")
-+        if context:
-+            config["model_context_window"] = int(context)
 +        return deep_merge(config, self._codex_config_overlay)
 +
 +    def codex_env(self) -> dict[str, str]:
@@ -476,10 +464,10 @@ index 00000000..21062936
 +echo "installed codex ($actual) at $dest"
 diff --git a/responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py b/responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py
 new file mode 100644
-index 00000000..ff2fbc27
+index 00000000..180c0c0f
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/tests/test_codex_nemo_gym.py
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,176 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +import hashlib
@@ -591,7 +579,9 @@ index 00000000..ff2fbc27
 +    assert "disable_paste_burst" not in cfg
 +    assert cfg["agents"] == {"enabled": False}
 +    assert cfg["analytics"] == {"enabled": False}
-+    assert cfg["model_context_window"] == 16384
++    assert cfg["model_context_window"] == 999_999_999
++    assert cfg["model_auto_compact_token_limit"] == 999_999_999
++    assert cfg["model_post_turn_compact_threshold_percent"] == 0
 +    provider = cfg["model_providers"][PROVIDER_ID]
 +    assert provider["base_url"] == "http://127.0.0.1:8000/ng-rollout/r0/v1"
 +    assert provider["wire_api"] == "responses"
@@ -654,6 +644,3 @@ index 00000000..ff2fbc27
 +    agent = _make_agent(tmp_path)
 +    ctx = SimpleNamespace()
 +    assert agent.populate_context_post_run(ctx) is None
--- 
-2.43.0
-
