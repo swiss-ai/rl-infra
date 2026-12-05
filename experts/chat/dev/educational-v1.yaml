@@ -76,8 +76,8 @@ env:
       num_nodes: 2
       generation:
         vllm_cfg:
-          # 8192 in the shared server file is too short for a full 8-turn dialogue judge prompt.
-          max_model_len: 16384
+          # 8192/16384 can clip very long 8-turn dialogue judge prompts; 32768 avoids pool_errors.
+          max_model_len: 32768
   math:
     reward_frame: claim
   tutoring:
