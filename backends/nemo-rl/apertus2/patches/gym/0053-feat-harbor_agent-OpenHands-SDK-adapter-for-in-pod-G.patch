@@ -1,24 +1,24 @@
-From f05717cb1ffba053ba25135000f4f73eefbd3d8b Mon Sep 17 00:00:00 2001
+From 3ef91affd7e9e3578b570724fe93eb253fe2f76a Mon Sep 17 00:00:00 2001
 From: Konstantinos Pitas <cwstas2007@hotmail.com>
-Date: Sat, 5 Dec 2026 12:07:12 +0100
+Date: Sat, 5 Dec 2026 12:45:23 +0100
 Subject: [PATCH] feat(harbor_agent): OpenHands SDK adapter for in-pod GRPO
  rollouts
 
 ---
- .../custom_agents/openhands_nemo_gym.py       | 308 ++++++++++++++++++
+ .../custom_agents/openhands_nemo_gym.py       | 313 ++++++++++++++++++
  .../install-openhands-bundle.sh.j2            |  21 ++
- .../tests/test_openhands_nemo_gym.py          | 138 ++++++++
- 3 files changed, 467 insertions(+)
+ .../tests/test_openhands_nemo_gym.py          | 142 ++++++++
+ 3 files changed, 476 insertions(+)
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
  create mode 100644 responses_api_agents/harbor_agent/custom_agents/openhands_pod/install-openhands-bundle.sh.j2
  create mode 100644 responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
 
 diff --git a/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
 new file mode 100644
-index 00000000..29061a34
+index 00000000..98af3de6
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,313 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -123,6 +123,11 @@ index 00000000..29061a34
 +
 +
 +class OpenHandsNemoGym(OpenHandsSDK):
++    @classmethod
++    def check_model_credentials(cls, connection, *, kwargs, env, explicit_env=None):
++        # Credentials and api_base are injected per rollout by harbor_agent (api_key defaults to EMPTY).
++        return None
++
 +    @classmethod
 +    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
 +        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
@@ -356,10 +361,10 @@ index 00000000..63ef9ba0
 +    "import openhands.sdk, openhands.tools.terminal, openhands.tools.file_editor, openhands.tools.task_tracker"
 diff --git a/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
 new file mode 100644
-index 00000000..164e1ce6
+index 00000000..30aed88b
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,142 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Unit tests for OpenHandsNemoGym."""
@@ -498,6 +503,10 @@ index 00000000..164e1ce6
 +    assert REMOTE_INSTRUCTION_PATH in [
 +        call.kwargs["target_path"] for call in env.upload_file.call_args_list
 +    ]
++
++
++def test_check_model_credentials_allows_empty_host_env():
++    assert OpenHandsNemoGym.check_model_credentials(None, kwargs={}, env={}) is None
 -- 
 2.43.0
 
