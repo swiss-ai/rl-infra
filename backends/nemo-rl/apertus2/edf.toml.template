@@ -47,7 +47,7 @@ NRL_DISABLE_NUMA_BINDING = "1"
 
 SCRATCH = "@@SCRATCH@@"
 HF_HOME = "@@SCRATCH@@/huggingface/"
-VLLM_CACHE_ROOT = "@@SCRATCH@@/vllm_cache"
+VLLM_CACHE_ROOT = "@@SCRATCH@@/vllm_cache_v03_20261205"
 FLASHINFER_WORKSPACE_BASE = "@@SCRATCH@@/.cache/flashinfer"
 XDG_CACHE_HOME = "@@SCRATCH@@/.cache"
 UV_CACHE_DIR = "@@UV_CACHE_DIR@@"
