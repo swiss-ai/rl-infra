@@ -1,0 +1,23 @@
+# STEM expert on Chonk SFT v0.3 at 64K with truncated answers left out of the loss: chonk-sftv03-stem-64k.yaml (eight
+# environments, thinking high, 135 steps, validation every 20 steps, CP 8 over KCP, 16 trainer + 32 vLLM + 1 judge
+# node) with NeMo-RL's overlong filtering (a truncated answer gets loss weight 0, after the group's advantages are
+# computed) and no truncation reward rule (reward_shaping off: a truncated answer is graded like any other; 96-100% of
+# them have no claim and score 0). Tests whether the reward-0 rule caused the learned-then-lost AIME problems
+# (rl-failure-analysis/aime_regression_analysis.md). Checkpoints every 20 steps, all kept.
+#   RUN=sftv03-stem-64k-overlong-49n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#   bash run.sh experts/stem/dev/chonk-sftv03-stem-64k-overlong.yaml
+defaults: ../base.yaml
+recipe: recipes/chonk-sftv03.yaml
+size: ultra
+job_time: "3-00:00:00"
+context: 65536
+
+grpo:
+  overlong_filtering: true
+  reward_shaping:
+    enabled: false
+
+checkpointing:
+  save_period: 20
+  keep_top_k: 7
