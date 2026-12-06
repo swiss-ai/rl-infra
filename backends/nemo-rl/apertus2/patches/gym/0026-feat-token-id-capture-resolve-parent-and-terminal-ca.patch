@@ -1,0 +1,1333 @@
+From 5fdedeef10ec680f1a616e35b4d383f3d86ffd5c Mon Sep 17 00:00:00 2001
+From: Lin Jia <linj@nvidia.com>
+Date: Fri, 16 Oct 2026 17:22:51 +0000
+Subject: [PATCH 26/54] feat(token-id-capture): resolve parent and terminal
+ call by tool-call ids (#4014)
+
+Backport of NVIDIA-NeMo/Gym 8618fe0ba (#4014, 2026-10-16) onto the pin 267305e2a
+and our capture patches. A harness that echoes a served turn with rewritten tool
+arguments (pi: arguments that failed to parse come back as "{}", repaired JSON is
+re-serialized; edit arguments are normalized in place) keeps its lineage through
+the argument-insensitive tool_call_turn key instead of poisoning the rest of the
+rollout.
+
+Adaptations to the pin:
+- terminal.py: the fourth (tool-call ids) content reading without the
+  ``identified`` bookkeeping of the item-id witness (f4e8741ee), which the pin
+  lacks; the reasoning-item change of the trailing block is kept.
+- test_terminal_attribution.py imports pytest (the pin's version did not).
+- test_token_capture_integration.py: the edited Responses text item carries
+  "annotations": [] (the pin's output_text schema requires it; upstream relaxed it later).
+- Dropped 5 tests (8 cases) that need upstream code the pin does not have:
+  test_terminal_strict_witnesses_precede_same_id_fallback_siblings (item-id
+  witness, f4e8741ee), test_terminal_tool_fallback_preserves_finish_reason_identity
+  (finish_reason_resolved, d5b28928f/949198c04),
+  test_custody_column_survives_restart_and_checkpoint_import,
+  test_legacy_custody_rows_are_strict_only_and_replay_is_idempotent,
+  test_unversioned_custody_row_cannot_use_persisted_fallback_key
+  (FileLineageStore.export_rows, checkpointing 4d714e0c3).
+
+Upstream message:
+
+## What does this PR do?
+
+Preserve token-capture ancestry when a harness echoes a complete served
+model turn but rewrites its tool arguments, as Claude Code does for Bash
+commands and Edit defaults. The fallback requires matching tool IDs,
+names, order and non-tool assistant content, plus the recorded request
+context; inserted, missing or changed model output and ambiguous token
+sequences remain unresolved.
+
+Both local token logs and external-staging custody ledgers now retain
+this complete-turn key, return `tool_call_turn` when it supplies the
+parent, and reuse the parent's original staged tokens. Existing custody
+rows without the new optional key remain strict-only, identical replays
+remain idempotent, and checkpoint import/export preserves new keys. This
+deliberately narrows #3301's rejection of edited echoes to permit
+argument-only rewrites while continuing to reject text, tool-name, ID
+and item changes.
+
+Terminal attribution skips token-free custody rows for the
+argument-insensitive reading, rejects IDs reused in earlier transcript
+turns, and treats interleaved reasoning consistently. Strict witnesses
+still take precedence, conflicting witnesses fail closed, and the merge
+with #3973 preserves the distinction between a uniquely identified
+serving and token-identical retries with different finish reasons.
+Custody-only terminal attribution still relies on its existing
+IDs/fingerprints; this PR does not add output items to custody records.
+
+The file-ledger implementation in #4553 should be updated to use this
+complete-turn key when that branch integrates #4014, rather than
+reintroducing its older ID-only match. No separate issue is needed for
+the defects addressed by the inline review.
+
+## Validation
+
+- Source-bound native Python 3.13 run: **1,425 passed**, covering
+`test_tool_call_turn_fallback.py`,
+`test_tool_call_turn_lineage_store.py`, `test_token_id_capture.py`,
+`test_terminal_attribution.py`, `test_conversation_fingerprint.py`,
+`test_external_capture_handlers.py`, `test_trajectory_builder.py`, all
+`test_token_capture_*.py`, and the complete
+`responses_api_models/vllm_model/tests/` suite.
+- New regression controls: **9 failed before / passed after** for
+interleaved reasoning and reused terminal IDs; one additional
+finish-reason identity regression failed before the main-integration
+fix. Tests also exercise durable-store restart/checkpoint compatibility,
+strict precedence, ambiguity, identical retries, version guards, and
+HTTP continuations consuming the exact original staged token prefix.
+- `pre-commit run --all-files` and `git diff --check`: passed; the
+private guardwords catalog was unavailable, so that hook skipped its
+private-catalog scan. The formatter changed one test file; its 65 cases
+passed again on final head `a791afff6f875a53908420df5198cf30a9feeab7`.
+
+## Rollouts and compatibility
+
+No fresh live-model rollout was run for this revision; HTTP routing,
+conversion, lineage, admission and worker capture helpers are exercised
+with CPU generation/staging doubles. The earlier report of several
+thousand Claude Code training rollouts is historical author-provided
+evidence, not validation of this revised head. Argument-only echoes may
+become trainable where they previously failed attribution; this changes
+sample eligibility, not verifier scores, and requires Ananth's review
+and required CI before merge.
+
+---------
+
+Signed-off-by: Lin Jia <linj@nvidia.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: Pranav Prashant Thombre <pthombre@nvidia.com>
+Signed-off-by: Philip Mueller <claude@philipmueller.ch>
+---
+ nemo_gym/token_id_capture/fingerprint.py      |  49 ++++
+ nemo_gym/token_id_capture/lineage.py          | 156 +++++++----
+ nemo_gym/token_id_capture/terminal.py         |  50 +++-
+ .../tests/test_token_capture_integration.py   |  66 ++++-
+ tests/unit_tests/test_terminal_attribution.py |  75 ++++-
+ tests/unit_tests/test_token_id_capture.py     |  66 +++++
+ .../test_tool_call_turn_fallback.py           | 263 ++++++++++++++++++
+ .../test_tool_call_turn_lineage_store.py      | 242 ++++++++++++++++
+ 8 files changed, 901 insertions(+), 66 deletions(-)
+ create mode 100644 tests/unit_tests/test_tool_call_turn_fallback.py
+ create mode 100644 tests/unit_tests/test_tool_call_turn_lineage_store.py
+
+diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
+index babea33db..70b1b6ab9 100644
+--- a/nemo_gym/token_id_capture/fingerprint.py
++++ b/nemo_gym/token_id_capture/fingerprint.py
+@@ -305,3 +305,52 @@ def _update_field(hasher: Any, tag: bytes, value: str) -> None:
+     hasher.update(tag)
+     hasher.update(len(encoded).to_bytes(8, "big"))
+     hasher.update(encoded)
++
++
++def tool_call_turn_fingerprint(items: list[dict]) -> str:
++    """Fingerprint a complete model turn while tolerating rewritten tool arguments.
++
++    Every tool ID and name, their order, and all non-tool assistant content must
++    agree. Missing/duplicate IDs abstain; they cannot identify a served call.
++    Chat/Anthropic bundled turns and Responses items use the same canonical
++    fields as the strict fingerprint. Empty assistant items remain accounted for.
++    This fallback key supplements the versioned content fingerprint and the
++    request-context digest in both in-memory and durable lineage indexes.
++    """
++    hasher = hashlib.sha256(b"nemo-gym-tool-call-turn")
++    seen_ids: set[str] = set()
++    for item in items or []:
++        if not isinstance(item, dict):
++            raise ValueError(f"request item is not an object: {type(item).__name__}")
++        if not _is_assistant_authored(item):
++            continue
++        content = _content_of(item.get("content"))
++        tools = _tools_of(item)
++        if not content and not tools:
++            _update_field(hasher, b"\x05", "empty-assistant")
++        for content_type, payload in content:
++            _update_field(hasher, b"\x00", content_type)
++            _update_field(hasher, b"\x01", payload)
++        for call_id, name, _arguments in tools:
++            if not call_id or not name or call_id in seen_ids:
++                return ""
++            seen_ids.add(call_id)
++            _update_field(hasher, b"\x02", call_id)
++            _update_field(hasher, b"\x03", name)
++    return hasher.hexdigest() if seen_ids else ""
++
++
++def trailing_assistant_turn(messages: list[dict]) -> list[dict]:
++    """Return the last model turn, skipping trailing user/tool results.
++
++    Standalone reasoning belongs to the turn even though fingerprints omit it.
++    It must not split interleaved text and tool calls into different turns.
++    """
++    items = [m for m in messages or [] if isinstance(m, dict)]
++    end = len(items)
++    while end > 0 and not (_is_assistant_authored(items[end - 1]) or items[end - 1].get("type") == "reasoning"):
++        end -= 1
++    start = end
++    while start > 0 and (_is_assistant_authored(items[start - 1]) or items[start - 1].get("type") == "reasoning"):
++        start -= 1
++    return items[start:end]
+diff --git a/nemo_gym/token_id_capture/lineage.py b/nemo_gym/token_id_capture/lineage.py
+index d1e12283f..87bdbb5af 100644
+--- a/nemo_gym/token_id_capture/lineage.py
++++ b/nemo_gym/token_id_capture/lineage.py
+@@ -54,6 +54,8 @@ from nemo_gym.token_id_capture.fingerprint import (
+     FINGERPRINT_VERSION,
+     assistant_fingerprint,
+     conversation_digest,
++    tool_call_turn_fingerprint,
++    trailing_assistant_turn,
+ )
+ from nemo_gym.token_id_capture.fingerprint import (
+     canonicalize_tool_arguments as canonicalize_tool_arguments,
+@@ -229,6 +231,9 @@ class RolloutLineage:
+ 
+     by_fingerprint: dict[str, list[str]] = field(default_factory=dict)
+     by_call_id: dict[str, LineageNode] = field(default_factory=dict)
++    # Full model-turn identity, ignoring only tool arguments. A known ID alone
++    # must not attach additional, missing, or altered model output to a parent.
++    by_tool_call_turn: dict[str, list[str]] = field(default_factory=dict)
+     # Cache the cumulative token count for memory bounds.
+     total_tokens: int = 0
+ 
+@@ -248,22 +253,48 @@ class RolloutLineage:
+             for call_id in call_ids
+             if (node := self.by_call_id.get(call_id)) is not None and self._continues(node, messages)
+         ]
++        reason = ""
++        if not candidates:
++            # Only arguments may differ, and every model item after the recorded
++            # context must belong to the captured output turn.
++            candidates = self._candidates_by_tool_call_turn(messages)
++            reason = "tool_call_turn"
+         if len(candidates) > 1:
+-            # Calls with identical cumulative tokens are interchangeable.
+-            # Keep different token sequences unresolved.
++            # Calls with identical cumulative tokens are interchangeable on either path.
+             digests = {(node.digest, node.cum_len) for node in candidates}
+             if len(digests) == 1 and candidates[0].digest:
+                 candidates = [min(candidates, key=lambda node: node.call_id)]
+         if len(candidates) != 1:
+             return ParentResolutionStatus.UNRESOLVED, None, "no_match" if not candidates else "ambiguous"
+-        return ParentResolutionStatus.RESOLVED, candidates[0], ""
++        return ParentResolutionStatus.RESOLVED, candidates[0], reason
++
++    def _candidates_by_tool_call_turn(self, messages: list[dict]) -> list["LineageNode"]:
++        """Find complete output turns with unchanged context and only rewritten arguments."""
++        key = tool_call_turn_fingerprint(trailing_assistant_turn(messages))
++        if not key:
++            return []
++        return [
++            node
++            for call_id in self.by_tool_call_turn.get(key) or []
++            if (node := self.by_call_id.get(call_id)) is not None
++            and self._continues(node, messages)
++            # The context check covers the prefix, while the lookup covers only
++            # the trailing turn. Account for every model item between them too.
++            and tool_call_turn_fingerprint(messages[node.context_len :]) == key
++        ]
++
++    def _index_tool_call_turn(self, call_id: str, response_items: list[dict]) -> None:
++        """Index a newly admitted call's complete output, omitting only tool arguments."""
++        key = tool_call_turn_fingerprint(response_items)
++        if key:
++            self.by_tool_call_turn.setdefault(key, []).append(call_id)
+ 
+     def resolve(self, messages: list[dict]) -> LineageResolution:
+         """Return the immutable parent decision for this request.
+ 
+         A request without model-authored history is a root.
+         A request with unverified history is unresolved.
+-        Never guess among calls with identical output.
++        Calls with identical cumulative tokens resolve to the smallest call ID.
+         """
+         status, node, reason = self.resolve_node(messages)
+         if status != ParentResolutionStatus.RESOLVED:
+@@ -272,6 +303,7 @@ class RolloutLineage:
+             raise ValueError("metadata-only lineage node requires caller-side materialization")
+         return LineageResolution(
+             ParentResolutionStatus.RESOLVED,
++            reason=reason,
+             match=LineageMatch(
+                 model_call_id=node.call_id,
+                 cumulative_token_ids=tuple(node.cum_tokens),
+@@ -329,6 +361,7 @@ class RolloutLineage:
+         self.total_tokens += node.cum_len
+         self.by_call_id[entry.model_call_id] = node
+         self.by_fingerprint.setdefault(entry.continuation_fingerprint, []).append(entry.model_call_id)
++        self._index_tool_call_turn(entry.model_call_id, list(entry.output_items or []))
+ 
+     def record(
+         self,
+@@ -346,7 +379,9 @@ class RolloutLineage:
+         """Index a completed call by its continuation fingerprint.
+ 
+         ``context_len`` counts the request items before the model response.
+-        The default assumes one synthesized response item.
++        The default assumes one synthesized response item. Multi-item responses
++        (for example, text plus tool calls) must pass the request item count explicitly
++        so the fallback indexes the complete output turn.
+         ``cum_len`` must be passed explicitly for token-free custody rows,
+         where ``cum_tokens`` is empty; a child's ``prev_len`` reads it.
+         """
+@@ -373,6 +408,7 @@ class RolloutLineage:
+         fingerprint = assistant_fingerprint(messages)
+         if fingerprint:
+             self.by_fingerprint.setdefault(fingerprint, []).append(call_id)
++        self._index_tool_call_turn(call_id, list((messages or [])[node.context_len :]))
+ 
+ 
+ class LineageIndex:
+@@ -470,17 +506,18 @@ class InMemoryLineageStore:
+             if existing != row:
+                 raise ValueError(f"conflicting lineage record for model call {record.model_call_id}")
+             return
+-        self.index.for_rollout(commit.rollout_id).record(
+-            record.model_call_id,
+-            list(commit.request_items) + list(commit.response_items),
+-            [],
+-            record.cumulative_hash,
+-            context_len=len(commit.request_items),
+-            staging_key=record.staging_key,
+-            parent_staging_chain=list(commit.staging_chain),
+-            cum_len=record.cum_len,
+-            chain_hash=record.chain_hash,
+-        )
++        if record.fingerprint_version == FINGERPRINT_VERSION:
++            self.index.for_rollout(commit.rollout_id).record(
++                record.model_call_id,
++                list(commit.request_items) + list(commit.response_items),
++                [],
++                record.cumulative_hash,
++                context_len=len(commit.request_items),
++                staging_key=record.staging_key,
++                parent_staging_chain=list(commit.staging_chain),
++                cum_len=record.cum_len,
++                chain_hash=record.chain_hash,
++            )
+         rows.append(row)
+ 
+     async def record_failure(self, rollout_id: str, model_call_id: str, reason: str) -> None:
+@@ -698,6 +735,7 @@ class IncrementalLineageStore:
+             )
+             return LineageResolution(
+                 ParentResolutionStatus.RESOLVED,
++                reason=reason,
+                 match=LineageMatch(
+                     model_call_id=node.call_id,
+                     cumulative_token_ids=tuple(tokens),
+@@ -784,7 +822,7 @@ class FileLineageStore(IncrementalLineageStore):
+         return entries
+ 
+     # --- CaptureLedger surface -------------------------------------------
+-    # External staging commits token-bearing ledger rows through ``record``
++    # External staging commits token-free custody rows through ``record``
+     # instead of TokenEntry JSONL, so resolution falls back to those rows
+     # when the incremental entry index has no match.
+ 
+@@ -847,41 +885,52 @@ class FileLineageStore(IncrementalLineageStore):
+ 
+     def _resolve(self, rollout_id: str, request_items: list[dict]) -> LineageResolution:
+         resolution = super()._resolve(rollout_id, request_items)
+-        if resolution.status != ParentResolutionStatus.UNRESOLVED:
++        if resolution.status != ParentResolutionStatus.UNRESOLVED or resolution.reason != "no_match":
+             return resolution
+-        match = self._resolve_row(rollout_id, request_items)
+-        if match is not None:
+-            return LineageResolution(ParentResolutionStatus.RESOLVED, match=match)
+-        return resolution
++        return self._resolve_row(rollout_id, request_items)
+ 
+-    def _resolve_row(self, rollout_id: str, request_items: list[dict]) -> LineageMatch | None:
+-        fingerprint = assistant_fingerprint(request_items)
+-        if not fingerprint:
+-            return None
++    def _resolve_row(self, rollout_id: str, request_items: list[dict]) -> LineageResolution:
++        """Apply the shared matcher to versioned, token-free custody metadata.
++
++        Older ledgers lack ``tool_call_turn_fingerprint`` and remain strict-only:
++        custody rows have no output items from which to reconstruct a safe key.
++        ``_read`` refreshes appended rows, including their new optional column.
++        """
+         with self._locked(rollout_id):
+-            # Failure rows and fingerprints from incompatible algorithms cannot resolve as parents.
+-            records = [
+-                record
++            records = {
++                str(record["model_call_id"]): record
+                 for record in self._read(rollout_id)
+-                if record.get("fingerprint") == fingerprint
+-                and record.get("fingerprint_version") == FINGERPRINT_VERSION
+-            ]
+-        if len(records) != 1:
+-            return None
+-        record = records[0]
+-        context_len = int(record["context_len"])
+-        if len(request_items) < context_len:
+-            return None
+-        if conversation_digest(request_items[:context_len]) != record["context_digest"]:
+-            return None
+-        return LineageMatch(
+-            model_call_id=str(record["model_call_id"]),
+-            # Token-free custody rows omit the column; legacy rows keep it.
+-            cumulative_token_ids=tuple(int(token) for token in record.get("cumulative_token_ids") or ()),
+-            digest=str(record["digest"]),
+-            staging_chain=tuple(record.get("staging_chain") or []),
+-            prev_len=int(record.get("cum_len") or 0),
+-            chain_hash=str(record.get("chain_hash") or ""),
++                if record.get("fingerprint") and record.get("fingerprint_version") == FINGERPRINT_VERSION
++            }
++        lineage = RolloutLineage()
++        for call_id, record in records.items():
++            lineage.by_call_id[call_id] = LineageNode(
++                call_id=call_id,
++                cum_tokens=None,
++                cum_len=int(record.get("cum_len") or len(record.get("cumulative_token_ids") or ())),
++                digest=str(record["digest"]),
++                context_len=int(record["context_len"]),
++                context_digest=str(record["context_digest"]),
++            )
++            lineage.by_fingerprint.setdefault(record["fingerprint"], []).append(call_id)
++            if key := record.get("tool_call_turn_fingerprint"):
++                lineage.by_tool_call_turn.setdefault(key, []).append(call_id)
++        status, node, reason = lineage.resolve_node(request_items)
++        if status != ParentResolutionStatus.RESOLVED:
++            return LineageResolution(status, reason=reason)
++        record = records[node.call_id]
++        return LineageResolution(
++            status,
++            reason=reason,
++            match=LineageMatch(
++                model_call_id=node.call_id,
++                # Token-free custody rows omit the column; legacy rows keep it.
++                cumulative_token_ids=tuple(int(token) for token in record.get("cumulative_token_ids") or ()),
++                digest=node.digest,
++                staging_chain=tuple(record.get("staging_chain") or []),
++                prev_len=node.cum_len,
++                chain_hash=str(record.get("chain_hash") or ""),
++            ),
+         )
+ 
+     async def record(self, commit: CaptureLedgerCommit) -> None:
+@@ -896,6 +945,7 @@ class FileLineageStore(IncrementalLineageStore):
+         record = {
+             "model_call_id": model_call_id,
+             "fingerprint": assistant_fingerprint(request_items + list(commit.response_items)),
++            "tool_call_turn_fingerprint": tool_call_turn_fingerprint(list(commit.response_items)),
+             "context_len": len(request_items),
+             "context_digest": conversation_digest(request_items),
+             "digest": commit.record.cumulative_hash,
+@@ -905,7 +955,15 @@ class FileLineageStore(IncrementalLineageStore):
+             records = self._read(commit.rollout_id)
+             matches = [existing for existing in records if existing["model_call_id"] == model_call_id]
+             if matches:
+-                if matches[0] != record:
++                # A replay of a pre-column row remains a no-op. Without the original
++                # output in that row, a reader cannot safely backfill its fallback key.
++                existing = matches[0]
++                comparable = (
++                    record
++                    if "tool_call_turn_fingerprint" in existing
++                    else {key: value for key, value in record.items() if key != "tool_call_turn_fingerprint"}
++                )
++                if existing != comparable:
+                     raise ValueError(f"conflicting lineage record for model call {model_call_id}")
+                 return
+             self._append(commit.rollout_id, record, records)
+diff --git a/nemo_gym/token_id_capture/terminal.py b/nemo_gym/token_id_capture/terminal.py
+index 772e5e2ba..c316ec993 100644
+--- a/nemo_gym/token_id_capture/terminal.py
++++ b/nemo_gym/token_id_capture/terminal.py
+@@ -40,7 +40,10 @@ different agent classes, so up to four witnesses testify:
+                  writer recorded one (a full-transcript response), the
+                  fingerprint of the entry's own output (a final-turn-only
+                  response), and the transcript's trailing model-authored
+-                 block (a merged multi-turn transcript).
++                 block (a merged multi-turn transcript). When none of them
++                 matches, the trailing block must match one entry's complete
++                 output apart from tool arguments: IDs, names, order, and
++                 non-tool content still agree when a harness rewrites arguments.
+ 
+ External staging rows omit token arrays because those tokens remain in framework storage.
+ They carry a ``staging_key`` and precomputed content fingerprints instead.
+@@ -70,7 +73,9 @@ from dataclasses import dataclass
+ from nemo_gym.token_id_capture.fingerprint import (
+     FINGERPRINT_VERSION,
+     _is_assistant_authored,
++    _tools_of,
+     assistant_fingerprint,
++    tool_call_turn_fingerprint,
+ )
+ from nemo_gym.token_id_capture.records import TokenEntry
+ 
+@@ -215,7 +220,7 @@ def _collapse_identical(candidates: list[TokenEntry]) -> TokenEntry | None:
+ def _content_witness(entries: list[TokenEntry], response: dict, reasons: list[str]) -> tuple[str, TokenEntry] | None:
+     """The content witness: fingerprint the response's model-authored items.
+ 
+-    Three readings of one response are possible and must compete, not race. A
++    The first three readings of one response must compete, not race. A
+     full transcript matches an entry's cumulative fingerprint (the
+     model-authored spine of request context + that call's output); a
+     final-turn-only response matches the fingerprint of one entry's own
+@@ -224,6 +229,13 @@ def _content_witness(entries: list[TokenEntry], response: dict, reasons: list[st
+     first call's cumulative fingerprint IS its own-output fingerprint, because
+     non-model turns never contribute — so candidates from all keys pool before
+     the ambiguity decision.
++
++    If those readings find no candidates, the fourth compares the complete
++    trailing turn with each entry's output, ignoring only tool arguments.
++    A unique sequence reports ``content_tool_ids``; distinct matching sequences
++    abstain as ``tool_ids_ambiguous``. IDs reused in earlier transcript turns
++    abstain as ``tool_ids_reused`` because those IDs cannot identify a call.
++    Custody rows have no output items and cannot supply this fourth reading.
+     """
+     output = response.get("output")
+     if not isinstance(output, list) or not output:
+@@ -248,7 +260,7 @@ def _content_witness(entries: list[TokenEntry], response: dict, reasons: list[st
+     # skips this reading rather than matching the wrong call.
+     trailing: list[dict] = []
+     for item in reversed(items):
+-        if not _is_assistant_authored(item):
++        if not _is_assistant_authored(item) and item.get("type") != "reasoning":
+             break
+         trailing.append(item)
+     trailing.reverse()
+@@ -294,5 +306,37 @@ def _content_witness(entries: list[TokenEntry], response: dict, reasons: list[st
+             # Custody manifests label all three readings as one witness.
+             return ("content", winner)
+         return ("content_cumulative" if cumulative_hit else "content_output", winner)
++    if not matches:
++        # Fourth reading: the complete trailing model turn, ignoring only tool
++        # arguments. Tool IDs alone cannot corroborate changed/missing output
++        # or an uncaptured final assistant message (the #3972 witness contract).
++        target_turn = tool_call_turn_fingerprint(trailing)
++        if target_turn:
++            trailing_ids = {call_id for item in trailing for call_id, _, _ in _tools_of(item)}
++            earlier_ids = {
++                call_id
++                for item in items[: len(items) - len(trailing)]
++                if _is_assistant_authored(item)
++                for call_id, _, _ in _tools_of(item)
++            }
++            if trailing_ids & earlier_ids:
++                reasons.append("tool_ids_reused")
++                return None
++            id_matches: dict[str, TokenEntry] = {}
++            for entry in entries:
++                if _is_custody_row(entry) or not entry.output_items:
++                    continue
++                try:
++                    own_turn = tool_call_turn_fingerprint(list(entry.output_items))
++                except (TypeError, ValueError):
++                    continue
++                if own_turn == target_turn:
++                    id_matches[entry.model_call_id] = entry
++            winner = _collapse_identical(list(id_matches.values()))
++            if winner is not None:
++                return ("content_tool_ids", winner)
++            if id_matches:
++                reasons.append("tool_ids_ambiguous")
++                return None
+     reasons.append("content_ambiguous" if matches else "no_content_match")
+     return None
+diff --git a/responses_api_models/vllm_model/tests/test_token_capture_integration.py b/responses_api_models/vllm_model/tests/test_token_capture_integration.py
+index 4d6f7492b..0acf107a8 100644
+--- a/responses_api_models/vllm_model/tests/test_token_capture_integration.py
++++ b/responses_api_models/vllm_model/tests/test_token_capture_integration.py
+@@ -56,16 +56,26 @@ def _model(client: NeMoGymAsyncOpenAI, **config_overrides: Any) -> VLLMModel:
+ 
+ 
+ @pytest.mark.parametrize(
+-    "endpoint,reasoning_field",
++    "endpoint,reasoning_field,tool_call,last_turn_edit",
+     [
+-        (endpoint, field)
+-        for endpoint in ("responses", "chat/completions", "messages")
+-        for field in (None, "reasoning", "reasoning_content", "inline")
++        (endpoint, field, tool_call, "text")
++        for endpoint, field in [
++            (endpoint, field)
++            for endpoint in ("responses", "chat/completions", "messages")
++            for field in (None, "reasoning", "reasoning_content", "inline")
++        ]
++        + [("responses", "refusal"), ("messages", "refusal")]
++        for tool_call in (False, True)
+     ]
+-    + [("responses", "refusal"), ("messages", "refusal")],
++    + [
++        ("responses", field, True, edit)
++        for field in (None, "reasoning", "reasoning_content", "inline", "refusal")
++        for edit in ("arguments", "name", "id", "add", "remove")
++    ],
+ )
+-@pytest.mark.parametrize("tool_call", [False, True])
+-def test_external_staging_resolves_served_reasoning_history(tmp_path, endpoint, reasoning_field, tool_call) -> None:
++def test_external_staging_resolves_served_reasoning_history(
++    tmp_path, endpoint, reasoning_field, tool_call, last_turn_edit
++) -> None:
+     """Echoing served output must preserve capture ancestry across API conversion."""
+     records = {}
+ 
+@@ -77,6 +87,7 @@ def test_external_staging_resolves_served_reasoning_history(tmp_path, endpoint,
+ 
+     capture = RolloutTokenCapture(sink=Sink(), weight_version_fn=lambda: 7)
+     admissions = []
++    consumed_prefixes = []
+ 
+     async def complete(**body):
+         admission = CaptureAdmission.model_validate(body[NG_CAPTURE_FIELD]) if NG_CAPTURE_FIELD in body else None
+@@ -97,6 +108,7 @@ def test_external_staging_resolves_served_reasoning_history(tmp_path, endpoint,
+         if admission is not None:
+             prefix = [token for key in admission.staging_chain for token in records[key].token_ids_delta]
+             active = capture.begin_call(admission, prefix_token_ids=prefix)
++            consumed_prefixes.append(prefix)
+             coords = capture.complete_call(
+                 active,
+                 prompt_token_ids=prefix + [10 * index],
+@@ -178,20 +190,48 @@ def test_external_staging_resolves_served_reasoning_history(tmp_path, endpoint,
+         manifest = asyncio.run(ledger.manifest("reasoning-rollout"))
+         assert len(manifest["records"]) == 3
+         assert not manifest["failures"]
+-        # Parent verification must still reject edits to the last served answer.
++        # Only argument rewrites may reuse the last served turn's original tokens.
+         last_answer = history[-3 if tool_call else -2]
+-        if last_answer.get("type") == "function_call":
++        if last_turn_edit == "arguments":
+             last_answer["arguments"] = '{"changed": true}'
++        elif last_turn_edit == "name":
++            last_answer["name"] = "different_tool"
++        elif last_turn_edit == "id":
++            last_answer["call_id"] = "different_id"
++        elif last_turn_edit == "add":
++            history.insert(-2, {"role": "assistant", "content": "uncaptured answer"})
++        elif last_turn_edit == "remove":
++            history.remove(last_answer)
++        elif endpoint == "responses":
++            # Edit the text/refusal item even when the response ends in a tool call.
++            last_message = next(item for item in reversed(history) if item.get("role") == "assistant")
++            last_message["content"] = [{"type": "output_text", "text": "different answer", "annotations": []}]
+         else:
+             last_answer["content"] = "different answer"
++        original_parent = admissions[-1].model_call_id
++        original_keys = tuple(records)
+         with TestClient(app) as client:
+             response = client.post(f"/ng-rollout/reasoning-rollout/training-token-capture/v1/{endpoint}", json=body)
+         assert response.status_code == 200, response.text
+-        assert admissions[-1] is None
+         manifest = asyncio.run(ledger.manifest("reasoning-rollout"))
+-        assert len(manifest["records"]) == 3
+-        assert manifest["failures"]
+-        assert ledger.record.await_count == 3
++        if last_turn_edit == "arguments":
++            assert admissions[-1] is not None
++            assert admissions[-1].mode == "token_in"
++            assert admissions[-1].parent_call_id == original_parent
++            assert tuple(admissions[-1].staging_chain) == original_keys
++            assert admissions[-1].prev_len == 6
++            # The worker used all three original staged segments as the prompt prefix;
++            # no tokens reconstructed from the rewritten arguments replaced them.
++            assert consumed_prefixes[-1] == [10, 101, 20, 102, 30, 103]
++            assert [token for key in original_keys for token in records[key].token_ids_delta] == consumed_prefixes[-1]
++            assert records[f"reasoning-rollout/{admissions[-1].model_call_id}"].token_ids_delta == [40, 104]
++            assert len(manifest["records"]) == 4
++            assert not manifest["failures"]
++        else:
++            assert admissions[-1] is None
++            assert len(consumed_prefixes) == 3
++            assert len(manifest["records"]) == 3
++            assert manifest["failures"]
+     finally:
+         asyncio.run(ledger.close())
+ 
+diff --git a/tests/unit_tests/test_terminal_attribution.py b/tests/unit_tests/test_terminal_attribution.py
+index 543ff141d..c74493304 100644
+--- a/tests/unit_tests/test_terminal_attribution.py
++++ b/tests/unit_tests/test_terminal_attribution.py
+@@ -22,6 +22,8 @@ Unattributed rollouts keep the strict single-chain policy bit-for-bit.
+ 
+ import asyncio
+ 
++import pytest
++
+ from nemo_gym.token_id_capture import (
+     ParentResolutionStatus,
+     TokenCaptureStore,
+@@ -37,7 +39,9 @@ from nemo_gym.token_id_capture.delivery import (
+     TOKEN_CAPTURE_KEY,
+     finalize_rollout_token_capture,
+ )
+-from nemo_gym.token_id_capture.fingerprint import assistant_fingerprint
++from nemo_gym.token_id_capture.fingerprint import FINGERPRINT_VERSION, assistant_fingerprint
++from nemo_gym.token_id_capture.staging.digest import EMPTY_EXTRAS_DIGEST
++from nemo_gym.token_id_capture.staging.records import CallRecord
+ from nemo_gym.token_id_capture.terminal import resolve_terminal
+ 
+ 
+@@ -486,3 +490,72 @@ def test_finalize_without_witnesses_keeps_the_strict_policy(tmp_path):
+     # Two roots (main chain + aux) and no attribution: masked, as before.
+     assert built[MASK_SAMPLE_KEY] is True
+     assert result[MASK_SAMPLE_KEY] is True
++
++
++def _rewritten_tool_call_item(call_id: str, arguments: str) -> dict:
++    return {
++        "type": "function_call",
++        "call_id": call_id,
++        "id": call_id,
++        "name": "Bash",
++        "arguments": arguments,
++        "status": "completed",
++    }
++
++
++def test_content_attribution_falls_back_to_tool_call_ids_when_arguments_were_rewritten():
++    """Claude Code echoes tool-call ids verbatim but rewrites arguments (drops `cd /testbed && `)."""
++    served = _entry("c-1", [1, 2], [3], response_id="resp_1")
++    served.output_items = [_rewritten_tool_call_item("t1", '{"command": "cd /testbed && pytest"}')]
++    other = _entry("c-0", [1], [2], response_id="resp_0")
++    other.output_items = [_rewritten_tool_call_item("t0", '{"command": "ls"}')]
++    transcript = {
++        "id": "uuid-from-the-harness",
++        "output": [
++            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "fix"}]},
++            _rewritten_tool_call_item("t1", '{"command": "pytest", "description": "run tests"}'),
++        ],
++    }
++    attribution = resolve_terminal([other, served], transcript)
++    assert attribution.model_call_id == "c-1"
++    assert attribution.method == "content_tool_ids"
++
++
++def test_content_attribution_refuses_ambiguous_tool_call_ids():
++    a = _entry("c-a", [1], [2], response_id="resp_a")
++    a.output_items = [_rewritten_tool_call_item("dup", "{}")]
++    b = _entry("c-b", [3], [4], response_id="resp_b")
++    b.output_items = [_rewritten_tool_call_item("dup", "{}")]
++    transcript = {
++        "id": "x",
++        "output": [{"type": "message", "role": "user", "content": "q"}, _rewritten_tool_call_item("dup", '{"k": 1}')],
++    }
++    attribution = resolve_terminal([a, b], transcript)
++    assert attribution.model_call_id is None
++    assert "tool_ids_ambiguous" in attribution.reason
++
++
++@pytest.mark.parametrize("matching_id", [False, True])
++def test_staged_terminal_rewritten_tools_abstains_without_crashing(matching_id):
++    row = CallRecord(
++        model_call_id="c1",
++        prev_len=0,
++        delta_len=3,
++        cum_len=3,
++        weight_version=1,
++        digest="b" * 64,
++        extras_digest=EMPTY_EXTRAS_DIGEST,
++        staging_key="r/c1",
++        mode="text",
++        chain_hash="b" * 64,
++        cumulative_hash="b" * 64,
++        response_id="resp_c1",
++        output_fingerprint=assistant_fingerprint([_rewritten_tool_call_item("t1", '{"command":"cd /testbed && ls"}')]),
++        fingerprint_version=FINGERPRINT_VERSION,
++    )
++    response = {
++        "id": "resp_c1" if matching_id else "harness",
++        "output": [_rewritten_tool_call_item("t1", '{"command":"ls"}')],
++    }
++    result = resolve_terminal([row], response)
++    assert result.model_call_id == ("c1" if matching_id else None)
+diff --git a/tests/unit_tests/test_token_id_capture.py b/tests/unit_tests/test_token_id_capture.py
+index 55631fb13..19b92ab0b 100644
+--- a/tests/unit_tests/test_token_id_capture.py
++++ b/tests/unit_tests/test_token_id_capture.py
+@@ -2395,3 +2395,69 @@ def test_the_fingerprint_still_ignores_tool_results():
+     assert assistant_fingerprint(turn) == assistant_fingerprint(
+         turn + [{"type": "function_call_output", "output": "42 files"}]
+     )
++
++
++def _chat_tool_turn(call_id: str, arguments: str) -> dict:
++    return {
++        "role": "assistant",
++        "content": None,
++        "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "Bash", "arguments": arguments}}],
++    }
++
++
++def test_lineage_falls_back_to_tool_call_ids_when_the_harness_rewrites_arguments():
++    """Claude Code echoes tool-call ids verbatim but rewrites arguments (drops `cd /testbed && `, adds defaults)."""
++    lineage = RolloutLineage()
++    ctx = [{"role": "user", "content": "fix it"}]
++    lineage.record("call-1", ctx + [_chat_tool_turn("t1", '{"command": "cd /testbed && pytest"}')], [1, 2, 3], "d1")
++    rewritten = ctx + [
++        _chat_tool_turn("t1", '{"command": "pytest", "description": "run tests"}'),
++        {"role": "tool", "tool_call_id": "t1", "content": "1 passed"},
++    ]
++    assert not lineage.by_fingerprint.get(assistant_fingerprint(rewritten))
++    resolved = lineage.resolve(rewritten)
++    assert resolved.status == ParentResolutionStatus.RESOLVED
++    assert resolved.match is not None and resolved.match.model_call_id == "call-1"
++
++
++def test_lineage_tool_call_id_fallback_still_requires_the_recorded_context():
++    lineage = RolloutLineage()
++    lineage.record(
++        "call-1", [{"role": "user", "content": "fix it"}, _chat_tool_turn("t1", '{"a": 1}')], [1, 2, 3], "d1"
++    )
++    compacted = [{"role": "user", "content": "summary"}, _chat_tool_turn("t1", '{"a": 2}')]
++    assert lineage.resolve(compacted).status == ParentResolutionStatus.UNRESOLVED
++
++
++def test_lineage_tool_call_id_fallback_refuses_ambiguous_ids():
++    lineage = RolloutLineage()
++    ctx = [{"role": "user", "content": "q"}]
++    lineage.record("call-a", ctx + [_chat_tool_turn("dup", "{}")], [1], "da")
++    lineage.record("call-b", ctx + [_chat_tool_turn("dup", "{}")], [2], "db")
++    assert lineage.resolve(ctx + [_chat_tool_turn("dup", '{"x": 1}')]).status == ParentResolutionStatus.UNRESOLVED
++
++
++def test_lineage_add_entry_indexes_responses_function_call_ids():
++    lineage = RolloutLineage()
++    ctx = [{"role": "user", "content": "q"}]
++    entry = TokenEntry(
++        rollout_id="r0",
++        model_call_id="c-fc",
++        prompt_token_ids=[1, 2],
++        generation_token_ids=[3],
++        generation_log_probs=[-0.1],
++        output_items=[{"type": "function_call", "call_id": "fc1", "name": "Edit", "arguments": '{"path": "a"}'}],
++    )
++    stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
++    lineage.add_entry(stamp_continuation(entry, ctx))
++    echoed = ctx + [
++        {
++            "type": "function_call",
++            "call_id": "fc1",
++            "name": "Edit",
++            "arguments": '{"path": "a", "replace_all": false}',
++        },
++        {"type": "function_call_output", "call_id": "fc1", "output": "ok"},
++    ]
++    resolved = lineage.resolve(echoed)
++    assert resolved.status == ParentResolutionStatus.RESOLVED and resolved.match.model_call_id == "c-fc"
+diff --git a/tests/unit_tests/test_tool_call_turn_fallback.py b/tests/unit_tests/test_tool_call_turn_fallback.py
+new file mode 100644
+index 000000000..0dc3653f1
+--- /dev/null
++++ b/tests/unit_tests/test_tool_call_turn_fallback.py
+@@ -0,0 +1,263 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Tool argument rewrites may not hide other changes to the captured model turn."""
++
++from copy import deepcopy
++
++import pytest
++
++from nemo_gym.token_id_capture import stamp_lineage
++from nemo_gym.token_id_capture.lineage import RolloutLineage, stamp_continuation
++from nemo_gym.token_id_capture.records import ParentResolutionStatus, TokenEntry
++from nemo_gym.token_id_capture.terminal import resolve_terminal
++
++
++def _tool(call_id: str, name: str, arguments: str) -> dict:
++    return {"type": "function_call", "call_id": call_id, "name": name, "arguments": arguments}
++
++
++def _message(text: str) -> dict:
++    return {"role": "assistant", "content": text}
++
++
++def _served() -> list[dict]:
++    return [
++        _message("I will inspect it."),
++        _tool("t1", "Bash", '{"command":"cd /testbed && ls"}'),
++        _tool("t2", "Edit", '{"path":"a"}'),
++    ]
++
++
++def _rewritten() -> list[dict]:
++    return [
++        _message("I will inspect it."),
++        _tool("t1", "Bash", '{"command":"ls"}'),
++        _tool("t2", "Edit", '{"path":"a","replace_all":false}'),
++    ]
++
++
++def _mutate(kind: str) -> list[dict]:
++    turn = _rewritten()
++    if kind == "extra_tool":
++        turn.append(_tool("unrecorded", "Bash", "{}"))
++    elif kind == "missing_tool":
++        turn.pop()
++    elif kind == "reordered_tools":
++        turn[1:] = reversed(turn[1:])
++    elif kind == "changed_name":
++        turn[1]["name"] = "Delete"
++    elif kind == "changed_namespace":
++        turn[1]["namespace"] = "other"
++    elif kind == "changed_text":
++        turn[0] = _message("The task is complete.")
++    elif kind == "missing_text":
++        turn.pop(0)
++    elif kind == "extra_final_message":
++        turn.append(_message("An uncaptured final answer."))
++    elif kind == "extra_empty_message":
++        turn.append(_message(""))
++    elif kind == "duplicate_tool_id":
++        turn.append(deepcopy(turn[1]))
++    elif kind == "missing_tool_id":
++        turn[2]["call_id"] = ""
++    return turn
++
++
++def _entry(output: list[dict]) -> TokenEntry:
++    entry = TokenEntry(
++        rollout_id="r",
++        model_call_id="served",
++        prompt_token_ids=[1, 2],
++        generation_token_ids=[3],
++        generation_log_probs=[-0.1],
++        output_items=output,
++        response_id="served-response",
++    )
++    stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
++    return stamp_continuation(entry, [{"role": "user", "content": "fix it"}])
++
++
++@pytest.mark.parametrize(
++    "kind",
++    [
++        "extra_tool",
++        "missing_tool",
++        "reordered_tools",
++        "changed_name",
++        "changed_namespace",
++        "changed_text",
++        "missing_text",
++        "extra_final_message",
++        "extra_empty_message",
++        "duplicate_tool_id",
++        "missing_tool_id",
++    ],
++)
++@pytest.mark.parametrize("index_path", ["record", "add_entry", "terminal"])
++def test_tool_fallback_rejects_unwitnessed_turn_changes(kind: str, index_path: str) -> None:
++    ctx = [{"role": "user", "content": "fix it"}]
++    echoed = _mutate(kind)
++    if index_path == "terminal":
++        result = resolve_terminal([_entry(_served())], {"id": "harness", "output": ctx + echoed})
++        assert result.model_call_id is None
++    else:
++        lineage = RolloutLineage()
++        if index_path == "record":
++            lineage.record("served", ctx + _served(), [1, 2, 3], "digest", context_len=len(ctx))
++        else:
++            lineage.add_entry(_entry(_served()))
++        assert lineage.resolve(ctx + echoed).status == ParentResolutionStatus.UNRESOLVED
++
++
++@pytest.mark.parametrize("dialect", ["responses", "chat", "anthropic"])
++@pytest.mark.parametrize("index_path", ["record", "add_entry", "terminal"])
++def test_tool_fallback_keeps_text_and_complete_identity_across_dialects(dialect: str, index_path: str) -> None:
++    ctx = [{"role": "user", "content": "fix it"}]
++    echoed = _rewritten()
++    if dialect == "chat":
++        echoed = [
++            {
++                "role": "assistant",
++                "content": echoed[0]["content"],
++                "tool_calls": [
++                    {
++                        "id": t["call_id"],
++                        "type": "function",
++                        "function": {"name": t["name"], "arguments": t["arguments"]},
++                    }
++                    for t in echoed[1:]
++                ],
++            }
++        ]
++    elif dialect == "anthropic":
++        import json
++
++        echoed = [
++            {
++                "role": "assistant",
++                "content": [{"type": "text", "text": echoed[0]["content"]}]
++                + [
++                    {"type": "tool_use", "id": t["call_id"], "name": t["name"], "input": json.loads(t["arguments"])}
++                    for t in echoed[1:]
++                ],
++            }
++        ]
++    if index_path == "terminal":
++        result = resolve_terminal([_entry(_served())], {"id": "harness", "output": ctx + echoed})
++        assert result.model_call_id == "served"
++        assert result.method == "content_tool_ids"
++    else:
++        lineage = RolloutLineage()
++        if index_path == "record":
++            lineage.record("served", ctx + _served(), [1, 2, 3], "digest", context_len=len(ctx))
++        else:
++            lineage.add_entry(_entry(_served()))
++        result = lineage.resolve(ctx + echoed)
++        assert result.status == ParentResolutionStatus.RESOLVED
++        assert result.match.model_call_id == "served"
++
++
++@pytest.mark.parametrize("index_path", ["record", "add_entry"])
++@pytest.mark.parametrize(
++    "inserted", [[_message("Uncaptured work.")], [_tool("unrecorded", "Bash", "{}")], [_message("")]]
++)
++def test_tool_fallback_rejects_model_turns_between_context_and_echo(index_path: str, inserted: list[dict]) -> None:
++    ctx = [{"role": "user", "content": "fix it"}]
++    lineage = RolloutLineage()
++    if index_path == "record":
++        lineage.record("served", ctx + _served(), [1, 2, 3], "digest", context_len=len(ctx))
++    else:
++        lineage.add_entry(_entry(_served()))
++
++    # The recorded prefix and the trailing complete tool turn both match. The
++    # intervening assistant/user exchange must still prevent prefix reuse.
++    request = ctx + inserted + [{"role": "user", "content": "Continue."}] + _rewritten()
++    result = lineage.resolve(request)
++
++    assert result.status == ParentResolutionStatus.UNRESOLVED
++
++
++@pytest.mark.parametrize("index_path", ["record", "add_entry", "terminal"])
++@pytest.mark.parametrize("reasoning_index", [1, 2])
++def test_tool_fallback_keeps_the_whole_turn_with_interleaved_reasoning(index_path, reasoning_index):
++    ctx = [{"role": "user", "content": "fix it"}]
++    served, echoed = _served(), _rewritten()
++    for turn in (served, echoed):
++        turn.insert(reasoning_index, {"type": "reasoning", "summary": []})
++    if index_path == "terminal":
++        result = resolve_terminal([_entry(served)], {"id": "harness", "output": ctx + echoed})
++        assert result.model_call_id == "served"
++        assert result.method == "content_tool_ids"
++    else:
++        lineage = RolloutLineage()
++        if index_path == "record":
++            lineage.record("served", ctx + served, [1, 2, 3], "digest", context_len=len(ctx))
++        else:
++            lineage.add_entry(_entry(served))
++        result = lineage.resolve(ctx + echoed + [{"type": "function_call_output", "call_id": "t2", "output": "ok"}])
++        assert result.status == ParentResolutionStatus.RESOLVED
++        assert result.match.model_call_id == "served"
++
++
++def _named_entry(call_id: str, output: list[dict], token: int) -> TokenEntry:
++    entry = _entry(output)
++    entry.model_call_id = call_id
++    entry.response_id = f"response-{call_id}"
++    entry.generation_token_ids = [token]
++    stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
++    return entry
++
++
++@pytest.mark.parametrize("dialect", ["responses", "chat", "anthropic"])
++def test_terminal_tool_fallback_refuses_an_id_reused_in_an_earlier_turn(dialect):
++    original = _tool("functions.Bash:0", "Bash", '{"command":"ls"}')
++    rewritten = _tool("functions.Bash:0", "Bash", '{"command":"rm -rf build"}')
++    if dialect == "chat":
++        original = {
++            "role": "assistant",
++            "tool_calls": [
++                {"id": original["call_id"], "function": {"name": "Bash", "arguments": original["arguments"]}}
++            ],
++        }
++    elif dialect == "anthropic":
++        original = {
++            "role": "assistant",
++            "content": [{"type": "tool_use", "id": original["call_id"], "name": "Bash", "input": {"command": "ls"}}],
++        }
++    entry = _entry([_tool("functions.Bash:0", "Bash", '{"command":"ls"}')])
++    transcript = [original, {"type": "function_call_output", "call_id": "functions.Bash:0", "output": "ok"}, rewritten]
++    result = resolve_terminal([entry], {"id": "harness", "output": transcript})
++    assert result.model_call_id is None
++    assert "tool_ids_reused" in result.reason
++
++
++def test_terminal_tool_fallback_disagrees_with_response_id():
++    a = _named_entry("a", _served(), 3)
++    b = _named_entry("b", [_message("Different response.")], 4)
++    result = resolve_terminal([a, b], {"id": b.response_id, "output": _rewritten()})
++    assert result.model_call_id is None
++    assert "witness_disagreement" in result.reason
++    assert "response_id=b" in result.reason
++    assert "content_tool_ids=a" in result.reason
++
++
++@pytest.mark.parametrize("unreadable", [[], [{"role": "assistant", "content": 123}]])
++def test_terminal_tool_fallback_skips_unreadable_entries(unreadable):
++    a = _named_entry("a", _served(), 3)
++    b = _named_entry("b", [], 4)
++    b.output_items = unreadable
++    result = resolve_terminal([b, a], {"id": "harness", "output": _rewritten()})
++    assert result.model_call_id == "a"
++    assert result.method == "content_tool_ids"
+diff --git a/tests/unit_tests/test_tool_call_turn_lineage_store.py b/tests/unit_tests/test_tool_call_turn_lineage_store.py
+new file mode 100644
+index 000000000..9adb97883
+--- /dev/null
++++ b/tests/unit_tests/test_tool_call_turn_lineage_store.py
+@@ -0,0 +1,242 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Whole-turn fallback preserves durable token custody and rejects unrecorded output."""
++
++from copy import deepcopy
++
++import pytest
++
++from nemo_gym.token_id_capture import stamp_lineage
++from nemo_gym.token_id_capture.fingerprint import FINGERPRINT_VERSION
++from nemo_gym.token_id_capture.lineage import FileLineageStore, InMemoryLineageStore, stamp_continuation
++from nemo_gym.token_id_capture.records import ParentResolutionStatus, TokenEntry
++from nemo_gym.token_id_capture.staging.digest import EMPTY_EXTRAS_DIGEST, compute_chain_hash, hash_token_ids
++from nemo_gym.token_id_capture.staging.records import CallRecord, CaptureLedgerCommit
++from nemo_gym.token_id_capture.store import TokenCaptureStore
++
++
++CONTEXT = [{"role": "user", "content": "Inspect the repository."}]
++TOKENS = [11, 12, 101]
++
++
++def _turn(arguments: str = '{"command":"cd /repo && ls"}') -> list[dict]:
++    return [
++        {"role": "assistant", "content": "I will inspect it."},
++        {"type": "function_call", "call_id": "call_0", "name": "Bash", "arguments": arguments},
++        {"type": "function_call", "call_id": "call_1", "name": "Read", "arguments": "{}"},
++    ]
++
++
++def _request(*, rewritten: bool = True) -> list[dict]:
++    turn = _turn('{"command":"ls"}') if rewritten else _turn()
++    return (
++        deepcopy(CONTEXT)
++        + turn
++        + [
++            {"type": "function_call_output", "call_id": "call_0", "output": "files"},
++            {"type": "function_call_output", "call_id": "call_1", "output": "contents"},
++            {"role": "user", "content": "continue"},
++        ]
++    )
++
++
++def _commit(call_id: str, output: list[dict], tokens: list[int], version: int) -> CaptureLedgerCommit:
++    record = CallRecord(
++        model_call_id=call_id,
++        staging_key=f"r/{call_id}",
++        weight_version=7,
++        prev_len=0,
++        delta_len=len(tokens),
++        cum_len=len(tokens),
++        digest="a" * 64,
++        extras_digest=EMPTY_EXTRAS_DIGEST,
++        mode="text",
++        chain_hash=compute_chain_hash(None, tokens),
++        cumulative_hash=hash_token_ids(tokens),
++        response_id=f"response-{call_id}",
++        fingerprint_version=version,
++    )
++    return CaptureLedgerCommit(
++        rollout_id="r", record=record, request_items=CONTEXT, response_items=output, staging_chain=(f"r/{call_id}",)
++    )
++
++
++@pytest.fixture(params=["local-file", "custody-file", "local-memory", "custody-memory"])
++def stores(request, tmp_path):
++    kind = request.param
++    if kind == "local-file":
++        writer, reader = TokenCaptureStore(tmp_path), FileLineageStore(tmp_path)
++    elif kind == "custody-file":
++        writer, reader = FileLineageStore(tmp_path), FileLineageStore(tmp_path)
++    else:
++        writer = reader = InMemoryLineageStore()
++    return kind, writer, reader
++
++
++async def _publish(
++    stores,
++    call_id: str = "a",
++    *,
++    output: list[dict] | None = None,
++    tokens: list[int] | None = None,
++    version: int = FINGERPRINT_VERSION,
++) -> None:
++    kind, writer, _ = stores
++    output = _turn() if output is None else output
++    tokens = TOKENS if tokens is None else tokens
++    if kind.startswith("custody"):
++        await writer.record(_commit(call_id, output, tokens, version))
++    else:
++        entry = TokenEntry(
++            rollout_id="r",
++            model_call_id=call_id,
++            prompt_token_ids=tokens[:-1],
++            generation_token_ids=tokens[-1:],
++            generation_log_probs=[-0.1],
++            output_items=output,
++            response_id=f"response-{call_id}",
++        )
++        stamp_lineage(entry, None, parent_resolution=ParentResolutionStatus.ROOT)
++        stamp_continuation(entry, CONTEXT)
++        entry.fingerprint_version = version
++        await writer.put(entry)
++
++
++@pytest.mark.asyncio
++async def test_rewritten_turn_resolves_original_tokens_or_custody(stores) -> None:
++    kind, _, reader = stores
++    # Populate the reader's empty cache before another handle commits.
++    assert (await reader.resolve("r", _request())).match is None
++    await _publish(stores)
++    result = await reader.resolve("r", _request())
++    assert result.status == ParentResolutionStatus.RESOLVED
++    assert result.reason == "tool_call_turn"
++    assert result.match.model_call_id == "a"
++    if kind.startswith("custody"):
++        assert result.match.cumulative_token_ids == ()
++        assert result.match.staging_chain == ("r/a",)
++        assert result.match.prev_len == len(TOKENS)
++        assert result.match.digest == hash_token_ids(TOKENS)
++        assert result.match.chain_hash == compute_chain_hash(None, TOKENS)
++    else:
++        assert result.match.cumulative_token_ids == tuple(TOKENS)
++        if kind == "local-file":
++            assert reader._cache["r"][2].by_call_id["a"].cum_tokens is None
++
++
++@pytest.mark.asyncio
++async def test_strict_same_id_sibling_wins_but_rewritten_siblings_are_ambiguous(stores) -> None:
++    await _publish(stores)
++    await _publish(stores, "b", output=_turn('{"command":"pytest"}'), tokens=[11, 12, 102])
++    reader = stores[2]
++    exact = await reader.resolve("r", _request(rewritten=False))
++    assert exact.status == ParentResolutionStatus.RESOLVED
++    assert exact.match.model_call_id == "a"
++    assert exact.reason == ""
++    rewritten = await reader.resolve("r", _request())
++    assert rewritten.status == ParentResolutionStatus.UNRESOLVED
++    assert rewritten.match is None
++    assert rewritten.reason == "ambiguous"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("rewritten", [False, True])
++async def test_identical_retries_collapse_consistently(stores, rewritten) -> None:
++    await _publish(stores, "z")
++    await _publish(stores, "a")
++    result = await stores[2].resolve("r", _request(rewritten=rewritten))
++    assert result.status == ParentResolutionStatus.RESOLVED
++    assert result.match.model_call_id == "a"
++    assert result.reason == ("tool_call_turn" if rewritten else "")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "change",
++    [
++        "context",
++        "text",
++        "name",
++        "id",
++        "namespace",
++        "add",
++        "remove",
++        "reorder",
++        "empty_message",
++        "duplicate_id",
++        "missing_id",
++        "inserted_tool",
++        "inserted_text",
++    ],
++)
++async def test_whole_turn_fallback_rejects_other_changes(stores, change) -> None:
++    await _publish(stores)
++    request = _request()
++    if change == "context":
++        request[0]["content"] = "different context"
++    elif change == "text":
++        request[1]["content"] = "different answer"
++    elif change in {"name", "namespace"}:
++        request[2][change] = "different"
++    elif change == "id":
++        request[2]["call_id"] = "different"
++    elif change == "add":
++        request.insert(4, {**request[2], "call_id": "new"})
++    elif change == "remove":
++        request.pop(3)
++    elif change == "reorder":
++        request[2], request[3] = request[3], request[2]
++    elif change == "empty_message":
++        request.insert(4, {"role": "assistant", "content": ""})
++    elif change == "duplicate_id":
++        request[3]["call_id"] = request[2]["call_id"]
++    elif change == "missing_id":
++        request[2].pop("call_id")
++    elif change == "inserted_tool":
++        request[1:1] = [
++            {"type": "function_call", "call_id": "extra", "name": "Bash", "arguments": "{}"},
++            {"type": "function_call_output", "call_id": "extra", "output": "extra result"},
++        ]
++    elif change == "inserted_text":
++        request[1:1] = [{"role": "assistant", "content": "uncaptured"}, {"role": "user", "content": "next"}]
++    result = await stores[2].resolve("r", request)
++    assert result.status == ParentResolutionStatus.UNRESOLVED
++    assert result.match is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("version", [0, FINGERPRINT_VERSION - 1, FINGERPRINT_VERSION + 1])
++async def test_incompatible_versions_do_not_resolve_then_refresh_current_rows(stores, version) -> None:
++    await _publish(stores, "old", version=version)
++    for rewritten in (False, True):
++        result = await stores[2].resolve("r", _request(rewritten=rewritten))
++        assert result.status == ParentResolutionStatus.UNRESOLVED
++        assert result.match is None
++    await _publish(stores, "current")
++    result = await stores[2].resolve("r", _request())
++    assert result.match.model_call_id == "current"
++    assert result.reason == "tool_call_turn"
++
++
++@pytest.mark.asyncio
++async def test_interleaved_reasoning_is_part_of_the_whole_turn(stores) -> None:
++    output = _turn()
++    output.insert(2, {"type": "reasoning", "summary": []})
++    await _publish(stores, output=output)
++    request = _request()
++    request.insert(3, {"type": "reasoning", "summary": []})
++    result = await stores[2].resolve("r", request)
++    assert result.match.model_call_id == "a"
++    assert result.reason == "tool_call_turn"
+-- 
+2.56.0
+
