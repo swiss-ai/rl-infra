@@ -345,12 +345,12 @@ compose_cfg() {
            printf '  - %s\n' "$(realpath "${HERE}/run-s-swe-lego.yaml")" >> "$2" ;;
         # OV / PV: run-agent-v.sh AGENT=opencode / pi (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs
         # agent_v_defaults first (the recipe follows CTX)
-        ov|pv|hv) local o agent
+        ov|pv|hv|cv) local o agent
            agent="$(agent_v_agent "$1")" || return 1
            verified_task_copy "${2%.yaml}-task.yaml" || return 1
            printf 'defaults:\n  - %s\n  - %s\n' "${AGENT_V_RECIPE}" "$(realpath "${2%.yaml}-task.yaml")" > "$2"
            while read -r o; do printf '  - %s\n' "$(realpath "${o}")" >> "$2"; done < <(agent_v_overlays "${agent}") ;;
-        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv or hv" >&2; return 1 ;;
+        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv, hv or cv" >&2; return 1 ;;
     esac
 }
 
