@@ -271,10 +271,10 @@ index 000000000..1b8b672bc
 +- **NOT used for training. NOT used at all.** No Copilot CLI source is vendored here.
 diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_pod/install-copilot-cli.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/copilot_pod/install-copilot-cli.sh.j2
 new file mode 100644
-index 000000000..eea0f1893
+index 000000000..1078f09c2
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/copilot_pod/install-copilot-cli.sh.j2
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,41 @@
 +#!/bin/bash
 +# Installs the GitHub Copilot CLI bundle (rl-infra fetch-copilot.sh: the official installer's
 +# linux-x64 binary, UNMODIFIED) from the archive CopilotCliNemoGym uploaded.
@@ -308,8 +308,9 @@ index 000000000..eea0f1893
 +fi
 +
 +mkdir -p "$install_dir/bin"
-+# the bundle is the official installer's linux-x64 tarball: a single copilot binary
-+tar -xzf "$archive" -C "$install_dir/bin"
++# the bundle is the official installer's linux-x64 tarball: it wraps bin/copilot, so it lands
++# directly at $install_dir/bin/copilot (the archive path is bin/copilot, extracted into install_dir).
++tar -xzf "$archive" -C "$install_dir"
 +if [ ! -x "$dest" ]; then
 +  echo "no executable $dest in the uploaded archive" >&2
 +  exit 1
