@@ -1,0 +1,6 @@
+# Chonk SFT v0.2 after trace SFT run 13: one model that fuses the 7 round-1 RL experts (IF, STEM, factuality, medical,
+# tool use, safety, lean), Chonk SFT v0.2 after one SFT pass on the experts' traces (swiss-ai/apertus-program#1029;
+# max_position_embeddings 32,768). chonk-sftv02.yaml with that export (same architecture, tokenizer vocabulary and
+# message format). The export carries no modeling code: run.sh stages it with the code added.
+defaults: chonk-sftv02.yaml
+sft_export: /capstor/store/cscs/swissai/infra01/users/alopardo/mopd/models/chonk-sft-v0.2-trace-sft-run13

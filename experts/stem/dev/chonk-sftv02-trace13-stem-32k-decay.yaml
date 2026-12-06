@@ -1,0 +1,23 @@
+# STEM expert on Chonk SFT v0.2 after trace SFT run 13 (recipes/chonk-sftv02-trace-run13.yaml) at 32K with the length
+# decay on correct answers of chonk-sftv03-stem-64k-decay.yaml: base.yaml's eight environments and run settings
+# (thinking high, 135 steps, validation every 20 steps), 16 trainer + 16 vLLM nodes + 1 judge node. A truncated answer
+# gets reward 0 and stays in the loss; the reward of a correct answer is 1 up to 26,214 tokens (prompt and answer
+# together; 80% of the limit of 32,768) and falls linearly to 0.5 at the limit (NeMo-RL patches 0063 and 0064); wrong
+# answers stay at 0. One checkpoint, at the end.
+#   RUN=sftv02-trace13-stem-32k-decay-33n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#   bash run.sh experts/stem/dev/chonk-sftv02-trace13-stem-32k-decay.yaml
+defaults: ../base.yaml
+recipe: recipes/chonk-sftv02-trace-run13.yaml
+size: 16+16
+job_time: "3-00:00:00"
+
+grpo:
+  reward_shaping:
+    length_decay_start: 26214
+    length_decay_end: 32768
+    length_decay_floor: 0.5
+
+checkpointing:
+  save_period: 135
+  keep_top_k: 1
