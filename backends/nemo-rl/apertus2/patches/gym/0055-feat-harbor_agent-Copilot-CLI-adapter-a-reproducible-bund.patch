@@ -1,6 +1,6 @@
 diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
 new file mode 100644
-index 000000000..9a1036e28
+index 000000000..20a78d601
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
 @@ -0,0 +1,242 @@
@@ -75,7 +75,7 @@ index 000000000..9a1036e28
 +# our policy_model, OpenAI-compatible vLLM; no API key. Default; harbor_agent passes api_base.
 +POLICY_MODEL_BASE_URL = "http://127.0.0.1:8000/v1"
 +
-+DEFAULT_VERSION = "0.0.369"  # a Copilot CLI release tag (install.sh VERSION)
++DEFAULT_VERSION = "1.0.121"  # a Copilot CLI release tag (the pinned upstream release with the x86_64 asset)
 +ASSET_TEMPLATE = "copilot-cli-{version}-linux-x64.tar.gz"
 +INSTALL_TEMPLATE = Path(__file__).parent / "copilot_pod" / "install-copilot-cli.sh.j2"
 +POD_ARCHIVE = "/opt/rl-tools/copilot/cli.tar.gz"  # uploaded bundle (unmodified)
@@ -322,7 +322,7 @@ index 000000000..1078f09c2
 +echo "installed Copilot CLI $version at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
 new file mode 100644
-index 000000000..8ceefd1d7
+index 000000000..116c0bca9
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
 @@ -0,0 +1,270 @@
@@ -373,7 +373,7 @@ index 000000000..8ceefd1d7
 +
 +def _agent(tmp_path: Path, **kwargs) -> CopilotCliNemoGym:
 +    kwargs.setdefault("copilot_archive_dir", str(tmp_path / "copilot"))
-+    archive = Path(kwargs["copilot_archive_dir"]) / "0.0.369" / "copilot-cli-0.0.369-linux-x64.tar.gz"
++    archive = Path(kwargs["copilot_archive_dir"]) / "1.0.121" / "copilot-cli-1.0.121-linux-x64.tar.gz"
 +    archive.parent.mkdir(parents=True, exist_ok=True)
 +    archive.write_bytes(b"fake copilot bundle")
 +    return CopilotCliNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, **kwargs)

@@ -20,7 +20,7 @@
 #     retries / title calls can break lineage; harbor masking applies).
 #
 # Env (run-agent-v.sh exports them when set):
-#   COPILOT_VERSION      default 0.0.369; another version needs a new bundle pin
+#   COPILOT_VERSION      default 1.0.121; another version needs a new bundle pin
 #   COPILOT_DIR          default $SCRATCH/copilot (run-agent-v.sh runs fetch-copilot.sh into it)
 #   COPILOT_TIMEOUT_SEC  default 1740 (run-cv.yaml): Copilot CLI is ended with exit 124 before
 #                        Harbor's agent timeout
@@ -34,7 +34,7 @@ env:
           # the tunnel's sandbox end (tunnel-sc.yaml pod_port); harbor_agent appends /ng-rollout/<id>/...
           harbor_model_base_url: http://127.0.0.1:8000
           harbor_agent_kwargs:
-            version: ${oc.env:COPILOT_VERSION,0.0.369}
+            version: ${oc.env:COPILOT_VERSION,1.0.121}
             copilot_install: upload
             copilot_archive_dir: ${oc.env:COPILOT_DIR,${oc.env:SCRATCH}/copilot}
             # oc.decode: oc.env returns strings

@@ -167,7 +167,7 @@ case "${AGENT}" in
         # adapter uploads the bundle into each pod (copilot-sc.yaml copilot_archive_dir)
         export COPILOT_DIR="${COPILOT_DIR:-${SCRATCH}/copilot}"
         bash "${APERTUS2_DIR}/fetch-copilot.sh" || { echo "ERROR: fetch-copilot.sh failed" >&2; exit 1; }
-        AGENT_IN_POD="${COPILOT_DIR}/${COPILOT_VERSION:-0.0.369}/copilot-cli-${COPILOT_VERSION:-0.0.369}-linux-x64.tar.gz (uploaded)" ;;
+        AGENT_IN_POD="${COPILOT_DIR}/${COPILOT_VERSION:-1.0.121}/copilot-cli-${COPILOT_VERSION:-1.0.121}-linux-x64.tar.gz (uploaded)" ;;
     *) AGENT_IN_POD="/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode (mounted)" ;;
 esac
 echo "== chisel client on the node: ${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64; in the pods (mounted):" \

@@ -464,7 +464,7 @@ else:
                    sorted(k for k in kw if k.startswith(("opencode_", "pi_"))), [])
         if EXPECT == "cv":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "CopilotCliNemoGym")
-            expect("Copilot CLI version (Gym 0055: bundle checked against 0.0.369)", kw.get("version"), "0.0.369")
+            expect("Copilot CLI version (Gym 0055: bundle checked against 1.0.121)", kw.get("version"), "1.0.121")
             expect("Copilot CLI install / bundle dir (Gym 0055: uploaded, fetch-copilot.sh)",
                    (kw.get("copilot_install"), kw.get("copilot_archive_dir")),
                    ("upload", ENV.get("COPILOT_DIR") or f"{ENV.get('SCRATCH')}/copilot"))

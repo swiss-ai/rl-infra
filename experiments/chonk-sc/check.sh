@@ -87,7 +87,7 @@ for run in ${RUNS}; do
             fi
             if [[ "${run}" == cv ]]; then
                 # the bundle run-agent-v.sh builds with fetch-copilot.sh (a WARN: the launcher builds it before setup)
-                cb="${COPILOT_DIR:-${SCRATCH}/copilot}/${COPILOT_VERSION:-0.0.369}/copilot-cli-${COPILOT_VERSION:-0.0.369}-linux-x64.tar.gz"
+                cb="${COPILOT_DIR:-${SCRATCH}/copilot}/${COPILOT_VERSION:-1.0.121}/copilot-cli-${COPILOT_VERSION:-1.0.121}-linux-x64.tar.gz"
                 if [[ -s "${cb}" ]]; then
                     echo "  ok    Copilot CLI bundle ${cb}"
                 else
