@@ -54,7 +54,7 @@ async_rl:
     max_staleness_versions: 4
   recompute_kv_cache_after_weight_updates: true
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
-  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: 240
   max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step},5}
   rollout_failure:
     max_infra_attempts_per_prompt: 2
@@ -183,7 +183,7 @@ env:
     harbor_agent:
       responses_api_agents:
         harbor_agent:
-          concurrency: 1600
+          concurrency: 1100
           harbor_agent_name: null
           harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.opencode_nemo_gym:OpenCodeNemoGym"
           # Per-sandbox chisel tunnel endpoint (Gym patches 0014-0017).
