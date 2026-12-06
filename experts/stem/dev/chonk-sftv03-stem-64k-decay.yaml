@@ -1,0 +1,25 @@
+# STEM expert on Chonk SFT v0.3 at 64K with a length decay on correct answers: chonk-sftv03-stem-64k.yaml (eight
+# environments, thinking high, 135 steps, validation every 20 steps, CP 8 over KCP, 16 trainer + 32 vLLM + 1 judge
+# node; a truncated answer gets reward 0 and stays in the loss) with one change: the reward of a correct answer is 1
+# up to 49,152 tokens (prompt and answer together) and falls linearly to 0.5 at the limit of 65,536 tokens (NeMo-RL
+# patch 0063). Wrong and truncated answers stay at 0. Reason: in the 64K run the correct answers to the same problem
+# grew during training (AIME 2024 II-15 from 54K tokens to past the limit, I-8 from 33K to 55K) and nothing in the
+# reward preferred the shorter of two correct answers. Checkpoints every 20 steps, all kept.
+#   RUN=sftv03-stem-64k-decay-49n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#   bash run.sh experts/stem/dev/chonk-sftv03-stem-64k-decay.yaml
+defaults: ../base.yaml
+recipe: recipes/chonk-sftv03.yaml
+size: ultra
+job_time: "3-00:00:00"
+context: 65536
+
+grpo:
+  reward_shaping:
+    length_decay_start: 49152
+    length_decay_end: 65536
+    length_decay_floor: 0.5
+
+checkpointing:
+  save_period: 20
+  keep_top_k: 7
