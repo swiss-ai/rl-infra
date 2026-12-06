@@ -1,9 +1,9 @@
 diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
 new file mode 100644
-index 000000000..20a78d601
+index 000000000..c187cc36b
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,239 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -223,20 +223,17 @@ index 000000000..20a78d601
 +
 +    def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
 +        """The headless run command (mirrors the installed-agent pattern: pipefail, timeout,
-+        instruction not on the shell command line, no-raise on non-zero)."""
++        no-raise on non-zero). Copilot CLI takes the prompt as the --prompt VALUE (run
++        5547967: `error: a value is required for '--prompt <text>' but none was supplied` —
++        it does not read stdin), so the instruction is passed as that argument (shell-quoted)."""
 +        home = shlex.quote(INSTALL_DIR)
-+        query_file = f"{INSTALL_DIR}/instruction.txt"
 +        argv: list[str] = []
 +        if self._timeout_sec is not None:
 +            # Ends Copilot CLI before Harbor's agent timeout so the command's return code is recorded.
 +            argv += ["timeout", "-k", str(TIMEOUT_KILL_AFTER_SEC), str(self._timeout_sec)]
-+        argv += [self._copilot_bin, "-p", "--yolo"]
++        argv += [self._copilot_bin, "--prompt", instruction, "--yolo"]
 +        cli = shlex.join(argv)
-+        command = (
-+            f"mkdir -p {home} && "
-+            f"printf '%s' {shlex.quote(instruction)} > {shlex.quote(query_file)} && "
-+            f"{cli} < {shlex.quote(query_file)} 2>&1"
-+        )
++        command = f"mkdir -p {home} && {cli} 2>&1"
 +        return [ExecInput(command=command, env=self.copilot_env())]
 +
 +    @with_prompt_template
@@ -322,7 +319,7 @@ index 000000000..1078f09c2
 +echo "installed Copilot CLI $version at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
 new file mode 100644
-index 000000000..116c0bca9
+index 000000000..00bc8c303
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
 @@ -0,0 +1,270 @@
@@ -523,8 +520,8 @@ index 000000000..116c0bca9
 +    assert cmd.env == _agent(tmp_path).copilot_env()
 +    assert cmd.env["COPILOT_PROVIDER_BASE_URL"] == API_BASE
 +    # the instruction goes through the query file (printf > file; the CLI reads the file), not the argv
-+    assert "printf" in cmd.command and "instruction.txt" in cmd.command
-+    assert "-p" in cmd.command  # headless
++    assert "--prompt" in cmd.command and "fix it" in cmd.command
++    assert "--yolo" in cmd.command  # headless
 +
 +
 +# --- stubs ---------------------------------------------------------------------------------------
