@@ -297,9 +297,9 @@ def expect(name, got, want):
 
 
 print("  --- plan")
-# runs OV / PV (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
+# runs OV / PV / HV / CV (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
 # (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
-AV = EXPECT in ("ov", "pv", "hv")
+AV = EXPECT in ("ov", "pv", "hv", "cv")
 ENV = os.environ
 if AV:
     av_ctx, av_steps, av_prompts = int(ENV["CTX"]), int(ENV["STEPS"]), int(ENV["PROMPTS"])
