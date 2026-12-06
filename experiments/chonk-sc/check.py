@@ -462,6 +462,19 @@ else:
                 f"Hermes timeout {kw.get('hermes_timeout_sec')} < agent cap {av_cap}")
             expect("no OpenCode / pi kwargs",
                    sorted(k for k in kw if k.startswith(("opencode_", "pi_"))), [])
+        if EXPECT == "cv":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "CopilotCliNemoGym")
+            expect("Copilot CLI version (Gym 0055: bundle checked against 0.0.369)", kw.get("version"), "0.0.369")
+            expect("Copilot CLI install / bundle dir (Gym 0055: uploaded, fetch-copilot.sh)",
+                   (kw.get("copilot_install"), kw.get("copilot_archive_dir")),
+                   ("upload", ENV.get("COPILOT_DIR") or f"{ENV.get('SCRATCH')}/copilot"))
+            expect("copilot_workdir unset (the task's WORKDIR, run-cv.yaml)", kw.get("copilot_workdir"), None)
+            expect("Copilot CLI timeout (COPILOT_TIMEOUT_SEC, default agent cap - 60)", kw.get("copilot_timeout_sec"),
+                   int(ENV.get("COPILOT_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("copilot_timeout_sec") < av_cap else fail)(
+                f"Copilot CLI timeout {kw.get('copilot_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi / hermes kwargs",
+                   sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_"))), [])
         expect("sampling_overrides = train profile",
                dict(vm.get("sampling_overrides") or {}),
                {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})

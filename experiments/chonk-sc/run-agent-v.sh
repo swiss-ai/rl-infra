@@ -148,7 +148,7 @@ for chk in check_gym_capture "check_gym_agents ${AGENT}" check_nemo_rl_clone; do
         exit 1
     fi
 done
-for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC; do
+for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC COPILOT_VERSION COPILOT_TIMEOUT_SEC; do
     [[ -z "${!v:-}" ]] || export "${v}"
 done
 # chisel: the client runs on the node (linux arm64, from CHISEL_DIR); the server in each pod is Breithorn's mounted
@@ -162,6 +162,12 @@ case "${AGENT}" in
         export HERMES_DIR="${HERMES_DIR:-${SCRATCH}/hermes}"
         bash "${APERTUS2_DIR}/fetch-hermes.sh" || { echo "ERROR: fetch-hermes.sh failed" >&2; exit 1; }
         AGENT_IN_POD="${HERMES_DIR}/${HERMES_VERSION:-0.23.6}/hermes-agent-${HERMES_VERSION:-0.23.6}-linux-x64.tar.gz (uploaded)" ;;
+    copilot) # Copilot CLI is not mounted on Breithorn either: the OFFICIAL installer runs here (login node,
+        # internet; idempotent; the binary is UNMODIFIED — proprietary, we do not modify/vendor it) and the
+        # adapter uploads the bundle into each pod (copilot-sc.yaml copilot_archive_dir)
+        export COPILOT_DIR="${COPILOT_DIR:-${SCRATCH}/copilot}"
+        bash "${APERTUS2_DIR}/fetch-copilot.sh" || { echo "ERROR: fetch-copilot.sh failed" >&2; exit 1; }
+        AGENT_IN_POD="${COPILOT_DIR}/${COPILOT_VERSION:-0.0.369}/copilot-cli-${COPILOT_VERSION:-0.0.369}-linux-x64.tar.gz (uploaded)" ;;
     *) AGENT_IN_POD="/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode (mounted)" ;;
 esac
 echo "== chisel client on the node: ${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64; in the pods (mounted):" \
@@ -181,6 +187,7 @@ echo "== run ${RUN} (${AGENT}): ${STEPS} steps, ${PROMPTS} x 8 rollouts, at most
 AGENT_END="${OPENCODE_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != pi ]] || AGENT_END="${PI_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != hermes ]] || AGENT_END="${HERMES_TIMEOUT_SEC:-1740}"
+[[ "${AGENT}" != copilot ]] || AGENT_END="${COPILOT_TIMEOUT_SEC:-1740}"
 [[ "${LONG_CTX}" != 1 ]] || echo "== long context: SFT ${SFT_CKPT}, thinking ${THINKING}, CP ${CP} KCP ${KCP}, cap ${CAP:-none}," \
      "${MAX_NEW:-6144} tokens per turn, ${MAX_TURNS:-30} turns, agent cap ${AGENT_CAP:-1800} s, ${AGENT} ends at ${AGENT_END} s," \
      "TTL ${TTL:-3600} s, mask agent timeout ${MASK_AGENT_TIMEOUT}, mask overflow ${MASK_OVERFLOW}, recipe copy ${AGENT_V_RECIPE}"

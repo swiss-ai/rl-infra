@@ -1,0 +1,16 @@
+# Run CV (run-agent-v.sh AGENT=copilot): GitHub Copilot CLI on the verified tasks. Merged last, after
+# ../harbor-capture-sc/copilot-sc.yaml and run-agent-v.yaml; the counterpart of run-pv.yaml/run-hv.yaml.
+# - Working directory: unset, the task image's WORKDIR (Copilot CLI's cwd is in its system prompt).
+# - Time: Harbor's agent cap is 1800 s; Copilot CLI is ended at 1740 s so its exit status and logs are
+#   recorded and the verifier runs. COPILOT_TIMEOUT_SEC overrides; at long context (CTX > 24576)
+#   run-agent-v.sh sets it to AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
+# - Install (copilot-sc.yaml): the bundle fetch-copilot.sh builds into COPILOT_DIR, uploaded into every
+#   sandbox.
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_kwargs:
+            copilot_workdir: null
+            copilot_timeout_sec: ${oc.decode:${oc.env:COPILOT_TIMEOUT_SEC,1740}}

@@ -72,7 +72,7 @@ if [[ " ${RUNS} " == *" b "* || " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "*
 fi
 for run in ${RUNS}; do
     case "${run}" in
-        ov|pv|hv) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
+        ov|pv|hv|cv) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
             check_gym_agents "$(agent_v_agent "${run}")"; total=$((total + $?))
             if [[ "${run}" == hv ]]; then
                 # the bundle run-agent-v.sh builds with fetch-hermes.sh (a WARN: the launcher builds it before setup)
@@ -82,6 +82,15 @@ for run in ${RUNS}; do
                     echo "  ok    Hermes bundle ${hb} (pinned sha256)"
                 else
                     echo "  WARN  no Hermes bundle with the pinned sha256 at ${hb}: run-agent-v.sh builds it (fetch-hermes.sh, needs internet)"
+                fi
+            fi
+            if [[ "${run}" == cv ]]; then
+                # the bundle run-agent-v.sh builds with fetch-copilot.sh (a WARN: the launcher builds it before setup)
+                cb="${COPILOT_DIR:-${SCRATCH}/copilot}/${COPILOT_VERSION:-0.0.369}/copilot-cli-${COPILOT_VERSION:-0.0.369}-linux-x64.tar.gz"
+                if [[ -s "${cb}" ]]; then
+                    echo "  ok    Copilot CLI bundle ${cb}"
+                else
+                    echo "  WARN  no Copilot CLI bundle at ${cb}: run-agent-v.sh builds it (fetch-copilot.sh, needs internet)"
                 fi
             fi ;;
     esac
@@ -137,7 +146,7 @@ else
         if command -v yq >/dev/null; then
             echo "   preflight.sh (as launch.sh runs it before sbatch):"
             # as launch.sh: the driver's cluster.* overrides first, the run launcher's JOB_TIME default
-            case "${run}" in a) jt=01:30:00 ;; b) jt=02:30:00 ;; w) jt=04:00:00 ;; ov|pv|hv) jt=08:00:00 ;; *) jt=03:00:00 ;; esac
+            case "${run}" in a) jt=01:30:00 ;; b) jt=02:30:00 ;; w) jt=04:00:00 ;; ov|pv|hv|cv) jt=08:00:00 ;; *) jt=03:00:00 ;; esac
             NEMO_RL_DIR="${NEMO_RL_DIR}" JOB_TIME="${JOB_TIME:-${jt}}" \
                 bash "${ROOT}/backends/nemo-rl/preflight.sh" "${cfg}" "${nodes}" \
                 cluster.num_nodes="${nodes}" cluster.gpus_per_node=4 ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} "$@" | sed 's/^/   | /'

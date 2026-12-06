@@ -210,16 +210,18 @@ agent_v_tag() {
         opencode) echo ov ;;
         pi) echo pv ;;
         hermes) echo hv ;;
-        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV) or hermes (run HV), not '$1'" >&2; return 1 ;;
+        copilot) echo cv ;;
+        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV), hermes (run HV) or copilot (run CV), not '$1'" >&2; return 1 ;;
     esac
 }
 
-# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv / RUNS=hv).
+# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv / RUNS=hv / RUNS=cv).
 agent_v_agent() {
     case "$1" in
         ov) echo opencode ;;
         pv) echo pi ;;
         hv) echo hermes ;;
+        cv) echo copilot ;;
         *) echo "agent_v_agent: no in-pod agent run '$1'" >&2; return 1 ;;
     esac
 }
@@ -275,7 +277,9 @@ agent_v_overlays() {
                 "${HERE}/run-agent-v.yaml" "${HERE}/run-pv.yaml" ;;
         hermes) printf '%s\n' "${CAPTURE_SC}/hermes-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
                     "${HERE}/run-agent-v.yaml" "${HERE}/run-hv.yaml" ;;
-        *) echo "agent_v_overlays: AGENT must be opencode, pi or hermes, not $1" >&2; return 1 ;;
+        copilot) printf '%s\n' "${CAPTURE_SC}/copilot-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
+                    "${HERE}/run-agent-v.yaml" "${HERE}/run-cv.yaml" ;;
+        *) echo "agent_v_overlays: AGENT must be opencode, pi, hermes or copilot, not $1" >&2; return 1 ;;
     esac
 }
 
@@ -618,6 +622,15 @@ check_gym_agents() {
             grep -q 'message_dict.pop("reasoning_content", None)' "${g}/responses_api_models/vllm_model/app.py" 2>/dev/null \
                 && ok "Gym patch 0054: the model server drops a client's own reasoning fields (not interleaved)" \
                 || bad "Gym patch 0054 missing (reasoning fields dropped in responses_api_models/vllm_model/app.py)" ;;
+        copilot)
+            [[ -f "${ca}/copilot_pod/install-copilot-cli.sh.j2" ]] && grep -q "class CopilotCliNemoGym" "${ca}/copilot_cli_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0055: CopilotCliNemoGym (uploaded bundle from fetch-copilot.sh, BYOK at policy_model)" \
+                || bad "Gym patch 0055 missing (CopilotCliNemoGym, custom_agents/copilot_pod/install-copilot-cli.sh.j2)"
+            # BYOK: the adapter always sets COPILOT_PROVIDER_BASE_URL (issue #5343: --model without base-url
+            # silently substitutes the subscription model)
+            grep -q "COPILOT_PROVIDER_BASE_URL" "${ca}/copilot_cli_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0055: BYOK env wiring (COPILOT_PROVIDER_BASE_URL always set)" \
+                || bad "Gym patch 0055 missing (COPILOT_PROVIDER_BASE_URL in custom_agents/copilot_cli_nemo_gym.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"
