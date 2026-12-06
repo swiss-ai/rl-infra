@@ -2,7 +2,7 @@
 # environments, thinking high, 135 steps, validation every 20 steps, CP 8 over KCP, 16 trainer + 32 vLLM + 1 judge
 # node; a truncated answer gets reward 0 and stays in the loss) with one change: the reward of a correct answer is 1
 # up to 52,429 tokens (prompt and answer together; 80% of the limit, as in DAPO) and falls linearly to 0.5 at the
-# limit of 65,536 tokens (NeMo-RL patch 0063). Wrong and truncated answers stay at 0. Reason: in the 64K run the
+# limit of 65,536 tokens (NeMo-RL patches 0063 and 0064). Wrong and truncated answers stay at 0. Reason: in the 64K run the
 # correct answers to the same problem grew during training (AIME 2024 II-15 from 54K tokens to past the limit, I-8
 # from 33K to 55K) and nothing in the reward preferred the shorter of two correct answers. Checkpoints every 20
 # steps, all kept.

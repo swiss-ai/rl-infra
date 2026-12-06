@@ -1,0 +1,181 @@
+From e443bbf41c6dcd39babc8e98dc9802d73a05b9b8 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Sun, 6 Dec 2026 21:11:16 +0100
+Subject: [PATCH] Length decay: usual GRPO normalisation on the decayed rewards
+
+The decayed rewards go through the usual per-group baseline, std normalisation and row selection, as every
+other reward. Removed: the std and the choice of trained rows taken from the rewards before the decay, and
+the zero advantage for groups in which those rewards are all equal. A correct answer past
+length_decay_start is now below the shorter correct answers of its group also when every answer of the group
+is correct, and no advantage leaves the usual bound (with the std of the rewards before the decay a group
+with nearly equal partial rewards gave advantages beyond it).
+---
+ nemo_rl/algorithms/advantage_estimator.py  |  5 ---
+ nemo_rl/algorithms/grpo.py                 |  6 +--
+ nemo_rl/algorithms/reward_functions.py     |  7 ++-
+ tests/unit/algorithms/test_length_decay.py | 50 ++++++++--------------
+ 4 files changed, 23 insertions(+), 45 deletions(-)
+
+diff --git a/nemo_rl/algorithms/advantage_estimator.py b/nemo_rl/algorithms/advantage_estimator.py
+index 26d968655..49e124d13 100644
+--- a/nemo_rl/algorithms/advantage_estimator.py
++++ b/nemo_rl/algorithms/advantage_estimator.py
+@@ -116,13 +116,8 @@ class GRPOAdvantageEstimator:
+             rewards,
+             torch.ones_like(rewards) if valid_mask is None else valid_mask.float(),
+             leave_one_out_baseline=self.use_leave_one_out_baseline,
+-            std_rewards=kwargs.get("std_rewards"),
+         )
+         advantages = (rewards - baseline).unsqueeze(-1)
+-        if kwargs.get("std_rewards") is not None:
+-            # std_rewards are the rewards before a length decay. A group in which they are all
+-            # equal carries no signal: the decay alone must not become an advantage.
+-            advantages[is_trivial_distribution] = 0.0
+ 
+         if self.normalize_rewards:
+             # don't sharpen the ones with no variation
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 014039907..a6c86bfbf 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -5522,9 +5522,6 @@ def async_grpo_train(
+                             repeated_batch["unshaped_total_reward"].float().mean().item()
+                         )
+                     rewards = repeated_batch["total_reward"]
+-                    # Rewards before the length decay (the truncation rule applied). They choose the
+-                    # prompt groups that carry a gradient and give the std of the advantages.
+-                    signal_rewards = repeated_batch.get("predecay_total_reward")
+ 
+                     print(
+                         f"  📊 Rewards stats: min={rewards.min():.4f}, max={rewards.max():.4f}, mean={rewards.mean():.4f}, std={rewards.std():.4f}"
+@@ -5608,7 +5605,7 @@ def async_grpo_train(
+                             "sample_mask"
+                         ].unsqueeze(-1)
+                         train_rows = _rows_to_train(
+-                            rewards if signal_rewards is None else signal_rewards,
++                            rewards,
+                             prompt_ids_for_adv,
+                             loss_mask.sum(dim=-1),
+                             num_optimizer_steps
+@@ -5749,7 +5746,6 @@ def async_grpo_train(
+                         rewards=rewards,
+                         mask=mask,
+                         valid_mask=valid_mask,
+-                        std_rewards=signal_rewards,
+                         repeated_batch=repeated_batch,
+                         logprobs_policy=train_data["prev_logprobs"],
+                         logprobs_reference=train_data.get("reference_policy_logprobs"),
+diff --git a/nemo_rl/algorithms/reward_functions.py b/nemo_rl/algorithms/reward_functions.py
+index 2fd9e1465..70bd30567 100644
+--- a/nemo_rl/algorithms/reward_functions.py
++++ b/nemo_rl/algorithms/reward_functions.py
+@@ -199,9 +199,9 @@ def apply_length_decay(
+     The factor is 1 up to ``length_decay_start`` tokens, falls linearly to ``length_decay_floor``
+     at ``length_decay_end`` tokens and stays there. Rewards of zero or below are unchanged: a wrong
+     answer, or a truncated one under ``stop_properly_penalty_coef: 0``, is neither better nor worse
+-    for its length. The rewards before the decay are kept in ``predecay_total_reward``; GRPO takes
+-    them to choose the prompt groups that carry a gradient and for the std of the advantages, so a
+-    group whose answers are all correct stays without a gradient.
++    for its length. The decayed rewards go through the usual GRPO baseline and std normalisation:
++    a correct answer past ``length_decay_start`` is below the shorter correct answers of its group,
++    also in a group whose answers are all correct.
+     """
+     start, end, floor = (
+         cfg.length_decay_start,
+@@ -214,7 +214,6 @@ def apply_length_decay(
+     assert 0 <= floor <= 1, f"length_decay_floor must be in [0, 1], got {floor}"
+ 
+     rewards = batch["total_reward"]
+-    batch["predecay_total_reward"] = rewards.clone()
+     lengths = _sequence_token_lengths(batch).to(rewards.device)
+     assert len(lengths) == len(rewards), (
+         "The number of messages in the batch must match the number of rewards"
+diff --git a/tests/unit/algorithms/test_length_decay.py b/tests/unit/algorithms/test_length_decay.py
+index 6657230a4..c42b5d2ae 100644
+--- a/tests/unit/algorithms/test_length_decay.py
++++ b/tests/unit/algorithms/test_length_decay.py
+@@ -49,7 +49,6 @@ def test_length_decay_of_correct_answers():
+     batch = _batch([50, 100, 150, 200, 400], [1.0] * 5)
+     out = apply_reward_shaping(batch, RewardShapingConfig(**DECAY))
+     assert torch.allclose(out["total_reward"], torch.tensor([1.0, 1.0, 0.75, 0.5, 0.5]))
+-    assert torch.allclose(out["predecay_total_reward"], torch.ones(5))
+     assert torch.allclose(out["unshaped_total_reward"], torch.ones(5))
+ 
+ 
+@@ -65,9 +64,6 @@ def test_length_decay_leaves_wrong_and_truncated_answers_at_zero():
+     assert torch.allclose(
+         out["total_reward"], torch.tensor([0.0, 0.0, 0.0, 0.45, -0.5])
+     )
+-    assert torch.allclose(
+-        out["predecay_total_reward"], torch.tensor([0.0, 0.0, 0.0, 0.6, -0.5])
+-    )
+     assert torch.allclose(
+         out["unshaped_total_reward"], torch.tensor([0.0, 0.0, 1.0, 0.6, -0.5])
+     )
+@@ -79,44 +75,36 @@ def test_length_decay_is_off_by_default():
+         batch, RewardShapingConfig(enabled=True, stop_properly_penalty_coef=0.0)
+     )
+     assert torch.allclose(out["total_reward"], torch.ones(2))
+-    assert "predecay_total_reward" not in out
+ 
+     batch = _batch([150, 200], [1.0, 1.0])
+     out = apply_reward_shaping(batch, RewardShapingConfig(**{**DECAY, "enabled": False}))
+     assert torch.allclose(out["total_reward"], torch.ones(2))
+-    assert "predecay_total_reward" not in out
+ 
+ 
+-def test_group_of_correct_answers_has_no_advantage():
++def test_decayed_rewards_use_the_usual_grpo_normalisation():
+     estimator = GRPOAdvantageEstimator(
+         types.SimpleNamespace(use_leave_one_out_baseline=False, normalize_rewards=True),
+         None,
+     )
+     prompt_ids = torch.tensor([[0]] * 4 + [[1]] * 4)
+-    predecay = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+-    shaped = torch.tensor([1.0, 1.0, 1.0, 0.5, 1.0, 0.5, 0.0, 0.0])
+-    mask = torch.ones(8, 3)
+-
+-    advantages = estimator.compute_advantage(
+-        prompt_ids, shaped, mask, std_rewards=predecay
+-    )
++    # Group 0: every answer correct, one of them past the budget. Group 1: two correct (one
++    # past the budget), two wrong.
++    shaped = torch.tensor([1.0, 1.0, 1.0, 0.9, 1.0, 0.5, 0.0, 0.0])
++    advantages = estimator.compute_advantage(prompt_ids, shaped, torch.ones(8, 3))
+     assert advantages.shape == (8, 3)
+-    # Group 0: every answer correct, one of them long. No gradient.
+-    assert torch.all(advantages[:4] == 0)
+-    # Group 1: mean of the shaped rewards 0.375; std of the rewards before the decay
+-    # sqrt(1/3) (n - 1 in the denominator).
+-    expected = torch.tensor([0.625, 0.125, -0.375, -0.375]) / (1 / 3) ** 0.5
+-    assert torch.allclose(advantages[4:, 0], expected, atol=1e-4)
+-
+-    # Without std_rewards (previous behaviour) the decay alone becomes a full-size advantage.
+-    previous = estimator.compute_advantage(prompt_ids, shaped, mask)
+-    assert previous[3, 0] < -1.0
++    # The long correct answer of group 0 is penalised although all its siblings are correct;
++    # the size does not depend on how far past the budget it is (std normalisation).
++    assert torch.allclose(
++        advantages[:4, 0], torch.tensor([0.5, 0.5, 0.5, -1.5]), atol=1e-3
++    )
++    # Group 1: mean 0.375, std (n - 1 in the denominator) 0.4787.
++    expected = (shaped[4:] - 0.375) / 0.47871
++    assert torch.allclose(advantages[4:, 0], expected, atol=1e-3)
++    assert advantages[4, 0] > advantages[5, 0] > 0 > advantages[6, 0]
+ 
+ 
+-def test_rows_to_train_with_the_rewards_before_the_decay():
+-    prompt_ids = torch.tensor([[0]] * 4 + [[1]] * 4)
+-    predecay = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+-    shaped = torch.tensor([1.0, 1.0, 1.0, 0.5, 1.0, 0.5, 0.0, 0.0])
+-    loss_tokens = torch.arange(8)
+-    assert _rows_to_train(predecay, prompt_ids, loss_tokens, 4).tolist() == [4, 5, 6, 7]
+-    assert _rows_to_train(shaped, prompt_ids, loss_tokens, 4).tolist() == list(range(8))
++def test_group_of_correct_answers_with_a_long_one_is_trained():
++    prompt_ids = torch.tensor([[0]] * 4 + [[1]] * 4 + [[2]] * 4)
++    shaped = torch.tensor([1.0, 1.0, 1.0, 0.9, 1.0, 0.5, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
++    rows = _rows_to_train(shaped, prompt_ids, torch.arange(12), 4).tolist()
++    assert rows == list(range(8))  # groups 0 and 1; group 2 (all rewards equal) is skipped
+-- 
+2.43.0
+
