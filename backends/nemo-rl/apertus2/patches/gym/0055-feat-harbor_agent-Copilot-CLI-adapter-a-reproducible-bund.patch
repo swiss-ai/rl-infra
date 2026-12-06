@@ -1,9 +1,9 @@
 diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
 new file mode 100644
-index 000000000..b1f52a2c1
+index 000000000..9a1036e28
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,242 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -159,7 +159,11 @@ index 000000000..b1f52a2c1
 +        self._workdir = copilot_workdir
 +        self._config_overlay = copilot_config or {}
 +        self._install_method = copilot_install
-+        self._copilot_bin = COPILOT_BIN
++        # the absolute path to the installed binary: the run command must invoke it
++        # directly (the sandbox's PATH does not include the install dir; run 5547415's
++        # trials all died with `timeout: failed to run command 'copilot': No such file
++        # or directory`, exit 127, because the bare name relied on PATH)
++        self._copilot_bin = f"{INSTALL_DIR}/bin/{COPILOT_BIN}"
 +        self._archive: Path | None = None
 +        if not mounted:
 +            root = Path(copilot_archive_dir) / str(self._version)
