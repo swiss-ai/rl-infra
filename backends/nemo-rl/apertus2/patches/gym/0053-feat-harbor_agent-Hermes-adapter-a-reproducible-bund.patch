@@ -1,8 +1,8 @@
-From 2ad0eacc604b8daf6bc7a6d47115ff46f907b76d Mon Sep 17 00:00:00 2001
+From 467100862e79fc099650602b48ab4fc1786072b7 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 2 Dec 2026 11:56:20 +0000
-Subject: [PATCH] feat(harbor_agent): Hermes adapter, a reproducible bundle
- uploaded into the sandbox
+Subject: [PATCH 53/54] feat(harbor_agent): Hermes adapter, a reproducible
+ bundle uploaded into the sandbox
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit

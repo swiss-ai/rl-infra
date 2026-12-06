@@ -1,7 +1,7 @@
-From 15c2b58cf6c4ff9825ce940d605d993048eb0ad0 Mon Sep 17 00:00:00 2001
+From b675ab01ca99320b8f313565835e125bd0c7b1cb Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Fri, 20 Nov 2026 06:45:35 +0000
-Subject: [PATCH 44/51] feat(harbor_agent): mask context-limit rollouts, detect
+Subject: [PATCH 45/54] feat(harbor_agent): mask context-limit rollouts, detect
  OpenCode overflow
 
 A rollout that the context limit ended (failure class context_overflow:

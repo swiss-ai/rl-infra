@@ -1,7 +1,7 @@
-From e250ca8a8eef1c12b8aa18b34a89d7778bb83665 Mon Sep 17 00:00:00 2001
+From c0a8504669310d0e94f0f4285c0d10cdafe70c5b Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Tue, 10 Nov 2026 13:52:45 +0000
-Subject: [PATCH 31/51] fix(token-capture): keep lineage after a tool call with
+Subject: [PATCH 32/54] fix(token-capture): keep lineage after a tool call with
  unparseable arguments
 
 OpenCode (AI SDK tool-call repair) does not echo a tool call whose
@@ -17,7 +17,7 @@ in place of its arguments, and the `invalid` echo of a JSON parse
 failure hashes as the call it repairs: same id, the named tool, the
 marker. The served tokens stay what the policy generated. Other
 `invalid` calls, schema-validation echoes (arguments were JSON) and
-calls without an id hash as before. FINGERPRINT_VERSION 4 -> 5.
+calls without an id hash as before. FINGERPRINT_VERSION 5 -> 6 (the think-strip patch raised it to 5 on top of the #3935 backport).
 
 Seen on Apertus 2 with OpenCode 1.17.11: 1 of 16 rollouts lost, 11
 calls poisoned. Replaying that run's 16 captured rollouts, 64 of 74
@@ -32,19 +32,19 @@ Signed-off-by: Philip Mueller <claude@philipmueller.ch>
  create mode 100644 tests/unit_tests/test_token_capture_invalid_tool_echo.py
 
 diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
-index aab23b315..8a2737671 100644
+index 0da5f829f..0bc6a7c93 100644
 --- a/nemo_gym/token_id_capture/fingerprint.py
 +++ b/nemo_gym/token_id_capture/fingerprint.py
-@@ -42,7 +42,7 @@ import orjson
+@@ -46,7 +46,7 @@ import orjson
  
  # Increment when fingerprint canonicalization or hash layout changes.
  # Resolvers ignore entries stamped with a different version.
--FINGERPRINT_VERSION = 4
-+FINGERPRINT_VERSION = 5
+-FINGERPRINT_VERSION = 5
++FINGERPRINT_VERSION = 6
  
  _FINGERPRINT_DOMAIN = b"nemo-gym-lineage"
  _CONTEXT_DOMAIN = b"nemo-gym-lineage-context"
-@@ -50,6 +50,14 @@ _CONTEXT_DOMAIN = b"nemo-gym-lineage-context"
+@@ -55,6 +55,14 @@ _INSTRUCTION_ROLES = frozenset({"system", "developer"})
  # The reasoning that a model server folds into assistant text: one or more ``<think>...</think>`` blocks at the start.
  _LEADING_THINK_BLOCKS = re.compile(r"(?:<think>.*?</think>)+", re.DOTALL)
  
@@ -59,7 +59,7 @@ index aab23b315..8a2737671 100644
  
  def assistant_fingerprint(messages: list[dict]) -> str:
      """Fingerprint the model-authored turns of a request, in order.
-@@ -235,36 +243,63 @@ def _tools_of(message: dict) -> list[tuple[str, str, str]]:
+@@ -254,36 +262,63 @@ def _tools_of(message: dict) -> list[tuple[str, str, str]]:
              # SSE separates these fields; the backend and echoed request sanitizer join them.
              # Preserve the namespace so different tools with the same short name cannot match.
              name = f"{message['namespace']}__{name}"

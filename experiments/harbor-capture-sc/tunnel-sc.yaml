@@ -12,7 +12,7 @@
 # alongside to test its lifecycle at training concurrency. In-pod agents would point at
 # http://127.0.0.1:8000 (step B).
 #
-# Two chisel binaries (Gym 0048, pod_install: mounted):
+# Two chisel binaries (Gym 0049, pod_install: mounted):
 #   - in the sandbox (server, linux amd64): the one Breithorn mounts read-only into every new sandbox (since
 #     2026-11-27, the rl-infra images/agent-bin image volumes) at /opt/rl-tools/chisel/<version>/chisel; nothing is
 #     uploaded; only a missing binary fails the start, its --version is in the "model_tunnel ... up" log line.

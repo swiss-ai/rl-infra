@@ -1,7 +1,7 @@
-From e46650529f936adb677be5da1cfae48f4071facd Mon Sep 17 00:00:00 2001
+From 9e9cadf8c2fa020ad721ec36a26a27fa0c73bbcf Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Tue, 24 Nov 2026 14:36:48 +0000
-Subject: [PATCH 50/51] feat(harbor_agent): pi adapter, the standalone release
+Subject: [PATCH 51/54] feat(harbor_agent): pi adapter, the standalone release
  uploaded into the sandbox
 
 PiNemoGym (custom_agents/pi_nemo_gym.py) runs the pi coding agent

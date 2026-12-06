@@ -2,7 +2,7 @@
 # sandbox (run-agent-v.sh AGENT=hermes, always together with tunnel-sc.yaml). Hermes calls the model through the
 # per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model (Gym patches 0016+0017), like pi-sc.yaml.
 #
-# Gym patch 0052 (HermesNemoGym, custom_agents/hermes_nemo_gym.py), checked against the Hermes v0.23.6 source; keep
+# Gym patch 0053 (HermesNemoGym, custom_agents/hermes_nemo_gym.py), checked against the Hermes v0.23.6 source; keep
 # that version:
 #   - install: Breithorn mounts no Hermes, and Hermes has no self-contained release; fetch-hermes.sh builds a bundle
 #     (CPython 3.14, the locked dependencies, the source tree, ripgrep; reproducible, pinned sha256, 112 MB) into
@@ -12,7 +12,7 @@
 #     tool search, API/stream retries, auto-recovery or turn watchdog; every HTTP/stale timeout a day; no
 #     reasoning_effort; the request carries model, messages, tools, stream, stream_options and max_tokens.
 #     No switch for: Hermes's re-sends after an empty length reply (3) or a cut tool call (4), its reasoning
-#     echo in `reasoning`/`reasoning_content` (dropped by the model server, Gym patch 0053), its tool-argument repair.
+#     echo in `reasoning`/`reasoning_content` (dropped by the model server, Gym patch 0054), its tool-argument repair.
 #   - max_turns -> --max-turns max_turns - 1 (Hermes makes one summary call at its limit).
 #   - failure classes from agent/hermes/agent.log (Hermes exits 1 after any failed episode).
 #   - an instruction with an @-reference (@file:, @diff, @url:, ...) fails the trial: Hermes would expand it.

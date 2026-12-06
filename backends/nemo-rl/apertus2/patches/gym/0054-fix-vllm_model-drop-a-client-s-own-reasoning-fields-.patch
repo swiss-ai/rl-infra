@@ -1,8 +1,8 @@
-From 5c33d3b8cf77beb7279ac67d13c67558d0a2a64e Mon Sep 17 00:00:00 2001
+From 44a7e0fedcdc4ec6b4b20bfc2300b8bbe7065a61 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 2 Dec 2026 12:04:18 +0000
-Subject: [PATCH] fix(vllm_model): drop a client's own reasoning fields when
- reasoning is not interleaved
+Subject: [PATCH 54/54] fix(vllm_model): drop a client's own reasoning fields
+ when reasoning is not interleaved
 
 With uses_reasoning_parser and uses_interleaved_reasoning false, the model
 server strips <think> from echoed assistant content and sends no reasoning

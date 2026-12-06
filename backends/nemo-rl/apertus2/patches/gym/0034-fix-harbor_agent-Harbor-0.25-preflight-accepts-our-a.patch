@@ -1,7 +1,7 @@
-From cc9f27c958cf32af07e777539a8cf5438d3f5071 Mon Sep 17 00:00:00 2001
+From 6b5d77b0940bf5d37bb16bf7f7091133ac46e2d1 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 11 Nov 2026 15:36:02 +0000
-Subject: [PATCH 33/51] fix(harbor_agent): Harbor 0.25 preflight accepts our
+Subject: [PATCH 34/54] fix(harbor_agent): Harbor 0.25 preflight accepts our
  agents' own kwargs
 
 Harbor 0.25's Job.create validates every agent config's kwargs against the

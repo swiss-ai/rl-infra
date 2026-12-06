@@ -1,7 +1,7 @@
-From b7c6cc1464479eb74e4b6bfc3bf493a2c1b0fdfb Mon Sep 17 00:00:00 2001
+From 107f62d6a3a662b775cd30ad4a3066b733ad758f Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Tue, 10 Nov 2026 07:24:45 +0000
-Subject: [PATCH 27/51] feat(harbor_agent): OpenCode adapter for in-pod GRPO
+Subject: [PATCH 28/54] feat(harbor_agent): OpenCode adapter for in-pod GRPO
  runs (pinned 1.17.11)
 
 OpenCodeNemoGym gets the run command, environment, configuration and

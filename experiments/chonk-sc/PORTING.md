@@ -8,7 +8,7 @@ only the combination in `TESTING.md`; everything else here is untested.
 The Gym side of in-sandbox agents (adapter options, the per-sandbox model tunnel, token capture) is documented in
 Gym's `harbor_agent` README, sections "Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)" and "Failure
 classes". After `setup-gym.sh` it is at `$NEMO_RL_DIR/3rdparty/Gym-workspace/Gym/responses_api_agents/harbor_agent/README.md`;
-it comes from Gym patches 0038, 0042-0044, 0047, 0048, 0050-0053.
+it comes from Gym patches 0039, 0043-0045, 0048, 0049, 0051-0054.
 
 ## The stack
 
@@ -27,19 +27,19 @@ Without our launchers, the Gym tree is: `git checkout <GYM_COMMIT>`, then `git a
 | Feature | Patches | Config keys |
 |---|---|---|
 | Rubric judge, code-gen (other recipes) | 0001-0005 | |
-| OpenSandbox provider: API key file, registry credentials file and host, total create deadline, a task limit below the request raised to the request | 0006-0010, 0013, 0032, 0041, 0049 | `sandbox.opensandbox.connection.api_key_file`, `sandbox_provider_options.image_auth_file` / `image_auth_registry`, `create.deadline_s`, `sandbox_provider_options.resource_requests` |
-| harbor_agent on Harbor 0.25.0 (separate verifier pods, job options, exec user, preflight), local task by name, build timeout multiplier | 0011, 0012, 0033-0035, 0039, 0040 | `harbor_environment_build_timeout_multiplier` |
-| Token capture for in-sandbox agents (per-rollout URL, fingerprints, stream replay, parent by tool-call ids when a harness rewrites tool arguments) | 0014, 0021-0026, 0031 | `harbor_model_base_url` |
-| OpenCode adapter | 0015, 0027-0030, 0045, 0046 | `harbor_agent_kwargs.opencode_*` |
+| OpenSandbox provider: API key file, registry credentials file and host, total create deadline, a task limit below the request raised to the request | 0006-0010, 0013, 0033, 0042, 0050 | `sandbox.opensandbox.connection.api_key_file`, `sandbox_provider_options.image_auth_file` / `image_auth_registry`, `create.deadline_s`, `sandbox_provider_options.resource_requests` |
+| harbor_agent on Harbor 0.25.0 (separate verifier pods, job options, exec user, preflight), local task by name, build timeout multiplier | 0011, 0012, 0034-0036, 0040, 0041 | `harbor_environment_build_timeout_multiplier` |
+| Token capture for in-sandbox agents (per-rollout URL, fingerprints, stream replay, parent by tool-call ids when a harness rewrites tool arguments; the conversation digest skips instruction-item content, so a UTC-midnight date flip in OpenCode's system prompt does not break the parent link) | 0014, 0021-0027, 0032 | `harbor_model_base_url` |
+| OpenCode adapter | 0015, 0028-0031, 0046, 0047 | `harbor_agent_kwargs.opencode_*` |
 | Per-sandbox model tunnel (chisel) | 0016, 0017 | `harbor_environment_kwargs.model_tunnel` |
 | mini-swe-agent adapter | 0018-0020 | |
-| Terminus-2 truncation handling | 0036, 0037, 0043 | `max_consecutive_truncations`, `truncation_retry`, `context_limit_truncation` |
-| Failure class per rollout and masking | 0038, 0042, 0044 (+ 0028) | `harbor_mask_infra`, `harbor_mask_context_overflow`, `harbor_mask_agent_timeout` |
-| Documentation of the above | 0047 | |
-| pi adapter (uploaded release, capture-safe settings, turn budget, failure classes from `agent/pi.txt`) | 0050 | `harbor_agent_kwargs.pi_*` |
-| Hermes adapter (uploaded bundle from `fetch-hermes.sh`, capture-safe config, failure classes from `agent/hermes/agent.log`) | 0052 | `harbor_agent_kwargs.hermes_*` |
-| Model server drops a client's own `reasoning` / `reasoning_content` when reasoning is not interleaved (Hermes echoes them) | 0053 | `vllm_model.uses_interleaved_reasoning: false` |
-| Binaries the sandbox platform mounts (chisel, OpenCode, pi; nothing uploaded, `--version` logged) | 0048, 0051 | `model_tunnel.pod_install` / `pod_binary`, `opencode_install: mounted` / `opencode_bin`, `pi_install: mounted` / `pi_bin` |
+| Terminus-2 truncation handling | 0037, 0038, 0044 | `max_consecutive_truncations`, `truncation_retry`, `context_limit_truncation` |
+| Failure class per rollout and masking | 0039, 0043, 0045 (+ 0029) | `harbor_mask_infra`, `harbor_mask_context_overflow`, `harbor_mask_agent_timeout` |
+| Documentation of the above | 0048 | |
+| pi adapter (uploaded release, capture-safe settings, turn budget, failure classes from `agent/pi.txt`) | 0051 | `harbor_agent_kwargs.pi_*` |
+| Hermes adapter (uploaded bundle from `fetch-hermes.sh`, capture-safe config, failure classes from `agent/hermes/agent.log`) | 0053 | `harbor_agent_kwargs.hermes_*` |
+| Model server drops a client's own `reasoning` / `reasoning_content` when reasoning is not interleaved (Hermes echoes them) | 0054 | `vllm_model.uses_interleaved_reasoning: false` |
+| Binaries the sandbox platform mounts (chisel, OpenCode, pi; nothing uploaded, `--version` logged) | 0049, 0052 | `model_tunnel.pod_install` / `pod_binary`, `opencode_install: mounted` / `opencode_bin`, `pi_install: mounted` / `pi_bin` |
 
 Several are open PRs against swiss-ai/nemo-gym; rl-infra drops a patch once its PR is merged.
 
@@ -131,7 +131,7 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
   can reach (untested).
 - **Binaries:** on Breithorn the sandbox platform mounts chisel, OpenCode and pi read-only into every sandbox
   (image volumes built from `images/agent-bin/` on branch `agent-image-volumes`, at `/opt/rl-tools/<name>/<version>/`);
-  `tunnel-sc.yaml` and the agent overlays use them (Gym 0048, `pod_install` / `opencode_install`: `mounted`), nothing
+  `tunnel-sc.yaml` and the agent overlays use them (Gym 0049, `pod_install` / `opencode_install`: `mounted`), nothing
   is uploaded. The chisel client runs on the training node, so `CHISEL_DIR` must hold the node's architecture
   (linux arm64 on GH200; `fetch-chisel.sh`). A cluster without these mounts: mount the same images, or override
   those keys with `upload` and the archives that `fetch-chisel.sh` (amd64), `fetch-opencode.sh` and `fetch-pi.sh`
@@ -145,9 +145,9 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
 - **In the sandbox:** a Gym adapter like `OpenCodeNemoGym` (point the agent at `api_base`; switch off every model
   call that is not the main loop, or capture masks the rollout; record its log for failure classes). In rl-infra,
   a new `AGENT` value for `run-agent-v.sh`: `common.sh` `agent_v_tag`, `agent_v_agent`, `agent_v_overlays`,
-  `check_gym_agents`, an overlay `run-<tag>.yaml`, and the expected values in `check.py`. `AGENT=pi` (run PV, Gym 0050,
+  `check_gym_agents`, an overlay `run-<tag>.yaml`, and the expected values in `check.py`. `AGENT=pi` (run PV, Gym 0051,
   `pi-sc.yaml`, `run-pv.yaml`) is the complete set of these changes for one agent; `AGENT=hermes` (run HV, Gym
-  0052/0053, `hermes-sc.yaml`, `run-hv.yaml`) adds an agent with no release to mount: `fetch-hermes.sh` builds a bundle
+  0053/0054, `hermes-sc.yaml`, `run-hv.yaml`) adds an agent with no release to mount: `fetch-hermes.sh` builds a bundle
   that the adapter uploads (`hermes_install: upload`); for a new agent,
   check its source for every model call besides the main loop (titles, summaries, retries) and every rewrite of
   earlier messages, since each one masks the rollout under capture.

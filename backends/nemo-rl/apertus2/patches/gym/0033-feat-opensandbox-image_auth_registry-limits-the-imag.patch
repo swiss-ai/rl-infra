@@ -1,7 +1,7 @@
-From 4015365c32849ce11d6f144e727b595eec4ba52d Mon Sep 17 00:00:00 2001
+From e45dd7fded2df802253f386cbf75d5a71688a8fa Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Wed, 11 Nov 2026 09:46:16 +0000
-Subject: [PATCH 32/51] feat(opensandbox): image_auth_registry limits the image
+Subject: [PATCH 33/54] feat(opensandbox): image_auth_registry limits the image
  credentials to one registry
 
 provider_options.image_auth_registry (a registry host, e.g. rl-registry.example

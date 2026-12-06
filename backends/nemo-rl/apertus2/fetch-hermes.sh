@@ -2,7 +2,7 @@
 # Build the Hermes Agent bundle (github.com/NousResearch/hermes-agent, MIT) into HERMES_DIR once per run.
 # Hermes publishes no self-contained release (GitHub releases have no assets, PyPI stops at 0.19.0 and its
 # setup.py refuses wheels), and Harbor's own Hermes agent runs install.sh in every sandbox (git clone, uv,
-# Python download, 6-10 min). Gym patch 0052 (HermesNemoGym, hermes_install: upload) uploads this bundle
+# Python download, 6-10 min). Gym patch 0053 (HermesNemoGym, hermes_install: upload) uploads this bundle
 # instead, so the sandboxes need no internet, no Python and no git/curl:
 #   hermes/python/        python-build-standalone CPython (glibc >= 2.17; the wheels need 2.28), the one Hermes pins (pm/lock.json),
 #                         Hermes's locked dependencies (uv.lock, hashes required) in its site-packages

@@ -1,7 +1,7 @@
-From 0d73a8275fc0fd393b8a4d9e7a6172a381f2a056 Mon Sep 17 00:00:00 2001
+From c6ad1a3ad458aba6680a3f61ad74475d7a2c7f93 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Tue, 10 Nov 2026 08:45:12 +0000
-Subject: [PATCH 30/51] feat(harbor_agent): OpenCode can run in a task working
+Subject: [PATCH 31/54] feat(harbor_agent): OpenCode can run in a task working
  directory
 
 New kwarg opencode_workdir (absolute path, default unset = the exec's cwd).

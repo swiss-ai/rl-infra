@@ -2,10 +2,10 @@
 # In-pod agent runs on run V's verified Harbor tasks (../../envs/harbor-verified-sft.yaml, Kostas' tasks from
 # several campaigns, separate verifier pods, images from rl-registry) with an agent inside each pod instead of
 # Terminus-2:
-#   AGENT=opencode  run OV: OpenCode 1.17.11 (as runs O / R2), the binary Breithorn mounts into each pod (Gym 0048)
-#   AGENT=pi        run PV: the pi coding agent 1.5.2 (Gym 0050), the release tree Breithorn mounts into each pod
-#                   (Gym 0051); first cluster run: job 1073825 (2026-12-01)
-#   AGENT=hermes    run HV: Hermes Agent 0.23.6 (Gym 0052), a bundle fetch-hermes.sh builds into HERMES_DIR on the
+#   AGENT=opencode  run OV: OpenCode 1.17.11 (as runs O / R2), the binary Breithorn mounts into each pod (Gym 0049)
+#   AGENT=pi        run PV: the pi coding agent 1.5.2 (Gym 0051), the release tree Breithorn mounts into each pod
+#                   (Gym 0052); first cluster run: job 1073825 (2026-12-01)
+#   AGENT=hermes    run HV: Hermes Agent 0.23.6 (Gym 0053), a bundle fetch-hermes.sh builds into HERMES_DIR on the
 #                   login node (pinned sha256) and the adapter uploads into each pod (no mount on Breithorn)
 # (another agent = a new AGENT value: common.sh agent_v_tag / agent_v_agent / agent_v_overlays / check_gym_agents,
 # its overlay run-<tag>.yaml, check.py)
@@ -34,7 +34,7 @@
 # OpenSandbox server proxy, the path the tunnel was tested on in runs S/O: use it if the gymtunnel gateway test
 # fails), MODEL_CALLS (1: Gym model-call capture under $SCRATCH/harbor-jobs/<run>/model-calls; 0 off),
 # OPENCODE_TIMEOUT_SEC (1740; AGENT_CAP - 60 when AGENT_CAP is set), OPENCODE_VERSION, OPENCODE_DEBUG, CHISEL_DIR,
-# (chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools, Gym 0048/0051); for
+# (chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools, Gym 0049/0052); for
 # AGENT=pi: PI_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), PI_VERSION; for AGENT=hermes: HERMES_TIMEOUT_SEC (as
 # OPENCODE_TIMEOUT_SEC), HERMES_VERSION (0.23.6), HERMES_DIR ($SCRATCH/hermes)
 # ($SCRATCH/chisel), the long-context knobs (common.sh: SFT_CKPT, THINKING, CP, KCP, CAP, NCCL_MIN, MAX_NEW, MAX_TURNS,

@@ -1,7 +1,7 @@
-From f721d09954d0c5cb157e1d5f2edf56cf816d8c78 Mon Sep 17 00:00:00 2001
+From 263a9162259907f805fe612549b567dc916176b1 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Fri, 27 Nov 2026 06:25:38 +0000
-Subject: [PATCH 48/51] feat(harbor_agent): chisel and OpenCode from binaries
+Subject: [PATCH 49/54] feat(harbor_agent): chisel and OpenCode from binaries
  the sandbox platform mounts
 
 The sandbox platform can mount the agent binaries into every pod (on Breithorn: read-only image

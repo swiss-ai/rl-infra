@@ -1,7 +1,7 @@
-From ebb1f9730b95077b84815b8f99bbc09b5e4f547d Mon Sep 17 00:00:00 2001
+From 41e825f0c494c76026800662253e7855d01a5494 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Tue, 10 Nov 2026 07:29:28 +0000
-Subject: [PATCH 29/51] fix(harbor_agent): OpenCode run command sets pipefail
+Subject: [PATCH 30/54] fix(harbor_agent): OpenCode run command sets pipefail
  only where the shell has it
 
 The sandbox exec may run the command with /bin/sh (OpenSandbox uses

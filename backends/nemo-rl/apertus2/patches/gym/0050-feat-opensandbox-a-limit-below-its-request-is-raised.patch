@@ -1,7 +1,7 @@
-From 7a04ee30f41c8f606017440c6ef47751919c1961 Mon Sep 17 00:00:00 2001
+From 93dc537a15bb2d21038e53830a53f1d2a2aefb4d Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 30 Nov 2026 08:29:02 +0000
-Subject: [PATCH 49/51] feat(opensandbox): a limit below its request is raised
+Subject: [PATCH 50/54] feat(opensandbox): a limit below its request is raised
  to the request
 
 resource_requests is one map for every sandbox, the limits come from each task.toml, and

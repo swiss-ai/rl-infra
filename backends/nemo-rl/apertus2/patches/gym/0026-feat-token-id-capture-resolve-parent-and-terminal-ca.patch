@@ -1,7 +1,7 @@
-From 732f86843226c833fecdab226ec593a4c9a2e138 Mon Sep 17 00:00:00 2001
+From 5fdedeef10ec680f1a616e35b4d383f3d86ffd5c Mon Sep 17 00:00:00 2001
 From: Lin Jia <linj@nvidia.com>
 Date: Fri, 16 Oct 2026 17:22:51 +0000
-Subject: [PATCH 25/51] feat(token-id-capture): resolve parent and terminal
+Subject: [PATCH 26/54] feat(token-id-capture): resolve parent and terminal
  call by tool-call ids (#4014)
 
 Backport of NVIDIA-NeMo/Gym 8618fe0ba (#4014, 2026-10-16) onto the pin 267305e2a
@@ -112,10 +112,10 @@ Signed-off-by: Philip Mueller <claude@philipmueller.ch>
  create mode 100644 tests/unit_tests/test_tool_call_turn_lineage_store.py
 
 diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
-index 1ddcffab1..2faf973e6 100644
+index babea33db..70b1b6ab9 100644
 --- a/nemo_gym/token_id_capture/fingerprint.py
 +++ b/nemo_gym/token_id_capture/fingerprint.py
-@@ -286,3 +286,52 @@ def _update_field(hasher: Any, tag: bytes, value: str) -> None:
+@@ -305,3 +305,52 @@ def _update_field(hasher: Any, tag: bytes, value: str) -> None:
      hasher.update(tag)
      hasher.update(len(encoded).to_bytes(8, "big"))
      hasher.update(encoded)

@@ -1,7 +1,7 @@
-From 03a469fc0c309896df4999cdcca072b2f1ef2771 Mon Sep 17 00:00:00 2001
+From 2b4c6d0e92d8616d91eac72e7da0296bc6e1e689 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 9 Nov 2026 09:19:12 +0000
-Subject: [PATCH 26/51] fix(token-capture): ignore think-wrapped reasoning in
+Subject: [PATCH 27/54] fix(token-capture): ignore think-wrapped reasoning in
  assistant fingerprints
 
 With uses_reasoning_parser: true the vLLM model server folds the parsed
@@ -34,7 +34,7 @@ the harness sent them (stamp_continuation, FileLineageStore._record and
 _resolve_row digest request_items, never the served reply), so a harness
 that echoes consistently passes it with or without reasoning.
 
-FINGERPRINT_VERSION goes to 4 (3 after #3382): fingerprints of histories with a
+FINGERPRINT_VERSION goes to 5 (4 after #3382 and the #3935 backport): fingerprints of histories with a
 think-wrapped assistant turn change, so rows stamped by an older server
 are ignored. No existing golden vector changes; new vectors pin a
 think-wrapped reply (equal to the plain vector) and a reasoning-only
@@ -67,10 +67,10 @@ Signed-off-by: Philip Mueller <claude@philipmueller.ch>
  create mode 100644 tests/unit_tests/test_token_capture_think_reasoning.py
 
 diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
-index 2faf973e6..aab23b315 100644
+index 70b1b6ab9..0da5f829f 100644
 --- a/nemo_gym/token_id_capture/fingerprint.py
 +++ b/nemo_gym/token_id_capture/fingerprint.py
-@@ -34,6 +34,7 @@ from __future__ import annotations
+@@ -38,6 +38,7 @@ from __future__ import annotations
  
  import hashlib
  import json
@@ -78,15 +78,16 @@ index 2faf973e6..aab23b315 100644
  from typing import Any
  
  import orjson
-@@ -41,11 +42,14 @@ import orjson
+@@ -45,12 +46,15 @@ import orjson
  
  # Increment when fingerprint canonicalization or hash layout changes.
  # Resolvers ignore entries stamped with a different version.
--FINGERPRINT_VERSION = 3
-+FINGERPRINT_VERSION = 4
+-FINGERPRINT_VERSION = 4
++FINGERPRINT_VERSION = 5
  
  _FINGERPRINT_DOMAIN = b"nemo-gym-lineage"
  _CONTEXT_DOMAIN = b"nemo-gym-lineage-context"
+ _INSTRUCTION_ROLES = frozenset({"system", "developer"})
  
 +# The reasoning that a model server folds into assistant text: one or more ``<think>...</think>`` blocks at the start.
 +_LEADING_THINK_BLOCKS = re.compile(r"(?:<think>.*?</think>)+", re.DOTALL)
@@ -94,7 +95,7 @@ index 2faf973e6..aab23b315 100644
  
  def assistant_fingerprint(messages: list[dict]) -> str:
      """Fingerprint the model-authored turns of a request, in order.
-@@ -59,6 +63,12 @@ def assistant_fingerprint(messages: list[dict]) -> str:
+@@ -64,6 +68,12 @@ def assistant_fingerprint(messages: list[dict]) -> str:
      Without it, the call that produced an empty reply would share its parent's fingerprint.
      The next request would then match both calls and resolve as ambiguous.
      Non-empty turns hash exactly as before, so their fingerprints do not change.
@@ -107,7 +108,7 @@ index 2faf973e6..aab23b315 100644
      """
      hasher = hashlib.sha256(_FINGERPRINT_DOMAIN)
      count = 0
-@@ -78,7 +88,7 @@ def assistant_fingerprint(messages: list[dict]) -> str:
+@@ -83,7 +93,7 @@ def assistant_fingerprint(messages: list[dict]) -> str:
              continue
          count += 1
          run_hashed = bool(run_hashed)
@@ -116,7 +117,7 @@ index 2faf973e6..aab23b315 100644
              _update_field(hasher, b"\x00", content_type)
              _update_field(hasher, b"\x01", payload)
              run_hashed = True
-@@ -193,6 +203,23 @@ def _content_of(content: Any) -> list[tuple[str, str]]:
+@@ -212,6 +222,23 @@ def _content_of(content: Any) -> list[tuple[str, str]]:
      return parts
  
  
@@ -140,7 +141,7 @@ index 2faf973e6..aab23b315 100644
  def _tools_of(message: dict) -> list[tuple[str, str, str]]:
      """Return tool calls as ``(id, name, canonical arguments)`` tuples.
  
-@@ -297,6 +324,8 @@ def tool_call_turn_fingerprint(items: list[dict]) -> str:
+@@ -316,6 +343,8 @@ def tool_call_turn_fingerprint(items: list[dict]) -> str:
      fields as the strict fingerprint. Empty assistant items remain accounted for.
      This fallback key supplements the versioned content fingerprint and the
      request-context digest in both in-memory and durable lineage indexes.
@@ -149,7 +150,7 @@ index 2faf973e6..aab23b315 100644
      """
      hasher = hashlib.sha256(b"nemo-gym-tool-call-turn")
      seen_ids: set[str] = set()
-@@ -305,7 +334,7 @@ def tool_call_turn_fingerprint(items: list[dict]) -> str:
+@@ -324,7 +353,7 @@ def tool_call_turn_fingerprint(items: list[dict]) -> str:
              raise ValueError(f"request item is not an object: {type(item).__name__}")
          if not _is_assistant_authored(item):
              continue

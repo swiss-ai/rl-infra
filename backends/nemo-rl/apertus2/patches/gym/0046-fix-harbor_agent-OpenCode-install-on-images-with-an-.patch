@@ -1,7 +1,7 @@
-From 9b888a506d44ba88c30dbdb240f5fda5fb59c4d3 Mon Sep 17 00:00:00 2001
+From ea47373a121fb945b5517455b94118f866174bb6 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Sun, 22 Nov 2026 15:20:06 +0000
-Subject: [PATCH 45/51] fix(harbor_agent): OpenCode install on images with an
+Subject: [PATCH 46/54] fix(harbor_agent): OpenCode install on images with an
  old python3; setup failures are infra
 
 In a 10-step OpenCode run on verified Harbor tasks, 72 of 640 trials (9 whole

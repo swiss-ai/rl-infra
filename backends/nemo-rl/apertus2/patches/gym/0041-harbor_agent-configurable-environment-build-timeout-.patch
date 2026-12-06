@@ -1,7 +1,7 @@
-From 81545d6643c7c7c74a154bdfad1c980e3538bb9f Mon Sep 17 00:00:00 2001
+From 6bd04383c0b5a5bd2218e08715b3deaa429a8a67 Mon Sep 17 00:00:00 2001
 From: Konstantinos Pitas <kostasp210@gmail.com>
 Date: Sat, 14 Nov 2026 18:02:24 +0900
-Subject: [PATCH 40/51] harbor_agent: configurable environment build timeout
+Subject: [PATCH 41/54] harbor_agent: configurable environment build timeout
  multiplier
 
 harbor_agent: harbor_environment_build_timeout_multiplier sets Harbor's

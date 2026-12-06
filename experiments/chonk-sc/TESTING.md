@@ -135,14 +135,20 @@ label) before starting the next run.
   hang watchdog then reports an idle driver (stack dumps, no kill before 4 h) although training runs. Harbor failure
   classes are not in TensorBoard on this path (they are on run V's path).
 - **OpenCode and chisel**: Breithorn mounts them read-only into every sandbox (`/opt/rl-tools/<name>/<version>/`,
-  since 2026-11-27); the runs use them (Gym 0048, pi 0051) and upload nothing; the trial logs show each binary's
+  since 2026-11-27); the runs use them (Gym 0049, pi 0052) and upload nothing; the trial logs show each binary's
   `--version`. OpenCode and chisel ran on the cluster: job 1070032 (run OV smoke at 32K, 2026-11-30), 31/31 started
   pods used both mounts; pi: job 1073825 (run PV smoke at 64K, 2026-12-01), 32/32 trials used the mount.
-- Gym runs at a pinned commit plus 51 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
+- Gym runs at a pinned commit plus 54 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
   their way upstream into swiss-ai/nemo-gym.
 - **pi and token capture**: pi keeps only the parsed tool arguments and echoes a call whose arguments failed to parse
   as `{}` (or as the repaired JSON), so the strict capture fingerprint no longer matches the recorded reply and the
-  rest of the rollout is rejected `unresolved_parent` (job 1073825: 9 of 32). Gym 0025 (upstream #4014, backport)
+  rest of the rollout is rejected `unresolved_parent` (job 1073825: 9 of 32). Gym 0026 (upstream #4014, backport)
   then finds the parent by the tool-call ids, names and order with the recorded context; replaying job 1073825's
   captures through the store: 9 broken rollouts before, 0 after (14 calls resolved by the fallback). Not yet
   confirmed on the cluster (next PV smoke); OpenCode, which uses the same lookup, to be re-checked with a longer OV run.
+- **OpenCode across UTC midnight**: OpenCode regenerates its system prompt per request and it carries today's date,
+  so a rollout that crosses 00:00 UTC changes the prompt, the conversation digest no longer matches its parent and
+  the rollout is rejected `unresolved_parent` (job 1093493: 8 of 640 rollouts = 1.25 %, all step-0 rollouts
+  23:43-00:22 UTC, `Today's date: Sat Dec 05 2026` -> `Sun Dec 06 2026`; safe-reject, masked). Gym 0025
+  (upstream #3935, backport) makes the digest skip instruction-item content (system / developer roles count by
+  role and position only), so the lineage holds across midnight; `FINGERPRINT_VERSION` 6.
