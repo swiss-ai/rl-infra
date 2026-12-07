@@ -14,7 +14,9 @@ expert's files. Each active recipe is one file that builds only on NeMo-RL's own
 
 `sft_export` names an SFT checkpoint (relative to $SCRATCH or absolute; a symlink works); run.sh stages it and sets
 `policy.model_name`, so the recipe names it once. `nodes: {trainer, inference}` is the recipe's base node layout,
-the `cheap` tier; run.sh derives `lite`, `expensive` and `ultra` from it (`experts/main.yaml`). `context_parallel: {tokens_per_gpu, memory_fraction}` sets context
+the `cheap` tier; run.sh derives `lite`, `expensive` and `ultra` from it (`experts/main.yaml`). Named sizes with
+trainer and vLLM settings of their own (`budget`, `budget-sync`) live in `sizes/<recipe>.yaml`, for the recipes that
+have them (Chonk SFT v0.2 so far); `sizes/README.md` lists every size. `context_parallel: {tokens_per_gpu, memory_fraction}` sets context
 parallelism from the run's `context:`: CP = context / tokens_per_gpu, rounded up to a power of 2 (Chonk 8,192, MegaChonk
 4,096), packing = context, KCP above CP 4, and PyTorch's share of a trainer GPU.
 

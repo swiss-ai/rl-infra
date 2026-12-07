@@ -839,3 +839,71 @@ Job 4085998, tier lite (one node: trainer 2 GPUs, vLLM 2), 3 debug steps, 365-93
 ```bash
 SIZE=lite PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 DEBUG=1 bash run.sh experts/stem/dev/minichonk.yaml
 ```
+
+## Chonk SFT v0.2 on 4 trainer nodes, Lean (Kimina): sync on 4 nodes, async on 4 + 2
+
+Chonk SFT v0.2 (iteration 18,315) on the 4-node trainer (PP4 x EP4, fp32 master and Adam m/v on scratch), the
+named sizes of `recipes/sizes/chonk-sftv02.yaml`: `budget` (async GRPO, 4 trainer + 2 vLLM nodes, staleness 2 from
+the task) and `budget-sync` (sync GRPO, vLLM colocated on the 4 trainer nodes, sleep level 2). Tasks
+`experts/lean/dev/kimina-goedel*.yaml`: Goedel RL V2 statements that elaborate on Lean v4.34.0, validation on
+corrected miniF2F (valid 244 + test 242, each twice), reward 1 when the Kimina Lean Server accepts the proof; the
+server runs inside the training job (`experts/lean/scripts/kimina/`). A checkpoint with the optimizer state after
+every step, highprio2. The runs used the same settings as separate recipe files (`chonk-sftv02-small.yaml` and
+`chonk-sftv02-small-sync.yaml`, before they became these sizes; RECIPE= in place of SIZE=budget-sync). An async
+debug run stops after `max_num_steps - 1` steps.
+
+32K, 128 x 8, async, job 4092934 (7 steps in 2 h 20):
+
+```bash
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 JOB_TIME=03:00:00 \
+    bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel.yaml grpo.val_period=4
+```
+
+32K, 128 x 8, sync, job 4094223 (3 steps, validation at the end):
+
+```bash
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 JOB_TIME=02:30:00 \
+    bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-sync.yaml grpo.max_num_steps=3 grpo.val_period=1000
+```
+
+64K, 128 x 8 (CP 4 with 16K tokens per GPU, layers 12/11/11/8), sync job 4094221 and async job 4094225:
+
+```bash
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 DEBUG=1 SIZE=budget-sync \
+    bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-64k.yaml checkpointing.enabled=true grpo.max_num_steps=2
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 DEBUG=1 \
+    bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-64k.yaml
+```
+
+32K, 512 x 16 (8,192 rollouts per step), sync job 4102194 (3 steps) and async job 4102195 (2 steps):
+
+```bash
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 KIMINA_REPLS=32 DEBUG=1 JOB_TIME=09:00:00 SIZE=budget-sync \
+    bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-512x16.yaml checkpointing.enabled=true grpo.max_num_steps=3
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 KIMINA_REPLS=32 DEBUG=1 JOB_TIME=09:00:00 \
+    bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-512x16.yaml checkpointing.enabled=true grpo.max_num_steps=3
+```
+
+- **Step time after the first step** (the first adds about 5 min of kernel compilation):
+  - 32K, 128 x 8: async 391-422 s while rollouts were buffered (training 289-314 s, log-probs 62-70 s); sync
+    1,198-1,243 s (generation 770-788 s, training 318 s, log-probs 65 s, checkpoint 16 s).
+  - 64K, 128 x 8: async 312 s (training 241 s, log-probs 50 s); sync 1,055 s (generation 717 s, training 244 s).
+  - 32K, 512 x 16: sync 7,641-7,735 s (generation 4,919-5,001 s, training 2,180-2,189 s, log-probs 490-493 s);
+    async about 2 h per step, generation-bound: the first three batches (24,576 rollouts, generated together)
+    took 6.2 h on the 2 vLLM nodes (about 1.1 rollouts/s), the trainer 2,666-3,321 s per step. About 660 rollouts
+    per node-hour against 975 for sync; at 128 x 8 async is the faster layout.
+- **Validation** (corrected miniF2F x2): 0.449 (async, step 4), 0.434 (sync, step 3).
+- **Rewards**: 0.16-0.22 over the 7 async steps at 32K; 0.174, 0.200, 0.241 over the 3 sync steps at 512 x 16.
+- **Memory**: trainer GPU peaks 67-80 GiB (async) and 84-90 GiB with vLLM asleep (sync) at 32K. At 64K the
+  trainer reserves up to 73.5-75.3 GiB in sync, next to about 18-22 GiB outside PyTorch (vLLM asleep 9 GiB, the
+  trainer's NCCL and DeepEP buffers): 2-3 GiB to spare. vLLM takes 0.65 of a GPU in sync: at 0.75 its wake-up after a
+  checkpoint ran out of memory (job 4092933, the trainer kept 12.6 GiB cached); `max_split_size_mb:512` fragmented
+  the trainer's cache (job 4093727). With the Kimina server on the job's last node, host memory stayed at 94 GiB
+  free or more on every node at 512 x 16; on the first node it ran out in step 2 or 3 (jobs 4094845, 4098648).
+- **128K does not fit on 4 trainer nodes** (jobs 4094804, 4094805, 4094843, 4094844, 4095025, 4095074, 4095165):
+  a pipeline stage of one node allows CP 4 at most (32K tokens per GPU), and two stages of 2 nodes (PP2 x EP8 x CP 8
+  with KCP) put twice the layers on each GPU. With fp32 gradients both layouts ran out of memory at the last
+  stage's logits (6.1-12.2 GiB). With bf16 gradients and a cap on PyTorch's share of a GPU, step 1 trained (async
+  858 s, sync 2,071 s); then async ran out of memory on a 7.5 GiB expert backward with 13 GiB of its cache
+  fragmented, and sync could not wake vLLM before the refit while the trainer held its weights (20-27 GiB). 128K
+  needs 8 trainer nodes (`recipes/chonk-sftv02.yaml`, CP 16).

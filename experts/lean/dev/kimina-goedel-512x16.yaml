@@ -1,0 +1,15 @@
+# kimina-goedel.yaml with 512 prompts x 16 answers per step (8,192 rollouts, one optimizer step), at 32K.
+# About 2.8% of the proofs reach the 120 s compilation timeout (113 of 4,044 requests in job 4094223), so 8,192 per
+# step would hold 16 REPLs for about 30 min on timeouts alone: launch with 32 REPLs (on the job's last node, as runs
+# 4102194 and 4102195 did).
+#   KIMINA_REPLS=32 bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-512x16.yaml     (async, 4 + 2)
+#   KIMINA_REPLS=32 SIZE=budget-sync bash experts/lean/scripts/kimina/run.sh \
+#       experts/lean/dev/kimina-goedel-512x16.yaml                                                       (sync, 4)
+defaults: kimina-goedel.yaml
+
+grpo:
+  num_prompts_per_step: 512
+  num_generations_per_prompt: 16
+
+policy:
+  train_global_batch_size: 8192

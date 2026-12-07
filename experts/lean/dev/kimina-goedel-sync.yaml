@@ -1,0 +1,5 @@
+# kimina-goedel.yaml on 4 nodes in all: trainer and vLLM on the same GPUs, synchronous GRPO
+# (size budget-sync, recipes/sizes/chonk-sftv02.yaml).
+#   bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-sync.yaml
+defaults: kimina-goedel.yaml
+size: budget-sync

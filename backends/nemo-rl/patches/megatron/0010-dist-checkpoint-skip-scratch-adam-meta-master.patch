@@ -1,0 +1,28 @@
+Subject: [PATCH] dist checkpoint: skip ScratchAdamW's meta fp32 master placeholders
+
+With SCRATCH_ADAM_MASTER=1 (patch 0009) the HybridDeviceOptimizer's fp32 master copies are meta tensors and
+the values live in ScratchAdamW's scratch files, which NeMo-RL patch 0034 hard-links into every checkpoint.
+_get_main_param_and_optimizer_states now leaves meta tensors out, so the dp_reshardable optimizer state neither
+saves nor requests them; real master copies (option 2) are unchanged.
+---
+--- a/megatron/core/optimizer/distrib_optimizer.py
++++ b/megatron/core/optimizer/distrib_optimizer.py
+@@ -1066,11 +1066,17 @@
+                 if not isinstance(self.optimizer.state[sharded_model_param][k], torch.Tensor):
+                     continue
+                 if isinstance(self.optimizer, HybridDeviceOptimizer):
++                    # ScratchAdamW with SCRATCH_ADAM_MASTER=1 keeps the fp32 master on scratch: the state holds a
++                    # meta placeholder. Its values are in the scratch files, which the checkpoint hard-links
++                    # (NeMo-RL patch 0034), so the distributed checkpoint neither saves nor loads it.
++                    if self.optimizer.state[sharded_model_param][k].is_meta:
++                        continue
+                     tensors[k] = self.optimizer.state[sharded_model_param][k]
+                     continue
+ 
+                 tensors[k] = self.optimizer.get_unscaled_state(sharded_model_param, k)
+-            tensors["param"] = tensors.pop("master_param")
++            if "master_param" in tensors:
++                tensors["param"] = tensors.pop("master_param")
+         else:
+             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
+             optim_state = self.optimizer.state[main_param]
