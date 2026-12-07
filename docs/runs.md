@@ -907,3 +907,47 @@ PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 KIMINA_REPLS=32 DEBUG=1 JOB_TIME
   858 s, sync 2,071 s); then async ran out of memory on a 7.5 GiB expert backward with 13 GiB of its cache
   fragmented, and sync could not wake vLLM before the refit while the trainer held its weights (20-27 GiB). 128K
   needs 8 trainer nodes (`recipes/chonk-sftv02.yaml`, CP 16).
+
+## SFT: MiniChonk on the chonk-v0.2 mix, and checks of the four SFT recipes
+
+MiniChonk (the 5B KDA MoE, pretraining iteration 41,093) on the chonk-v0.2-minichonk mix with the chonk-sft-v0.3
+hyperparameters: one epoch, 4,440 steps of 256 x 16,384 tokens on 16 nodes (`recipes/sft/minichonk.yaml`, EP4). Its
+iteration 4,440 is the SFT checkpoint of `recipes/minichonk.yaml` (HF export
+`/capstor/store/cscs/swissai/infra01/models/SFT/minichonk-5b-sft-iter4440`). The run used the same settings under the
+earlier names `shared/sft/kda-5b-v02mix-v03hp.yaml` and mix `chonk-v0.2-kda5b`; the renamed run file gives the same
+Megatron arguments.
+
+Job 4083420, 16 nodes, 4 h 25:
+
+```bash
+bash backends/megatron-sft/mix.sh shared/sft/mixes/chonk-v0.2-minichonk.yaml    # the data, once
+bash run.sh shared/sft/minichonk-v02mix-v03hp.yaml
+```
+
+- **Loss** (single steps): 1.21 at step 1, 0.91 at 100, 0.77 at 1,000, 0.74 at 2,000, 0.66 at 3,000 and 4,000, 0.75 at
+  4,440.
+- **Speed**: 3.1-3.3 s per step after the first (190 s with kernel compilation), about 20.7K tokens/s per GPU.
+
+Debug runs of the four SFT recipes on this repository (no checkpoints):
+
+| Recipe | Job | Nodes | Check | Result |
+|---|---|---|---|---|
+| `minichonk` | 4125800 | 4 (debug) | base 41,093, 10 steps | loss 1.12-1.24, 11.3 s per step |
+| `apertus15-8b` (NeMo-RL) | 4125801 | 2 (debug) | 8 steps on a file of 14,218 conversations | loss 0.81-1.09 |
+| `chonk` | 4126111 | 16 (highprio2) | long-context base 3,576, 3 steps on the MiniChonk mix at 8,192 tokens | loss 0.90, 0.89, 0.92; 18.2 s per step after warm-up; 53 GB |
+| `megachonk` | 4125967 | 4 (debug) | the first 5 layers of iteration 96,000 (shallow copy), 3 steps | loads, the experts included; 61 GB |
+
+```bash
+DEBUG=1 bash run.sh shared/sft/minichonk-v02mix-v03hp.yaml
+SFT_DATA=<conversations.jsonl> DEBUG=1 bash run.sh experts/stem/sft/apertus15-8b.yaml
+EXIT_ITERS=3 SFT_DATA_ROOT=chonk-v0.2-minichonk SFT_DATA_GLOB='*__p[0-9]' DEBUG=1 DEBUG_PARTITION=highprio \
+    DEBUG_MAX_NODES=16 DEBUG_JOB_TIME=00:45:00 SBATCH_EXTRA=--qos=highprio2 bash run.sh experts/stem/sft/chonk.yaml
+EXIT_ITERS=3 DEBUG=1 NODES=4 TP=2 PP=2 CP=2 EP=8 GBS=16 SFT_EXTRA_ARGS='--num-layers 5 --linear-attention-freq
+    ([1,1,1,0]*1+[1]) --moe-layer-freq ([0]*3+[1]*2) --pipeline-model-parallel-layout Et*1|t*1|t*1|t*2L' \
+    bash run.sh shared/sft/megachonk-v1-16k.yaml
+```
+
+- The Chonk and MegaChonk pretraining checkpoints store the routed experts for expert offloading; both recipes carry
+  the chonk-sft launcher's offloading flags (`backends/megatron-sft/README.md`).
+- MegaChonk has not run at full size (64 nodes) from this repository. The MegaChonk SFT v1 run (64 nodes, 2026-11-22/23)
+  started from an HF-to-Megatron import of iteration 96,000 with BF16 grouped experts.
