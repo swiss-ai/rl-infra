@@ -73,7 +73,12 @@ spec() {
                  ASSET=; UNPACK=none; BIN=
                  LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (Anthropic); placeholder'
                  CHECK= ;;
-        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex, claude-code)" >&2; exit 1 ;;
+        # a placeholder: the binary is unresolved (All-Hands-AI/OpenHands, MIT); only a README
+        openhands) VERSION=placeholder; REPO=All-Hands-AI/OpenHands
+                 ASSET=; UNPACK=none; BIN=
+                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='MIT; placeholder'
+                 CHECK= ;;
+        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex, claude-code, openhands)" >&2; exit 1 ;;
     esac
     SUM="${SHA256[$1:${VERSION}]:-}"
     # the placeholders (codex, claude-code) carry no binary and no pin; hermes' bundle digest varies across build hosts
@@ -185,6 +190,6 @@ build_one() {
     fi
 }
 
-(( $# )) || set -- chisel opencode pi hermes copilot codex claude-code
+(( $# )) || set -- chisel opencode pi hermes copilot codex claude-code openhands
 for n in "$@"; do spec "${n}"; done   # fail early on an unknown name or a missing pin
 for n in "$@"; do build_one "${n}"; done

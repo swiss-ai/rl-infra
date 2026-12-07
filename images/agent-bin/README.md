@@ -21,6 +21,7 @@ mount point; the release's files sit unpacked in a directory named after the ver
 | `copilot:1.0.121` | `/1.0.121/copilot` (the x86_64 release asset `copilot-linux-x64.tar.gz`, unmodified; **PROPRIETARY**, the GitHub Copilot CLI License) | ~175 MB (175 MB) |
 | `codex:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/openai/codex`); a placeholder, no binary, no pin | ~32 B |
 | `claude-code:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/anthropics/claude-code`); a placeholder, no binary, no pin | ~32 B |
+| `openhands:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/All-Hands-AI/OpenHands`, MIT); a placeholder, no binary, no pin | ~32 B |
 
 Each version directory also holds the upstream `LICENSE` (same tag) and `SHA256SUMS` of all its files.
 Versioned directories let one image carry several versions later, so pushing an update never changes the
@@ -29,7 +30,7 @@ files that a running training uses (it asks for its own version's path).
 ## Build
 
 ```
-WORK=<build dir> bash images/agent-bin/build.sh                 # all seven; or name some: chisel pi hermes copilot codex claude-code
+WORK=<build dir> bash images/agent-bin/build.sh                 # all eight; or name some: chisel pi hermes copilot codex claude-code openhands
 HERMES_BUNDLE=<the fetch-hermes.sh bundle> WORK=... bash images/agent-bin/build.sh hermes   # the hermes input
 PUSH_TO=<registry>/<project> WORK=... bash images/agent-bin/build.sh   # also push (after skopeo login)
 ```
