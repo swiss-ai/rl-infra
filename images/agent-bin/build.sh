@@ -22,7 +22,7 @@ COPILOT_VERSION="${COPILOT_VERSION:-1.0.121}"
 
 # name:version -> sha256 of the release asset; add a line per new version.
 # hermes: no pin -- the bundle's sha256 varies across build hosts (fetch-hermes.sh prints it, not gates it)
-# codex: no pin -- the placeholder image carries only a README (the binary is unresolved)
+# codex, claude-code: no pin -- the placeholder images carry only a README (the binaries are unresolved)
 declare -A SHA256=(
     [chisel:1.12.0]=f3f180f1d93aa72cce4e6386f98cc06569a0146fbd65eb4423cf83e6434bcfe6     # chisel_1.12.0_linux_amd64.gz
     [opencode:1.17.11]=36064327d5a3fba662264f5726f517eafa26d1aefb0d59bc95e66bddccf3497b  # opencode-linux-x64-baseline.tar.gz
@@ -68,10 +68,15 @@ spec() {
                  ASSET=; UNPACK=none; BIN=
                  LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (OpenAI); placeholder'
                  CHECK= ;;
-        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex)" >&2; exit 1 ;;
+        # a placeholder: the binary is unresolved (github.com/anthropics/claude-code); the image carries only a README
+        claude-code) VERSION=placeholder; REPO=anthropics/claude-code
+                 ASSET=; UNPACK=none; BIN=
+                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (Anthropic); placeholder'
+                 CHECK= ;;
+        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex, claude-code)" >&2; exit 1 ;;
     esac
     SUM="${SHA256[$1:${VERSION}]:-}"
-    # the placeholder (codex) carries no binary and no pin; hermes' bundle digest varies across build hosts
+    # the placeholders (codex, claude-code) carry no binary and no pin; hermes' bundle digest varies across build hosts
     if [[ "${UNPACK}" != none && -z "${LOCAL_ASSET:-}" ]]; then
         [[ -n "${SUM}" ]] || { echo "ERROR: no pinned sha256 for $1 ${VERSION}; add it to SHA256 in $0" >&2; exit 1; }
     fi
@@ -100,7 +105,7 @@ build_one() {
 
     local archive="${WORK}/${name}-${VERSION}.oci.tar"
 
-    # codex: the placeholder carries only a README (the binary is unresolved); no asset, no licence, no pin
+    # codex, claude-code: the placeholders carry only a README (the binaries are unresolved); no asset, no licence, no pin
     if [[ "${UNPACK}" == none ]]; then
         rm -rf "${ctx}"; mkdir -p "${ctx}/root"
         printf 'please fix me\n' > "${ctx}/root/README.md"
@@ -178,6 +183,6 @@ build_one() {
     fi
 }
 
-(( $# )) || set -- chisel opencode pi hermes copilot codex
+(( $# )) || set -- chisel opencode pi hermes copilot codex claude-code
 for n in "$@"; do spec "${n}"; done   # fail early on an unknown name or a missing pin
 for n in "$@"; do build_one "${n}"; done
