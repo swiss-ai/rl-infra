@@ -1,0 +1,30 @@
+# STEM expert on Chonk SFT v0.2 after trace SFT run 13 (recipes/chonk-sftv02-trace-run13.yaml) at 32K with length rule
+# v2: chonk-sftv02-trace13-stem-32k-decay.yaml (base.yaml's eight environments and run settings, 16 trainer + 16 vLLM
+# + 1 judge node; wrong and truncated answers get reward 0 and stay in the loss) with two changes (NeMo-RL patch 0065):
+#   1. The decay of a correct answer starts at the length of the 4th shortest correct answer of its prompt group (rank
+#      ceil(0.25 x 16 answers); correct = positive reward and not truncated) in place of the fixed 26,214 tokens. The
+#      reward is 1 up to that start and falls linearly to 0.5 at the limit of 32,768 tokens. 26,214 tokens stays the
+#      latest start and is the start of a group with fewer than 4 correct answers.
+#   2. Advantage = (reward - mean of the prompt group) / (standard deviation of all rewards of the batch), in place of
+#      the group's own standard deviation (as in TRiMS, arXiv 2603.17449).
+# One checkpoint, at the end.
+#   RUN=sftv02-trace13-stem-32k-lenv2-33n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#   bash run.sh experts/stem/dev/chonk-sftv02-trace13-stem-32k-lenv2.yaml
+defaults: ../base.yaml
+recipe: recipes/chonk-sftv02-trace-run13.yaml
+size: 16+16
+job_time: "3-00:00:00"
+
+grpo:
+  reward_shaping:
+    length_decay_group_start_fraction: 0.25
+    length_decay_start: 26214
+    length_decay_end: 32768
+    length_decay_floor: 0.5
+  adv_estimator:
+    batch_std_normalization: true
+
+checkpointing:
+  save_period: 135
+  keep_top_k: 1

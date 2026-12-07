@@ -1,0 +1,33 @@
+# STEM expert on Chonk SFT v0.3 at 64K with length rule v2: chonk-sftv03-stem-64k-decay.yaml (eight environments,
+# thinking high, 135 steps, validation every 20 steps, CP 8 over KCP, 16 trainer + 32 vLLM + 1 judge node; wrong and
+# truncated answers get reward 0 and stay in the loss) with two changes (NeMo-RL patch 0065):
+#   1. The decay of a correct answer starts at the length of the 4th shortest correct answer of its prompt group (rank
+#      ceil(0.25 x 16 answers); correct = positive reward and not truncated) in place of the fixed 52,429 tokens. The
+#      reward is 1 up to that start and falls linearly to 0.5 at the limit of 65,536 tokens. 52,429 tokens stays the
+#      latest start and is the start of a group with fewer than 4 correct answers.
+#   2. Advantage = (reward - mean of the prompt group) / (standard deviation of all rewards of the batch), in place of
+#      the group's own standard deviation (as in TRiMS, arXiv 2603.17449).
+# Reason: with the fixed start and the group's own standard deviation (run sftv03-stem-64k-decay-49n), a correct answer
+# past 52,429 tokens among shorter correct ones got the advantage of a truncated one (-3.75), and by step 20 the
+# answers were not shorter than without the decay. One checkpoint, at the end.
+#   RUN=sftv03-stem-64k-lenv2-49n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#   bash run.sh experts/stem/dev/chonk-sftv03-stem-64k-lenv2.yaml
+defaults: ../base.yaml
+recipe: recipes/chonk-sftv03.yaml
+size: ultra
+job_time: "3-00:00:00"
+context: 65536
+
+grpo:
+  reward_shaping:
+    length_decay_group_start_fraction: 0.25
+    length_decay_start: 52429
+    length_decay_end: 65536
+    length_decay_floor: 0.5
+  adv_estimator:
+    batch_std_normalization: true
+
+checkpointing:
+  save_period: 135
+  keep_top_k: 1

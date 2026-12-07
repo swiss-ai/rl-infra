@@ -1,0 +1,527 @@
+From 2b78baf8c94dd95f91cfe613a1282595f2fd831d Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Mon, 7 Dec 2026 04:50:25 +0100
+Subject: [PATCH] Length decay: start at a ranked correct answer of the prompt
+ group; batch std for the advantage
+
+reward_shaping.length_decay_group_start_fraction f: the decay of a prompt group starts at the length of its correct answer (positive reward, not truncated) of rank ceil(f * group size), shortest first; length_decay_start stays the latest start and is the start of a group with fewer correct answers than that rank. The async GRPO loop passes the prompt group ids to apply_reward_shaping.
+
+adv_estimator.batch_std_normalization: the GRPO advantage is (reward - mean of the prompt group) / (standard deviation of all valid rewards of the batch), in place of the group standard deviation; the divisor is logged as advantage_batch_std.
+
+Both are off by default.
+---
+ nemo_rl/algorithms/advantage_estimator.py     |  29 +-
+ nemo_rl/algorithms/grpo.py                    |   4 +-
+ nemo_rl/algorithms/reward_functions.py        | 117 ++++++--
+ .../algorithms/test_group_length_decay.py     | 267 ++++++++++++++++++
+ 4 files changed, 399 insertions(+), 18 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_group_length_decay.py
+
+diff --git a/nemo_rl/algorithms/advantage_estimator.py b/nemo_rl/algorithms/advantage_estimator.py
+index 49e124d13..4fc28eb83 100644
+--- a/nemo_rl/algorithms/advantage_estimator.py
++++ b/nemo_rl/algorithms/advantage_estimator.py
+@@ -56,6 +56,9 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
+     # GRPO specific
+     normalize_rewards: bool = True
+     use_leave_one_out_baseline: bool = True
++    # GRPO specific: with normalize_rewards, divide the centred rewards by one standard deviation
++    # taken over all rewards of the batch, in place of the standard deviation of each prompt group.
++    batch_std_normalization: bool = False
+     # GDPO specific: optional per-component weights w_n for the aggregation.
+     reward_weights: list[float] | None = None
+     # Reinforce++ specific
+@@ -87,6 +90,9 @@ class GRPOAdvantageEstimator:
+     ):
+         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
+         self.normalize_rewards = estimator_config.normalize_rewards
++        self.batch_std_normalization = getattr(
++            estimator_config, "batch_std_normalization", False
++        )
+ 
+     def compute_advantage(self, prompt_ids, rewards, mask, valid_mask=None, **kwargs):
+         """Compute GRPO advantages.
+@@ -119,7 +125,28 @@ class GRPOAdvantageEstimator:
+         )
+         advantages = (rewards - baseline).unsqueeze(-1)
+ 
+-        if self.normalize_rewards:
++        if self.normalize_rewards and self.batch_std_normalization:
++            # One divisor for the whole batch: the standard deviation of all its valid rewards,
++            # A = (R - mean of the prompt group) / std of the batch. The advantage then keeps the
++            # size of the reward difference inside the group; the per-group divisor below maps
++            # every non-trivial group to unit spread, whatever that difference is.
++            epsilon = 1e-6
++            valid = (
++                torch.ones_like(rewards, dtype=torch.bool)
++                if valid_mask is None
++                else valid_mask.bool()
++            )
++            batch_std = (
++                rewards[valid].float().std().item() if int(valid.sum()) > 1 else 0.0
++            )
++            if batch_std > 0:
++                advantages = advantages / (batch_std + epsilon)
++            self.last_metrics = {"advantage_batch_std": batch_std}
++            print(
++                f"[INFO] batch std normalisation: std of {int(valid.sum())} rewards = {batch_std:.4f}",
++                flush=True,
++            )
++        elif self.normalize_rewards:
+             # don't sharpen the ones with no variation
+             epsilon = 1e-6
+             normalize_mask = (std > 0) & ~is_trivial_distribution
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index a6c86bfbf..ea46c60ca 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -5516,7 +5516,9 @@ def async_grpo_train(
+ 
+                     if master_config.grpo.reward_shaping.enabled:
+                         repeated_batch = apply_reward_shaping(
+-                            repeated_batch, master_config.grpo.reward_shaping
++                            repeated_batch,
++                            master_config.grpo.reward_shaping,
++                            group_ids=prompt_ids_for_adv,
+                         )
+                         rollout_metrics["unshaped_reward"] = (
+                             repeated_batch["unshaped_total_reward"].float().mean().item()
+diff --git a/nemo_rl/algorithms/reward_functions.py b/nemo_rl/algorithms/reward_functions.py
+index 70bd30567..cd03d0c4e 100644
+--- a/nemo_rl/algorithms/reward_functions.py
++++ b/nemo_rl/algorithms/reward_functions.py
+@@ -11,6 +11,7 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++import math
+ from typing import TypeVar
+ 
+ import torch
+@@ -53,6 +54,12 @@ class RewardShapingConfig(BaseModel, extra="allow"):
+     length_decay_start: int | None = None
+     length_decay_end: int | None = None
+     length_decay_floor: float = 0.5
++    # Start of the length decay relative to the prompt group (off while None). With a fraction f,
++    # the decay of a group starts at the length of its correct answer (positive reward, not
++    # truncated) of rank ceil(f * group size), shortest first: the correct answers up to that
++    # rank keep their reward. length_decay_start is then the latest start; it is also the start
++    # of a group with fewer correct answers than that rank.
++    length_decay_group_start_fraction: float | None = None
+ 
+ 
+ def _apply_truncation_shaping(
+@@ -191,17 +198,57 @@ def _sequence_token_lengths(batch: BatchedDataDict) -> torch.Tensor:
+     )
+ 
+ 
++def _length_decay_group_starts(
++    lengths: torch.Tensor,
++    rewards: torch.Tensor,
++    truncated: torch.Tensor | None,
++    group_ids: torch.Tensor,
++    fraction: float,
++    latest_start: int,
++) -> tuple[torch.Tensor, int]:
++    """Start of the length decay of each sample, from the correct answers of its prompt group.
++
++    The correct answers of a group (positive reward, not truncated) are ordered by length. The
++    start is the length at rank ``ceil(fraction * group size)``, shortest first. ``latest_start``
++    is used when that length is beyond it, and when the group has fewer correct answers than the
++    rank. Returns the starts and the number of groups whose start came from the rank.
++    """
++    starts = torch.full(lengths.shape, float(latest_start), device=lengths.device)
++    correct = rewards > 0
++    if truncated is not None:
++        correct = correct & ~truncated
++    _, group = torch.unique(group_ids.to(lengths.device), dim=0, return_inverse=True)
++    group = group.flatten()
++    num_from_rank = 0
++    for g in range(int(group.max().item()) + 1):
++        members = group == g
++        rank = max(1, math.ceil(fraction * int(members.sum().item()) - 1e-9))
++        correct_lengths = lengths[members & correct]
++        if correct_lengths.numel() < rank:
++            continue
++        at_rank = float(torch.sort(correct_lengths).values[rank - 1].item())
++        if at_rank < latest_start:
++            starts[members] = at_rank
++            num_from_rank += 1
++    return starts, num_from_rank
++
++
+ def apply_length_decay(
+-    batch: BatchedDataDict, cfg: RewardShapingConfig
++    batch: BatchedDataDict,
++    cfg: RewardShapingConfig,
++    group_ids: torch.Tensor | None = None,
+ ) -> BatchedDataDict:
+     """Multiply the positive rewards by a factor that falls linearly with the sequence length.
+ 
+-    The factor is 1 up to ``length_decay_start`` tokens, falls linearly to ``length_decay_floor``
+-    at ``length_decay_end`` tokens and stays there. Rewards of zero or below are unchanged: a wrong
+-    answer, or a truncated one under ``stop_properly_penalty_coef: 0``, is neither better nor worse
+-    for its length. The decayed rewards go through the usual GRPO baseline and std normalisation:
+-    a correct answer past ``length_decay_start`` is below the shorter correct answers of its group,
+-    also in a group whose answers are all correct.
++    The factor is 1 up to the start, falls linearly to ``length_decay_floor`` at
++    ``length_decay_end`` tokens and stays there. The start is ``length_decay_start`` tokens, or,
++    with ``length_decay_group_start_fraction``, the length of a low-ranked correct answer of the
++    sample's prompt group (``_length_decay_group_starts``; needs ``group_ids``, the ``[B, 1]`` keys
++    of the prompt groups). Rewards of zero or below are unchanged: a wrong answer, or a truncated
++    one under ``stop_properly_penalty_coef: 0``, is neither better nor worse for its length. The
++    decayed rewards go through the usual GRPO baseline and normalisation: a correct answer past
++    the start is below the shorter correct answers of its group, also in a group whose answers are
++    all correct.
+     """
+     start, end, floor = (
+         cfg.length_decay_start,
+@@ -218,25 +265,63 @@ def apply_length_decay(
+     assert len(lengths) == len(rewards), (
+         "The number of messages in the batch must match the number of rewards"
+     )
+-    depth = ((lengths.float() - start) / (end - start)).clamp(0.0, 1.0)
++    fraction = cfg.length_decay_group_start_fraction
++    if fraction is None:
++        starts = torch.full(lengths.shape, float(start), device=rewards.device)
++    else:
++        assert 0 < fraction <= 1, (
++            f"length_decay_group_start_fraction must be in (0, 1], got {fraction}"
++        )
++        if group_ids is None:
++            raise ValueError(
++                "length_decay_group_start_fraction needs the prompt group ids of the batch "
++                "(apply_reward_shaping(..., group_ids=...)); this training loop does not pass them"
++            )
++        assert len(group_ids) == len(rewards), (
++            "The number of group ids in the batch must match the number of rewards"
++        )
++        truncated = batch.get("truncated")
++        if truncated is not None:
++            truncated = torch.as_tensor(truncated, dtype=torch.bool).to(rewards.device)
++        starts, num_from_rank = _length_decay_group_starts(
++            lengths, rewards, truncated, group_ids, fraction, start
++        )
++    depth = ((lengths.float() - starts) / (end - starts)).clamp(0.0, 1.0)
+     factor = (1.0 - (1.0 - floor) * depth).to(rewards.dtype)
+     decayed = (rewards > 0) & (depth > 0)
+     batch["total_reward"] = torch.where(rewards > 0, rewards * factor, rewards)
+     num_decayed = int(decayed.sum().item())
+     mean_factor = factor[decayed].mean().item() if num_decayed else 1.0
+-    print(
+-        f"[INFO] length decay applied: {num_decayed}/{len(rewards)} positive rewards past "
+-        f"{start} tokens, floor={floor} at {end} tokens, mean factor on them={mean_factor:.4f}",
+-        flush=True,
+-    )
++    if fraction is None:
++        print(
++            f"[INFO] length decay applied: {num_decayed}/{len(rewards)} positive rewards past "
++            f"{start} tokens, floor={floor} at {end} tokens, mean factor on them={mean_factor:.4f}",
++            flush=True,
++        )
++    else:
++        num_groups = int(torch.unique(group_ids, dim=0).shape[0])
++        print(
++            f"[INFO] length decay applied: {num_decayed}/{len(rewards)} positive rewards past "
++            f"their group's start (correct answer of rank {fraction} x group size by length in "
++            f"{num_from_rank}/{num_groups} groups, {start} tokens in the others), floor={floor} "
++            f"at {end} tokens, mean factor on them={mean_factor:.4f}, "
++            f"median start={starts.median().item():.0f}",
++            flush=True,
++        )
+     return batch
+ 
+ 
+ def apply_reward_shaping(
+-    batch: BatchedDataDict, cfg: RewardShapingConfig
++    batch: BatchedDataDict,
++    cfg: RewardShapingConfig,
++    group_ids: torch.Tensor | None = None,
+ ) -> BatchedDataDict:
+-    """Shape the rewards: the truncation and overlong rules, then the length decay if configured."""
++    """Shape the rewards: the truncation and overlong rules, then the length decay if configured.
++
++    ``group_ids`` are the ``[B, 1]`` keys of the prompt groups; only the group-relative start of
++    the length decay uses them.
++    """
+     batch = _apply_truncation_shaping(batch, cfg)
+     if cfg.enabled and cfg.length_decay_start is not None:
+-        batch = apply_length_decay(batch, cfg)
++        batch = apply_length_decay(batch, cfg, group_ids)
+     return batch
+diff --git a/tests/unit/algorithms/test_group_length_decay.py b/tests/unit/algorithms/test_group_length_decay.py
+new file mode 100644
+index 000000000..7648c9092
+--- /dev/null
++++ b/tests/unit/algorithms/test_group_length_decay.py
+@@ -0,0 +1,267 @@
++# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Length decay that starts at a low-ranked correct answer of the prompt group, and batch std normalisation."""
++
++import types
++
++import pytest
++import torch
++
++from nemo_rl.algorithms.advantage_estimator import (
++    AdvEstimatorConfig,
++    GRPOAdvantageEstimator,
++)
++from nemo_rl.algorithms.grpo import _rows_to_train
++from nemo_rl.algorithms.reward_functions import (
++    RewardShapingConfig,
++    apply_reward_shaping,
++)
++from tests.unit.algorithms.utils import create_mock_batch_with_responses
++
++# Latest start 150 tokens, floor 0.5 at 200 tokens, start at the correct answer of rank
++# ceil(0.25 * group size) by length.
++GROUP_DECAY = dict(
++    enabled=True,
++    stop_properly_penalty_coef=0.0,
++    length_decay_start=150,
++    length_decay_end=200,
++    length_decay_floor=0.5,
++    length_decay_group_start_fraction=0.25,
++)
++
++
++def _batch(sequence_lengths, rewards, truncated=None):
++    # The mock prompt has 3 tokens: sequence length = response length + 3.
++    batch = create_mock_batch_with_responses(
++        num_samples=len(sequence_lengths),
++        response_lengths=[n - 3 for n in sequence_lengths],
++        initial_rewards=rewards,
++    )
++    batch["truncated"] = torch.tensor(truncated or [False] * len(sequence_lengths))
++    return batch
++
++
++def _groups(*sizes):
++    return torch.cat(
++        [torch.full((size, 1), g, dtype=torch.long) for g, size in enumerate(sizes)]
++    )
++
++
++def _shape(lengths, rewards, group_ids, truncated=None, **overrides):
++    cfg = RewardShapingConfig(**{**GROUP_DECAY, **overrides})
++    out = apply_reward_shaping(_batch(lengths, rewards, truncated), cfg, group_ids)
++    return out["total_reward"]
++
++
++def _batch_estimator(batch_std_normalization=True):
++    return GRPOAdvantageEstimator(
++        types.SimpleNamespace(
++            use_leave_one_out_baseline=False,
++            normalize_rewards=True,
++            batch_std_normalization=batch_std_normalization,
++        ),
++        None,
++    )
++
++
++def test_both_options_are_off_by_default():
++    assert RewardShapingConfig().length_decay_group_start_fraction is None
++    assert AdvEstimatorConfig().batch_std_normalization is False
++    # Without the fraction, the group ids change nothing: the fixed start applies.
++    rewards = _shape(
++        [20, 40, 160, 200],
++        [1.0] * 4,
++        _groups(4),
++        length_decay_group_start_fraction=None,
++    )
++    assert torch.allclose(rewards, torch.tensor([1.0, 1.0, 0.9, 0.5]))
++
++
++def test_decay_starts_at_the_ranked_correct_answer_of_the_group():
++    # 8 correct answers: rank ceil(0.25 * 8) = 2, start 40 tokens, 0.5 at 200 tokens.
++    lengths = [20, 40, 60, 80, 100, 120, 140, 200]
++    rewards = _shape(lengths, [1.0] * 8, _groups(8))
++    expected = torch.tensor([1 - 0.5 * max(0, n - 40) / 160 for n in lengths])
++    assert torch.allclose(rewards, expected)
++    assert rewards[0] == rewards[1] == 1.0  # the answers up to the rank keep the full reward
++    assert rewards[-1] == 0.5
++
++
++def test_rank_follows_the_group_size_and_ignores_the_order_of_the_rows():
++    # 16 answers: rank 4. Sorted lengths of the correct answers: 10, 20, 30, 40, ...: start 40.
++    lengths = [160, 30, 200, 10, 90, 40, 120, 20, 50, 60, 70, 80, 100, 110, 130, 140]
++    rewards = _shape(lengths, [1.0] * 16, _groups(16))
++    expected = torch.tensor([1 - 0.5 * max(0, n - 40) / 160 for n in lengths])
++    assert torch.allclose(rewards, expected)
++
++
++def test_wrong_and_truncated_answers_stay_at_zero_and_do_not_set_the_start():
++    # Rank 2 of 8. Wrong answers at 10 and 15 tokens (short guesses that failed) and a truncated
++    # answer graded 1 at 200 tokens: none of them counts for the rank. Correct: 50, 70, 90, 110, 130.
++    lengths = [10, 15, 50, 70, 90, 110, 130, 200]
++    graded = [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
++    truncated = [False] * 7 + [True]
++    rewards = _shape(lengths, graded, _groups(8), truncated)
++    expected = torch.tensor(
++        [0.0, 0.0, 1.0, 1.0]
++        + [1 - 0.5 * (n - 70) / 130 for n in (90, 110, 130)]
++        + [0.0]
++    )
++    assert torch.allclose(rewards, expected)
++
++
++def test_truncated_answer_with_a_positive_reward_does_not_set_the_start():
++    # With stop_properly_penalty_coef 1 a truncated answer keeps its graded reward; it still does
++    # not count as a correct answer for the rank. Group of 4: rank 1, start 60 (not 30).
++    rewards = _shape(
++        [30, 60, 130, 200],
++        [1.0] * 4,
++        _groups(4),
++        truncated=[True, False, False, False],
++        stop_properly_penalty_coef=1.0,
++    )
++    assert torch.allclose(rewards, torch.tensor([1.0, 1.0, 0.75, 0.5]))
++
++
++def test_fixed_start_when_the_group_has_fewer_correct_answers_than_the_rank():
++    # Rank 2 of 8, one correct answer (180 tokens): start 150, factor 1 - 0.5 * 30 / 50.
++    rewards = _shape(
++        [20, 30, 40, 50, 60, 70, 80, 180], [0.0] * 7 + [1.0], _groups(8)
++    )
++    assert torch.allclose(rewards, torch.tensor([0.0] * 7 + [0.7]))
++
++
++def test_fixed_start_is_the_latest_start():
++    # Group of 4: rank 1, shortest correct answer at 180 tokens, beyond 150: start 150.
++    rewards = _shape([180, 190, 200, 160], [1.0, 1.0, 1.0, 0.0], _groups(4))
++    assert torch.allclose(rewards, torch.tensor([0.7, 0.6, 0.5, 0.0]))
++
++
++def test_each_group_has_its_own_start_and_partial_rewards_scale():
++    # Group 0 (rank 1 of 4): start 20. Group 1 (rank 1 of 4): start 100; the 0.6 reward at 20
++    # tokens is the shortest positive one and sets it at 20 instead.
++    lengths = [20, 110, 200, 65, 100, 150, 200, 20]
++    graded = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0]
++    rewards = _shape(lengths, graded, _groups(4, 4))
++    expected = torch.tensor([1.0, 0.75, 0.5, 0.0, 1.0, 0.75, 0.5, 0.0])
++    assert torch.allclose(rewards, expected)
++
++    graded[-1] = 0.6
++    rewards = _shape(lengths, graded, _groups(4, 4))
++    group_1 = [1 - 0.5 * (n - 20) / 180 for n in (100, 150, 200)] + [0.6]
++    assert torch.allclose(rewards[4:], torch.tensor(group_1))
++    assert torch.allclose(rewards[:4], expected[:4])
++
++
++def test_group_start_needs_the_group_ids():
++    cfg = RewardShapingConfig(**GROUP_DECAY)
++    with pytest.raises(ValueError, match="group ids"):
++        apply_reward_shaping(_batch([20, 40], [1.0, 1.0]), cfg)
++
++
++def test_batch_std_normalisation_keeps_the_size_of_the_reward_difference():
++    n = 16
++    rewards = torch.cat(
++        [
++            torch.tensor([1.0] + [0.0] * 15),  # A: one correct answer among wrong ones
++            torch.tensor([1.0] * 15 + [0.0]),  # B: one truncated answer among correct ones
++            torch.tensor([1.0] * 15 + [0.86]),  # C: one long correct answer among shorter ones
++            torch.ones(n),  # D: all rewards equal
++        ]
++    )
++    prompt_ids = _groups(n, n, n, n)
++    mask = torch.ones(4 * n, 2)
++
++    estimator = _batch_estimator()
++    advantages = estimator.compute_advantage(prompt_ids, rewards, mask)
++    assert advantages.shape == (4 * n, 2)
++    batch_std = rewards.std().item()
++    means = rewards.view(4, n).mean(dim=1).repeat_interleave(n)
++    assert torch.allclose(advantages[:, 0], (rewards - means) / batch_std, atol=1e-4)
++    assert estimator.last_metrics["advantage_batch_std"] == pytest.approx(batch_std)
++    # Same size for the lone correct answer and the lone truncated one; the long correct answer
++    # gets 0.14 of it; the group with equal rewards gets zero.
++    assert advantages[0, 0].item() == pytest.approx((15 / 16) / batch_std, abs=1e-4)
++    assert advantages[2 * n - 1, 0].item() == pytest.approx(-(15 / 16) / batch_std, abs=1e-4)
++    assert advantages[3 * n - 1, 0].item() == pytest.approx(
++        0.14 * advantages[2 * n - 1, 0].item(), abs=1e-4
++    )
++    assert torch.all(advantages[3 * n :] == 0)
++    for g in range(4):
++        assert advantages[g * n : (g + 1) * n, 0].sum().abs() < 1e-4
++
++    # The per-group divisor gives the three answers the same size, 3.75.
++    per_group = _batch_estimator(False).compute_advantage(prompt_ids, rewards, mask)
++    assert per_group[0, 0].item() == pytest.approx(3.75, abs=1e-3)
++    assert per_group[2 * n - 1, 0].item() == pytest.approx(-3.75, abs=1e-3)
++    assert per_group[3 * n - 1, 0].item() == pytest.approx(-3.75, abs=1e-3)
++
++
++def test_batch_std_leaves_out_the_rows_marked_invalid():
++    rewards = torch.tensor([1.0, 0.0, 0.0, 5.0, 1.0, 1.0, 0.0, 0.0])
++    valid_mask = torch.tensor([1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
++    advantages = _batch_estimator().compute_advantage(
++        _groups(4, 4), rewards, torch.ones(8, 1), valid_mask=valid_mask
++    )
++    batch_std = rewards[valid_mask.bool()].std().item()
++    assert advantages[0, 0].item() == pytest.approx((1 - 1 / 3) / batch_std, abs=1e-4)
++    assert advantages[4, 0].item() == pytest.approx(0.5 / batch_std, abs=1e-4)
++
++
++def test_batch_std_with_equal_rewards_everywhere_gives_zero_advantages():
++    advantages = _batch_estimator().compute_advantage(
++        _groups(4, 4), torch.ones(8), torch.ones(8, 1)
++    )
++    assert torch.all(advantages == 0)
++
++
++def test_estimator_without_the_option_uses_the_group_std():
++    estimator = GRPOAdvantageEstimator(
++        types.SimpleNamespace(use_leave_one_out_baseline=False, normalize_rewards=True),
++        None,
++    )
++    advantages = estimator.compute_advantage(
++        _groups(4), torch.tensor([1.0, 1.0, 1.0, 0.9]), torch.ones(4, 1)
++    )
++    assert torch.allclose(
++        advantages[:, 0], torch.tensor([0.5, 0.5, 0.5, -1.5]), atol=1e-3
++    )
++
++
++def test_rule_end_to_end_on_a_group_of_correct_answers():
++    # Three groups of 4 (rank 1), every answer correct. Group 0: lengths differ, the three longer
++    # answers are penalised by their distance from the shortest. Group 1: one length, rewards
++    # equal, skipped. Group 2: one correct answer among wrong ones.
++    lengths = [20, 65, 110, 200, 50, 50, 50, 50, 30, 30, 30, 30]
++    graded = [1.0] * 8 + [1.0, 0.0, 0.0, 0.0]
++    prompt_ids = _groups(4, 4, 4)
++    shaped = _shape(lengths, graded, prompt_ids)
++    assert torch.allclose(
++        shaped[:4], torch.tensor([1.0, 0.875, 0.75, 0.5])
++    )
++    assert torch.all(shaped[4:9] == 1.0)
++
++    rows = _rows_to_train(shaped, prompt_ids, torch.arange(12), 4).tolist()
++    assert rows == [0, 1, 2, 3, 8, 9, 10, 11]
++
++    advantages = _batch_estimator().compute_advantage(
++        prompt_ids, shaped, torch.ones(12, 1)
++    )[:, 0]
++    assert advantages[0] > advantages[1] > advantages[2] > advantages[3]
++    assert advantages[3] < 0 < advantages[0]
++    assert torch.all(advantages[4:8] == 0)
++    batch_std = shaped.std().item()
++    assert advantages[3].item() == pytest.approx((0.5 - 0.78125) / batch_std, abs=1e-4)
++    assert advantages[8].item() == pytest.approx(0.75 / batch_std, abs=1e-4)
++    assert advantages[9].item() == pytest.approx(-0.25 / batch_std, abs=1e-4)
+-- 
+2.43.0
+
