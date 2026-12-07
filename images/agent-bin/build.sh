@@ -17,12 +17,17 @@ TEST_IMAGE="${TEST_IMAGE:-docker.io/library/debian:bookworm-slim}"
 CHISEL_VERSION="${CHISEL_VERSION:-1.12.0}"
 OPENCODE_VERSION="${OPENCODE_VERSION:-1.17.11}"
 PI_VERSION="${PI_VERSION:-1.5.2}"
+HERMES_VERSION="${HERMES_VERSION:-0.23.6}"
+COPILOT_VERSION="${COPILOT_VERSION:-1.0.121}"
 
-# name:version -> sha256 of the release asset; add a line per new version
+# name:version -> sha256 of the release asset; add a line per new version.
+# hermes: no pin -- the bundle's sha256 varies across build hosts (fetch-hermes.sh prints it, not gates it)
+# codex: no pin -- the placeholder image carries only a README (the binary is unresolved)
 declare -A SHA256=(
     [chisel:1.12.0]=f3f180f1d93aa72cce4e6386f98cc06569a0146fbd65eb4423cf83e6434bcfe6     # chisel_1.12.0_linux_amd64.gz
     [opencode:1.17.11]=36064327d5a3fba662264f5726f517eafa26d1aefb0d59bc95e66bddccf3497b  # opencode-linux-x64-baseline.tar.gz
     [pi:1.5.2]=811c6f2c9e7aaee252b5404252e556fb713aa209c1f7f924226aa77d4ef70cb5          # pi-linux-x64.tar.gz
+    [copilot:1.0.121]=27a269d41bd5436a1cca1f8763cedc957c52e5cf185999374a9f679114a0f267  # copilot-linux-x64.tar.gz (v1.0.121)
 )
 
 # per binary: version, repo, release asset, how to unpack it, licence path, the command the test runs
@@ -31,27 +36,56 @@ spec() {
     case "$1" in
         chisel)   VERSION="${CHISEL_VERSION}"; REPO=jpillora/chisel
                   ASSET="chisel_${VERSION}_linux_amd64.gz"; UNPACK=gunzip; BIN=chisel
+                  LICENSE_FILE=LICENSE; LICENSE_GREP='MIT License'; LICENSES=MIT
                   CHECK="./chisel --version" ;;
         # glibc x86_64 without AVX2 (the Breithorn sandboxes are amd64)
         opencode) VERSION="${OPENCODE_VERSION}"; REPO=anomalyco/opencode
                   ASSET=opencode-linux-x64-baseline.tar.gz; UNPACK=tar; BIN=opencode
+                  LICENSE_FILE=LICENSE; LICENSE_GREP='MIT License'; LICENSES=MIT
                   CHECK="HOME=/tmp ./opencode --version" ;;
         # glibc x86_64, bun-linux-x64-baseline; the binary needs the files next to it (themes, wasm, docs)
         pi)       VERSION="${PI_VERSION}"; REPO=earendil-works/pi
                   ASSET=pi-linux-x64.tar.gz; UNPACK=tar; BIN=pi/pi
+                  LICENSE_FILE=LICENSE; LICENSE_GREP='MIT License'; LICENSES=MIT
                   CHECK="HOME=/tmp ./pi/pi --version" ;;
-        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi)" >&2; exit 1 ;;
+        # MIT; no self-contained upstream release: the image carries our reproducible bundle
+        # (fetch-hermes.sh: CPython 3.14 + Hermes's locked deps + the source tree + ripgrep + bin/hermes);
+        # the bundle's sha256 varies across build hosts (fetch-hermes.sh prints it, not gates it), so no pin here
+        hermes)  VERSION="${HERMES_VERSION}"; REPO=NousResearch/hermes-agent
+                 ASSET="hermes-agent-${HERMES_VERSION}-linux-x64.tar.gz"; UNPACK=tar; BIN=bin/hermes
+                 LOCAL_ASSET="${HERMES_BUNDLE:?set HERMES_BUNDLE to the fetch-hermes.sh bundle tarball}"
+                 LICENSE_FILE=LICENSE; LICENSE_GREP='MIT License'; LICENSES=MIT
+                 CHECK="HOME=/tmp ./bin/hermes --version" ;;
+        # PROPRIETARY (the GitHub Copilot CLI License, LICENSE.md in the repo): the x86_64 release asset,
+        # unmodified; linux/amd64 like the others (never run the installer on an aarch64 host)
+        copilot) VERSION="${COPILOT_VERSION}"; REPO=github/copilot-cli
+                 ASSET=copilot-linux-x64.tar.gz; UNPACK=find; BIN=copilot
+                 LICENSE_FILE=LICENSE.md; LICENSE_GREP='GitHub Copilot CLI License'
+                 LICENSES='GitHub Copilot CLI License (proprietary)'
+                 CHECK="HOME=/tmp ./copilot --version" ;;
+        # a placeholder: the binary is unresolved (github.com/openai/codex); the image carries only a README
+        codex)   VERSION=placeholder; REPO=openai/codex
+                 ASSET=; UNPACK=none; BIN=
+                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (OpenAI); placeholder'
+                 CHECK= ;;
+        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex)" >&2; exit 1 ;;
     esac
     SUM="${SHA256[$1:${VERSION}]:-}"
     [[ -n "${SUM}" ]] || { echo "ERROR: no pinned sha256 for $1 ${VERSION}; add it to SHA256 in $0" >&2; exit 1; }
 }
 
-fetch() {  # url sha256 dest: download once into the cache, verified; a rename, never a partial file
+fetch() {  # url sha256 dest: download once into the cache, verified; a rename, never a partial file.
+           # An empty sha256 skips the verification (hermes: the bundle's digest varies across build hosts);
+           # a file:// url copies a local asset (the hermes bundle from fetch-hermes.sh).
     local url="$1" sum="$2" dest="$3"
-    if [[ -s "${dest}" ]] && echo "${sum}  ${dest}" | sha256sum -c --quiet - 2>/dev/null; then return; fi
+    if [[ -n "${sum}" ]]; then
+        if [[ -s "${dest}" ]] && echo "${sum}  ${dest}" | sha256sum -c --quiet - 2>/dev/null; then return; fi
+    elif [[ -s "${dest}" ]]; then return; fi
     mkdir -p "$(dirname "${dest}")"
     curl -fsSL --retry 3 -o "${dest}.part" "${url}"
-    echo "${sum}  ${dest}.part" | sha256sum -c --quiet - || { echo "ERROR: checksum mismatch for ${url}" >&2; rm -f "${dest}.part"; exit 1; }
+    if [[ -n "${sum}" ]]; then
+        echo "${sum}  ${dest}.part" | sha256sum -c --quiet - || { echo "ERROR: checksum mismatch for ${url}" >&2; rm -f "${dest}.part"; exit 1; }
+    fi
     mv -f "${dest}.part" "${dest}"
 }
 
@@ -60,20 +94,47 @@ build_one() {
     local image="${IMAGE_PREFIX}/${name}:${VERSION}" ctx="${WORK}/context/${name}-${VERSION}"
     local asset="${WORK}/dl/${name}/${VERSION}/${ASSET}" dir
     echo "== ${name} ${VERSION}"
-    fetch "https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET}" "${SUM}" "${asset}"
+    # codex: the placeholder carries only a README (the binary is unresolved)
+    if [[ "${UNPACK}" == none ]]; then
+        rm -rf "${ctx}"; mkdir -p "${ctx}/root"
+        printf 'please fix me\n' > "${ctx}/root/README.md"
+        (cd "${ctx}/root" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
+        chmod -R a-w "${ctx}/root"
+        cp "${HERE}/Containerfile" "${ctx}/Containerfile"
+        podman build --squash --platform linux/amd64 -t "${image}" \
+            --build-arg "NAME=${name}" --build-arg "VERSION=${VERSION}" --build-arg "LICENSES=${LICENSES}" \
+            --build-arg "SOURCE=https://github.com/${REPO}" "${ctx}"
+        chmod -R u+w "${ctx}/root"
+        local archive="${WORK}/${name}-${VERSION}.oci.tar"
+        rm -f "${archive}"
+        podman save --format oci-archive -o "${archive}" "${image}"
+        echo "== ${image} -> ${archive} ($(du -h "${archive}" | cut -f1))"
+        return 0
+    fi
+    # hermes: the local bundle (fetch-hermes.sh's output); its digest varies, so no gate
+    local url="https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET}"
+    [[ -z "${LOCAL_ASSET:-}" ]] || url="file://${LOCAL_ASSET}"
+    fetch "${url}" "${SUM}" "${asset}"
     rm -rf "${ctx}"; dir="${ctx}/root/${VERSION}"; mkdir -p "${dir}"
     case "${UNPACK}" in
         gunzip) gunzip -c "${asset}" > "${dir}/${BIN}" ;;
         tar)    tar -xzf "${asset}" -C "${dir}" --no-same-owner ;;
+        # copilot: the asset's internal layout is not pinned, so unpack to a staging dir and locate the binary
+        find)   mkdir -p "${ctx}/staging"; tar -xzf "${asset}" -C "${ctx}/staging" --no-same-owner
+                local bin; bin="$(find "${ctx}/staging" -type f -name "${BIN}" | head -n 1)"
+                [[ -n "${bin}" && -x "${bin}" ]] || { echo "ERROR: no executable ${BIN} in ${ASSET}" >&2; exit 1; }
+                cp "${bin}" "${dir}/${BIN}" ;;
     esac
-    chmod 0555 "${dir}/${BIN}"
-    curl -fsSL --retry 3 -o "${dir}/LICENSE" "https://raw.githubusercontent.com/${REPO}/v${VERSION}/LICENSE"
-    grep -q 'MIT License' "${dir}/LICENSE" || { echo "ERROR: ${name} LICENSE is not the expected MIT text" >&2; exit 1; }
+    [[ -z "${BIN}" ]] || chmod 0555 "${dir}/${BIN}"
+    if [[ -n "${LICENSE_FILE:-}" ]]; then
+        curl -fsSL --retry 3 -o "${dir}/LICENSE" "https://raw.githubusercontent.com/${REPO}/v${VERSION}/${LICENSE_FILE}"
+        grep -q "${LICENSE_GREP}" "${dir}/LICENSE" || { echo "ERROR: ${name} LICENSE is not the expected '${LICENSE_GREP}' text" >&2; exit 1; }
+    fi
     (cd "${dir}" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
     chmod -R a-w "${ctx}/root"
     cp "${HERE}/Containerfile" "${ctx}/Containerfile"
     podman build --squash --platform linux/amd64 -t "${image}" \
-        --build-arg "NAME=${name}" --build-arg "VERSION=${VERSION}" --build-arg "LICENSES=MIT" \
+        --build-arg "NAME=${name}" --build-arg "VERSION=${VERSION}" --build-arg "LICENSES=${LICENSES}" \
         --build-arg "SOURCE=https://github.com/${REPO}" "${ctx}"
     chmod -R u+w "${ctx}/root"
 
@@ -99,6 +160,6 @@ build_one() {
     fi
 }
 
-(( $# )) || set -- chisel opencode pi
+(( $# )) || set -- chisel opencode pi hermes copilot codex
 for n in "$@"; do spec "${n}"; done   # fail early on an unknown name or a missing pin
 for n in "$@"; do build_one "${n}"; done

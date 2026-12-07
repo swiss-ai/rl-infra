@@ -17,6 +17,9 @@ mount point; the release's files sit unpacked in a directory named after the ver
 | `chisel:1.12.0` | `/1.12.0/chisel` (static) | 12 MB (4.7 MB) |
 | `opencode:1.17.11` | `/1.17.11/opencode` (glibc, x64 baseline: no AVX2) | 160 MB (56 MB) |
 | `pi:1.5.2` | `/1.5.2/pi/pi` + the release tree it needs (themes, wasm, docs; 208 files) | 125 MB (59 MB) |
+| `hermes:0.23.6` | `/0.23.6/...` our reproducible bundle (fetch-hermes.sh: CPython 3.14, the locked deps, the source tree, ripgrep, `bin/hermes`); MIT; the bundle's sha256 varies across build hosts, so `HERMES_BUNDLE` names the tarball and no pin gates it | ~420 MB (112 MB) |
+| `copilot:1.0.121` | `/1.0.121/copilot` (the x86_64 release asset `copilot-linux-x64.tar.gz`, unmodified; **PROPRIETARY**, the GitHub Copilot CLI License) | ~175 MB (175 MB) |
+| `codex:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/openai/codex`); a placeholder, no binary, no pin | ~32 B |
 
 Each version directory also holds the upstream `LICENSE` (same tag) and `SHA256SUMS` of all its files.
 Versioned directories let one image carry several versions later, so pushing an update never changes the
@@ -25,9 +28,18 @@ files that a running training uses (it asks for its own version's path).
 ## Build
 
 ```
-WORK=<build dir> bash images/agent-bin/build.sh                 # all three; or name some: chisel pi
+WORK=<build dir> bash images/agent-bin/build.sh                 # all six; or name some: chisel pi hermes copilot codex
+HERMES_BUNDLE=<the fetch-hermes.sh bundle> WORK=... bash images/agent-bin/build.sh hermes   # the hermes input
 PUSH_TO=<registry>/<project> WORK=... bash images/agent-bin/build.sh   # also push (after skopeo login)
 ```
+
+`HERMES_BUNDLE` (required for the hermes image): the tarball `fetch-hermes.sh` writes — Hermes publishes no
+self-contained upstream release, so the image carries our bundle as the "release"; its sha256 varies across
+build hosts (fetch-hermes.sh prints it, not gates it), so no pin gates it here either. The copilot image
+fetches the official x86_64 release asset directly (`copilot-linux-x64.tar.gz`, the pinned sha256 in
+build.sh) — **never run the installer on an aarch64 host** (it would install the aarch64 binary, which
+cannot exec in the x86_64 sandboxes). The codex image is a placeholder: only a README.md ("please fix me"),
+no binary, no pin — the right asset is unresolved.
 
 Needs podman (and skopeo for pushing), internet for the GitHub releases. Per binary: downloads the release
 asset into `$WORK/dl` and checks it against the sha256 pinned in `build.sh` (the asset's digest in the GitHub
