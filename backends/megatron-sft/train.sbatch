@@ -125,7 +125,8 @@ case "$MUON_LOG" in 0|1) ;; *) echo "ERROR: MUON_LOG must be 0 or 1 (got '$MUON_
 case "$HYPERSPHERE_PRESERVE_INIT" in 0|1) ;; *) echo "ERROR: HYPERSPHERE_PRESERVE_INIT must be 0 or 1"; exit 1 ;; esac
 case "$CP_IMPL" in kcp|a2a) ;; *) echo "ERROR: CP_IMPL must be kcp or a2a (got '$CP_IMPL')"; exit 1 ;; esac
 [ "$CP" -eq 1 ] || [ $(( SEQ_LEN % (2 * CP) )) -eq 0 ] || { echo "ERROR: SEQ_LEN ($SEQ_LEN) must be a multiple of 2*CP ($(( 2 * CP )))"; exit 1; }
-[ $(( DP % EP )) -eq 0 ]              || { echo "ERROR: DP=$DP is not a multiple of EP=$EP; change EP or the node count"; exit 1; }
+# Megatron draws the expert-parallel groups from the TP x CP x DP ranks of a pipeline stage (expert TP 1).
+[ $(( TP * CP * DP % EP )) -eq 0 ]    || { echo "ERROR: EP=$EP does not divide TP x CP x DP = $(( TP * CP * DP )); change EP or the node count"; exit 1; }
 [ $(( GBS % (MBS * DP) )) -eq 0 ]     || { echo "ERROR: --ap-sft-epochs needs GBS ($GBS) divisible by MBS ($MBS) x DP ($DP) = $(( MBS * DP ))"; exit 1; }
 
 # Environment shared by all tasks.
@@ -344,9 +345,22 @@ fi
 if [ -f "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
     RESUME_FROM="$CKPT_DIR ($(tr -dc '0-9' < "$CKPT_DIR/latest_checkpointed_iteration.txt"))"
 else
+    # A folder with latest_checkpointed_iteration.txt, or a pinned base_iteration whose iter_<N> exists (a checkpoint
+    # dump without a tracker file, such as the MegaChonk pretraining folder).
     [ -f "$BASE_CKPT_DIR/latest_checkpointed_iteration.txt" ] \
-        || { echo "ERROR: no Megatron checkpoint under BASE_CKPT_DIR=$BASE_CKPT_DIR"; exit 1; }
+        || { [ -n "$BASE_CKPT_ITER" ] && [ -d "$BASE_CKPT_DIR/iter_$(printf %07d "$BASE_CKPT_ITER")" ]; } \
+        || { echo "ERROR: no Megatron checkpoint under BASE_CKPT_DIR=$BASE_CKPT_DIR (no tracker file, no iter_<base_iteration>)"; exit 1; }
     RESUME_FROM="base: $BASE_CKPT_DIR (${BASE_CKPT_ITER:-$(tr -dc '0-9' < "$BASE_CKPT_DIR/latest_checkpointed_iteration.txt")})"
+    if [ ! -f "$BASE_CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
+        # Megatron finds a --pretrained-checkpoint folder only by its tracker file (checkpoint_exists), whatever
+        # --ckpt-step says: load the pinned iteration through a folder with a tracker file and a link to iter_<N>.
+        BASE_ITER_DIR="iter_$(printf %07d "$BASE_CKPT_ITER")"
+        BASE_LINK_DIR="$WORK_DIR/base-links/$(basename "$BASE_CKPT_DIR")-$(printf %s "$BASE_CKPT_DIR" | md5sum | cut -c1-8)-$BASE_ITER_DIR"
+        mkdir -p "$BASE_LINK_DIR"
+        ln -sfn "$BASE_CKPT_DIR/$BASE_ITER_DIR" "$BASE_LINK_DIR/$BASE_ITER_DIR"
+        echo "$BASE_CKPT_ITER" > "$BASE_LINK_DIR/latest_checkpointed_iteration.txt"
+        BASE_CKPT_DIR="$BASE_LINK_DIR"
+    fi
     RUN_ARGS+=(--pretrained-checkpoint "$BASE_CKPT_DIR" --finetune)
     if [ -n "$BASE_CKPT_ITER" ]; then RUN_ARGS+=(--ckpt-step "$BASE_CKPT_ITER"); fi
 fi
