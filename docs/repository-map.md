@@ -70,6 +70,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `stem/scripts/scienceworld/` (18) | setup / check / history | ScienceWorld install, data build, episode probes and scoring, environment test, the launchers of its trial and debug run |
 | `stem/scripts/eval/` | tool | Validation of an HF export with vLLM only (the run's own `grpo.validate()`), benchmark sets (AIME, MATH-500, MMLU-Pro, held-out training sets) |
 | `stem/README.md` | doc | The STEM expert's files |
+| `stem/sft/minichonk.yaml`, `chonk.yaml`, `megachonk.yaml`, `apertus15-8b.yaml` | run | STEM SFT tasks, one per SFT recipe: a rendered Apertus 2 data folder (`data.root`) or a JSONL file (`sft_data`, Apertus 1.5 8B) |
 | `code/base.yaml`, `chat/base.yaml`, `tool-use/base.yaml`, `lean/base.yaml` | template | Take the latest archived run through `defaults` until written |
 | `code/scripts/sandbox/*` (9) | setup / run | Code sandbox node for code_gen: server, harness, data, start script, attack test |
 | `lean/scripts/*` (11) | setup / run | Lean 4 sandbox (NeMo-Skills image) and its data |
@@ -105,6 +106,9 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `scripts/sandbox/` (4) | check | OpenSandbox pod health and capacity |
 | `sft-checkpoint/` (8) | check | Serving and chatting with SFT checkpoints, AIME check, SFT data audit, conversion; README: the Apertus 2 message format |
 | `debug/score-text.yaml` | check | Teacher-forced log-probabilities of plain text (not a training task) |
+| `sft/minichonk-v02mix.yaml`, `minichonk-v02mix-v03hp.yaml` | run | General SFT of MiniChonk on the chonk-v0.2-minichonk mix; `-v03hp`: the chonk-sft-v0.3 hyperparameters, 4,440 steps (the MiniChonk SFT checkpoint of the RL recipes) |
+| `sft/megachonk-v1-16k.yaml` | run | The MegaChonk SFT v1 run: one epoch of the chonk-sft-v0.3 mix at 16K (capstor copy), 1,890 steps on 64 nodes |
+| `sft/mixes/chonk-v0.2-minichonk.yaml` | setup | Data-mix specification of MiniChonk's mix, built by `backends/megatron-sft/mix.sh` |
 
 ## `recipes/` (how to train: model and algorithm)
 
@@ -112,9 +116,25 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 |---|---|---|
 | `chonk-sftv02.yaml` | run | The active recipe, one file on NeMo-RL's defaults: Chonk SFT v0.2; Megatron trainer (TP1 PP2 EP16, Adam lr 2e-6 constant, optimizer on CPU); vLLM FP8 (EP4 per node); async GRPO (512 x 16, one optimizer step, staleness 4, TIS 2.0) |
 | `megachonk.yaml` | template | MegaChonk pretraining checkpoint: TP4 PP8 EP16, vLLM TP4 EP32 replicas of 8 nodes, 4,096 tokens per GPU; no expert yet |
+| `sft/minichonk.yaml`, `sft/chonk.yaml`, `sft/megachonk.yaml` | run | SFT recipes for the Apertus SFT trainer (`backend: megatron-sft`): base checkpoint and iteration, layout, learning rates, model flags; MiniChonk 41,093 (4 nodes, 16K), Chonk 3,576 (16 nodes, 8K), MegaChonk 96,000 (64 nodes, 16K, its own trainer commit) |
+| `sft/apertus15-8b.yaml`, `sft/apertus15-thinking.jinja` | run | Apertus 1.5 8B base through NeMo-RL SFT (`backend: nemo-rl-sft`), and the v1.5 thinking chat template it trains with |
 | `README.md` | doc | What a recipe is, the active ones, how to add a variant |
 | `archive/*.yaml` (34) | history | Recipes of earlier runs as they were (pretraining checkpoint, SFT v0.1 / 19374 / v0.2, MegaChonk, AdamW or Muon, judge-node layouts); archived task files and launchers use them |
 | `archive/chain/*.yaml` (27) | history | The experiment chain they build on (GSM8K -> DAPO -> FP8 -> Apertus 2 format), formerly `experiments/grpo-chonk/`; `README.md` there: the GSM8K -> DAPO comparison (vLLM against Megatron inference, AdamW against Muon) |
+
+## `backends/megatron-sft/` (the Apertus SFT trainer)
+
+Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to `launch.sh`.
+
+| File | Role | Purpose |
+|---|---|---|
+| `README.md` | doc | How the backend runs, recipe and task keys, data, sites, debug runs |
+| `launch.sh` | run | Task and recipe keys to environment variables (layout, learning rates, data, base checkpoint, trainer commit), debug settings, `sbatch train.sbatch` |
+| `train.sbatch` | run | The job: Raphael Kreft's Apertus 2 SFT launcher with the model taken out (MD/Muon, schedule, SFT packing and loss mask, resume, auto-requeue) and the checks on layout and base checkpoint |
+| `setup.sh` | run | Blobless clones of the trainer (Megatron-LM-MoE at the backend's or the recipe's commit) and the tokenizer |
+| `preflight.py` | check | Iteration total of a data folder without a job (`TOTAL_ITERS` for auto-requeue) |
+| `env/stack.env`, `env/edf.toml` | run | The stack: commits, clone paths, image, outputs; the container |
+| `mix.sh`, `mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job |
 
 ## `backends/nemo-rl/` (launching NeMo-RL)
 
@@ -122,6 +142,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 |---|---|---|
 | `README.md`, `patches/README.md` | doc | The folders by when they run; how patches are applied and added |
 | `launch.sh` | run | Config + node count → preflight, container flags, `sbatch ray.sub` with the driver command |
+| `sft/launch.sh` | run | NeMo-RL SFT (`examples/run_sft.py`) for HF checkpoints: the launcher of `backend: nemo-rl-sft` recipes |
 | `env/stack.env` | run | The stack: clone paths, image, overlay, driver, outputs (`OUT`) |
 | `env/pin` | run | NeMo-RL fork commit + PRs, Automodel, Megatron-LM-MoE, Bridge, vLLM files, Gym, apertus-common commits |
 | `env/edf.toml.template` | run | Container image, mounts and environment |

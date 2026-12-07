@@ -271,3 +271,5 @@ chonk-sft schedule (one epoch, 3 % warm-up, cosine decay to a tenth). Example:
 |---|---|
 | `recipes/sft/apertus15-8b.yaml` | Apertus 1.5 8B base, v1.5 thinking format, AdamW 6e-5, 16,384 tokens, 2 nodes (`nemo-rl-sft`) |
 | `recipes/sft/minichonk.yaml` | MiniChonk, the 5B KDA MoE (MegaChonk architecture ablation, iteration 41,093), MD/Muon, 16,384 tokens, 4 nodes (`megatron-sft`) |
+| `recipes/sft/chonk.yaml` | Chonk (about 120B), long-context base iteration 3,576, MD/Muon, 8,192 tokens, PP4 x EP16 on 16 nodes (`megatron-sft`) |
+| `recipes/sft/megachonk.yaml` | MegaChonk (594B), pretraining iteration 96,000, MD/Muon, 16,384 tokens, TP2 PP16 EP16 CP2 on 64 nodes; the trainer commit of the MegaChonk SFT v1 run (`megatron_commit`, `megatron-sft`) |
