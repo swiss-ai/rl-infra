@@ -9,6 +9,9 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
+# PROJECTS_DIR as run.sh resolves it: the environment, then site.env, then sites/<SITE>.env.
+# shellcheck disable=SC1091
+source "${ROOT}/sites/load.sh" && rl_infra_load
 # shellcheck disable=SC1091
 source "${ROOT}/backends/nemo-rl/apertus2/pin"
 DIR=${KCP_MEGATRON_DIR:-${PROJECTS_DIR:-${HOME}/projects}/megatron-lm-moe-apertus2-kcp}

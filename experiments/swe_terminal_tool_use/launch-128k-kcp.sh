@@ -25,9 +25,8 @@ set -euo pipefail
 INFRA="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${INFRA}"
 
-# SCRATCH and PROJECTS_DIR come from sites/load.sh + site.env; resolve them the same way run.sh will.
-: "${SCRATCH:=/iopsstor/scratch/cscs/${USER}}"
-: "${PROJECTS_DIR:=/capstor/store/cscs/swissai/infra01/${USER}/projects/nemo-rl-repos}"
+# SCRATCH and PROJECTS_DIR as run.sh resolves them: the environment, then site.env, then sites/<SITE>.env.
+source "${INFRA}/sites/load.sh" && rl_infra_load
 DATA="${HARBOR_DATA_DIR:-/capstor/store/cscs/swissai/infra01/${USER}/projects/task_datasets/harbor_verified}"
 
 KCP_DIR="${KCP_MEGATRON_DIR:-${PROJECTS_DIR}/megatron-lm-moe-apertus2-kcp}"

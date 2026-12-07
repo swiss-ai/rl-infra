@@ -22,8 +22,8 @@ and a missing file is skipped silently with no warning. Copy it into place once:
 cp experiments/swe_terminal_tool_use/site.env site.env
 ```
 
-The root copy is gitignored, which is why the reference copy lives here. Check `PROJECTS_DIR` before
-your first run: it is per-user, and the committed value points at `kpitas`.
+The root copy is gitignored, which is why the reference copy lives here. `PROJECTS_DIR` is per-user:
+the committed value is a directory of your own (`$USER`) in the `infra01` store.
 
 If you would rather not use the file, prefix the launch with the same four variables. Either way,
 launch through `run.sh`: it resolves `PARTITION` from `RUN_PARTITION`, whereas a direct
