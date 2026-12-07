@@ -1,9 +1,10 @@
-# Tool use v2 on Chonk SFT v0.3 at 64K context: 128 x 8 = 1,024 rollouts per step on the cleaned 7-gym mix
-# (tool_use/v3), with uniform turn-efficiency shaping, 25% parallel output shuffling, ToolGrow-KB, and EnvScaler.
-# Inherits node tier, checkpoints, validation schedule, and one-epoch stopping from ../base.yaml and experts/main.yaml.
-#   DRY_RUN=1 bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
-#   DEBUG=1 bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
-#   HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+# Tool use v2 on Chonk SFT v0.3 at 64K context: 128 x 8 = 1,024 rollouts/step for 160 steps on tool_use/v3,
+# with a 1-node Qwen3.8-27B-FP8 judge pool serving xlam_irrelevance and agent_world_model (8 trainer + 8 vLLM + 1 judge = 17 nodes).
+# Pass PARTITION=normal (sites/alps.env defaults to preemptable) and a fixed RUN name across restarts.
+#   DRY_RUN=1 PARTITION=normal RUN=tool-use-v2-chonk-v03 bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
+#   DEBUG=1 PARTITION=normal RUN=tool-use-v2-chonk-v03 bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
+#   PARTITION=normal RUN=tool-use-v2-chonk-v03 \
+#     HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
 #     bash run.sh experts/tool-use/dev/v2-chonk-v03.yaml
 defaults:
   - ../base.yaml
@@ -14,18 +15,66 @@ context: 65536
 
 grpo:
   num_prompts_per_step: 128
-  val_period: 40  # steps 0, 40, 80, 120 (saves ~3h vs val_period 20 while keeping 20-step checkpoints)
+  # Inherits normalize_rewards: false from ../base.yaml so controlled ToolGrow efficiency and EnvScaler partial
+  # rewards keep their intended magnitude without group-std amplification.
+  val_period: 40
   async_grpo:
+    # Keep committed max_trajectory_age_steps: 2 (<= 2,048 in-flight rollouts, ~266 < 512 AWM apps)
     max_trajectory_age_steps: 2
 
 policy:
   train_global_batch_size: 1024  # 128 x 8: one optimizer step per GRPO step
   megatron_cfg:
     optimizer:
+      lr: 1.0e-6
+      min_lr: 1.0e-6
       weight_decay: 0.0  # Chonk was pretrained and SFT-trained with Muon (recipes/README.md)
 
 checkpointing:
+  save_period: 40
+  ft_save_period: 5
   load_replay_buffer: false
 
 env:
-  train_off_head: true  # keep trainer off the Ray head node at 64K to avoid host OOM (patch 0042)
+  train_off_head: true  # keep trainer off the Ray head node at 64K (patch 0042)
+  judge_pool:
+    num_nodes: 1
+    stats_path: ${logger.log_dir}/judge_stats.jsonl
+    stats_interval_s: 2.0
+    generation:
+      backend: vllm
+      model_name: /capstor/store/cscs/swissai/infra01/datasets/tool_use_rl_apertus_v2/models/Qwen3.8-27B-FP8
+      max_new_tokens: 1024
+      temperature: 0.0
+      top_p: 1.0
+      top_k: null
+      val_temperature: 0.0
+      val_top_p: 1.0
+      val_top_k: null
+      stop_token_ids: null
+      stop_strings: null
+      colocated:
+        enabled: false
+      vllm_cfg:
+        async_engine: true
+        expose_http_server: true
+        precision: bfloat16
+        kv_cache_dtype: auto
+        logprobs_mode: processed_logprobs
+        tensor_parallel_size: 1
+        pipeline_parallel_size: 1
+        expert_parallel_size: 1
+        gpu_memory_utilization: 0.88
+        max_model_len: 16384
+        enforce_eager: false
+        use_deep_gemm: false
+        num_last_layers_in_bf16: 0
+        num_first_layers_in_bf16: 0
+        enable_vllm_metrics_logger: true
+        vllm_metrics_logger_interval: 2.0
+        refit_with_reload_api: false
+        enable_prefix_caching: true
+      vllm_kwargs:
+        gdn_prefill_backend: triton
+        max_num_seqs: 128
+        max_num_batched_tokens: 16384
