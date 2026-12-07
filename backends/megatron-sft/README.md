@@ -34,6 +34,11 @@ as a different `--attention-backend`.
 A new model is a recipe: its architecture flags come from the base checkpoint's saved arguments (`common.pt`, or
 `modelopt_run_config.yaml` next to it), not from newer pretraining launch configs. The recipe's `model_args` come
 last in the Megatron arguments and can replace a launcher default (`recipes/sft/chonk.yaml`: `--recompute-modules`).
+The saved arguments also fix the experts' layout: the Chonk and MegaChonk pretraining checkpoints store the routed
+experts for expert offloading (`--moe-use-offloading-experts` with in-place FP8 weights, keys
+`mlp.experts.experts.weight1/weight2`), and a recipe that loads them needs those flags; without them the load stops
+at a missing `linear_fc1` key. A base folder without `latest_checkpointed_iteration.txt` (the MegaChonk pretraining
+folder) loads at the recipe's `base_iteration` through a link folder under `SFT_OUT/base-links/`.
 Runs write under `SFT_OUT`
 (`$SCRATCH/megatron-sft`): `configs/<run>/` (frozen task, recipe and flags), `logs/`, `ckpts/<run>/`, `runs/`
 (TensorBoard, W&B) and `cache/` (dataset indices, Python packages, Triton caches).
@@ -41,6 +46,8 @@ Runs write under `SFT_OUT`
 A shallow copy of a recipe for a quick check on few nodes: `BASE_CKPT_DIR=none` (random weights) with
 `SFT_EXTRA_ARGS` replacing the depth flags (`--num-layers`, `--linear-attention-freq`, `--moe-layer-freq`, the pipeline
 layout) and `TP`, `PP`, `EP`, `CP` set for the smaller node count. It tests the flags and the layout, not the checkpoint.
+Without `BASE_CKPT_DIR=none`, and with `--linear-attention-freq` set to the checkpoint's pattern for those first
+layers, it loads them from the base checkpoint and tests the checkpoint's keys as well.
 
 ## Sites
 
