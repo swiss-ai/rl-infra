@@ -71,7 +71,10 @@ spec() {
         *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex)" >&2; exit 1 ;;
     esac
     SUM="${SHA256[$1:${VERSION}]:-}"
-    [[ -n "${SUM}" ]] || { echo "ERROR: no pinned sha256 for $1 ${VERSION}; add it to SHA256 in $0" >&2; exit 1; }
+    # the placeholder (codex) carries no binary and no pin; hermes' bundle digest varies across build hosts
+    if [[ "${UNPACK}" != none && -z "${LOCAL_ASSET:-}" ]]; then
+        [[ -n "${SUM}" ]] || { echo "ERROR: no pinned sha256 for $1 ${VERSION}; add it to SHA256 in $0" >&2; exit 1; }
+    fi
 }
 
 fetch() {  # url sha256 dest: download once into the cache, verified; a rename, never a partial file.
@@ -94,23 +97,39 @@ build_one() {
     local image="${IMAGE_PREFIX}/${name}:${VERSION}" ctx="${WORK}/context/${name}-${VERSION}"
     local asset="${WORK}/dl/${name}/${VERSION}/${ASSET}" dir
     echo "== ${name} ${VERSION}"
-    # codex: the placeholder carries only a README (the binary is unresolved)
+
+    local archive="${WORK}/${name}-${VERSION}.oci.tar"
+
+    # codex: the placeholder carries only a README (the binary is unresolved); no asset, no licence, no pin
     if [[ "${UNPACK}" == none ]]; then
         rm -rf "${ctx}"; mkdir -p "${ctx}/root"
         printf 'please fix me\n' > "${ctx}/root/README.md"
-        (cd "${ctx}/root" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
+        (cd "${ctx}/root" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
         chmod -R a-w "${ctx}/root"
         cp "${HERE}/Containerfile" "${ctx}/Containerfile"
         podman build --squash --platform linux/amd64 -t "${image}" \
             --build-arg "NAME=${name}" --build-arg "VERSION=${VERSION}" --build-arg "LICENSES=${LICENSES}" \
             --build-arg "SOURCE=https://github.com/${REPO}" "${ctx}"
         chmod -R u+w "${ctx}/root"
-        local archive="${WORK}/${name}-${VERSION}.oci.tar"
+        if [[ "${SKIP_TEST:-0}" != 1 ]]; then
+            local m="/opt/agent-bin/${name}"
+            podman run --rm --platform linux/amd64 --mount "type=image,source=${image},destination=${m}" "${TEST_IMAGE}" \
+                sh -euc "cd ${m}
+                         echo \"readme: \$(cat README.md)\"
+                         sha256sum -c --quiet SHA256SUMS && echo 'checksums: OK'
+                         if touch ./probe 2>/dev/null; then echo 'FAIL: mount is writable'; exit 1; fi
+                         echo 'ok: mounted read-only'"
+        fi
         rm -f "${archive}"
         podman save --format oci-archive -o "${archive}" "${image}"
         echo "== ${image} -> ${archive} ($(du -h "${archive}" | cut -f1))"
+        if [[ -n "${PUSH_TO:-}" ]]; then
+            skopeo copy "oci-archive:${archive}" "docker://${PUSH_TO}/${name}:${VERSION}"
+            echo "== pushed ${PUSH_TO}/${name}:${VERSION}"
+        fi
         return 0
     fi
+
     # hermes: the local bundle (fetch-hermes.sh's output); its digest varies, so no gate
     local url="https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET}"
     [[ -z "${LOCAL_ASSET:-}" ]] || url="file://${LOCAL_ASSET}"
@@ -150,7 +169,6 @@ build_one() {
                      echo 'ok: mounted read-only'"
     fi
 
-    local archive="${WORK}/${name}-${VERSION}.oci.tar"
     rm -f "${archive}"
     podman save --format oci-archive -o "${archive}" "${image}"
     echo "== ${image} -> ${archive} ($(du -h "${archive}" | cut -f1))"
