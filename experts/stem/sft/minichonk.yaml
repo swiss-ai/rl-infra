@@ -1,0 +1,12 @@
+# STEM SFT of MiniChonk, the 5B KDA MoE (recipes/sft/minichonk.yaml): one epoch over a rendered Apertus 2 data folder at
+# 16,384 tokens. data.root: the render's train folder (sft-data-apertus2 `render apertus2`, <render>/train with
+# tokens*.bin/.idx), with conversations above 16,384 tokens already removed (the trainer would keep their first 16,384
+# tokens).
+#   DEBUG=1 bash run.sh experts/stem/sft/minichonk.yaml          debug check
+#   bash run.sh experts/stem/sft/minichonk.yaml                  full run
+recipe: recipes/sft/minichonk.yaml
+wandb_project: stem-sft
+data:
+  root: ???
+  glob: tokens
+  loss_mask: auto

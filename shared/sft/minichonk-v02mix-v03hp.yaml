@@ -1,12 +1,13 @@
-# General SFT of the KDA 5B MoE (recipes/sft/kda-5b.yaml) on the chonk-v0.2-kda5b mix (shared/sft/mixes/) with the
-# hyperparameters of chonk-sft-v0.3 (swiss-ai/pretrain ap2-sft, apertus-2/sft/kisti/runs/chonk-sft-v0.3):
+# General SFT of MiniChonk, the 5B KDA MoE (recipes/sft/minichonk.yaml), on the chonk-v0.2-minichonk mix
+# (shared/sft/mixes/) with the hyperparameters of chonk-sft-v0.3 (swiss-ai/pretrain ap2-sft,
+# apertus-2/sft/kisti/runs/chonk-sft-v0.3):
 #   - LR preset x0.3 of the x1 rule (pretraining / 10), every group scaled by the same factor; the router keeps the 5B's
 #     own pretraining ratio (rlr 3.72e-3 x 0.03), since the 5B was pretrained with a separate router LR;
 #   - 4.2M tokens per step as v0.2/v0.3 (GBS 256 x 16,384; v0.3: 32 x 131,072), about 4,440 steps, 3 % warm-up.
 # 16 nodes (4 micro-batches per GPU), about 4 s per step, about 5 h: one job, no auto-requeue.
-#   DEBUG=1 bash run.sh shared/sft/kda-5b-v02mix-v03hp.yaml                                         debug check
-#   PARTITION=highprio SBATCH_EXTRA="--qos=highprio2" bash run.sh shared/sft/kda-5b-v02mix-v03hp.yaml   full run
-recipe: recipes/sft/kda-5b.yaml
+#   DEBUG=1 bash run.sh shared/sft/minichonk-v02mix-v03hp.yaml                                         debug check
+#   PARTITION=highprio SBATCH_EXTRA="--qos=highprio2" bash run.sh shared/sft/minichonk-v02mix-v03hp.yaml   full run
+recipe: recipes/sft/minichonk.yaml
 wandb_project: apertus2-sft-kda5b
 nodes: 16
 job_time: "08:00:00"
@@ -19,6 +20,6 @@ lr:
   router: 1.116e-4
   warmup_fraction: 0.03
 data:
-  root: chonk-v0.2-kda5b
+  root: chonk-v0.2-minichonk
   glob: "*__p[0-9]"
   loss_mask: auto

@@ -5,10 +5,10 @@ Supervised fine-tuning of Apertus 2 models with the Apertus SFT trainer of Megat
 says `backend: megatron-sft`; the command is the usual one:
 
 ```bash
-DRY_RUN=1 bash run.sh experts/stem/sft/kda-5b.yaml   # settings and Megatron arguments, nothing submitted
-DEBUG=1 bash run.sh experts/stem/sft/kda-5b.yaml     # debug partition, 10 steps, no checkpoints
-bash run.sh experts/stem/sft/kda-5b.yaml             # full run (W&B)
-RUN=<name> bash run.sh experts/stem/sft/kda-5b.yaml  # the same name again resumes from its checkpoint
+DRY_RUN=1 bash run.sh experts/stem/sft/minichonk.yaml   # settings and Megatron arguments, nothing submitted
+DEBUG=1 bash run.sh experts/stem/sft/minichonk.yaml     # debug partition, 10 steps, no checkpoints
+bash run.sh experts/stem/sft/minichonk.yaml             # full run (W&B)
+RUN=<name> bash run.sh experts/stem/sft/minichonk.yaml  # the same name again resumes from its checkpoint
 ```
 
 The job (`train.sbatch`) is Raphael Kreft's Apertus 2 SFT launcher (swiss-ai/pretrain, `apertus-2/sft/sft-kda-*.sh`
