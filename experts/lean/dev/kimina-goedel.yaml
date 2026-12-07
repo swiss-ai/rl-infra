@@ -1,0 +1,134 @@
+# Lean 4 proving with the Kimina Lean Server as verifier, on Chonk SFT v0.2 with the 4-node trainer
+# (recipes/chonk-sftv02.yaml with size budget, recipes/sizes/chonk-sftv02.yaml: 4 trainer + 2 vLLM nodes, async GRPO;
+# kimina-goedel-sync.yaml: size budget-sync, 4 nodes, sync).
+# The model gets a theorem statement and answers with a ```lean4 block; the reward is 1 if Lean accepts the proof
+# (Mathlib, Lean v4.34.0, no sorry), else 0. The server runs inside the training job, so launch with
+#   bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel.yaml
+# Rows: Goedel RL V2 statements that elaborate on Lean v4.34.0 (37,953); validation: corrected miniF2F, valid 244 +
+# test 242, each twice (972). Both in ${RL_DATA_DIR}/lean-kimina/ (experts/lean/scripts/kimina/README.md).
+# The settings of the old-layout runs of 2026-12-01/02 (lean-kimina/run-200.sh: 128 x 8 rollouts, lr 1e-5 cosine over
+# 200 steps), on the recipe's algorithm.
+recipe: recipes/chonk-sftv02.yaml
+script: examples/nemo_gym/run_grpo_nemo_gym.py
+context: 32768
+size: budget
+job_time: "12:00:00"
+
+grpo:
+  # Rollouts at most 2 steps old, as measured on 4 + 2 nodes (the recipe allows 4).
+  async_grpo:
+    max_trajectory_age_steps: 2
+  num_prompts_per_step: 128
+  num_generations_per_prompt: 8
+  max_num_steps: 200
+  val_at_start: false
+  seq_logprob_error_threshold: 1.5
+  # The Gym entrypoint validates on the whole validation file and refuses reward shaping.
+  max_val_samples: null
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  reward_shaping:
+    enabled: false
+  skip_zero_advantage_groups: false
+
+checkpointing:
+  # A recovery checkpoint with the optimizer state after every step, the newest kept, so a preemption or a crash loses
+  # at most the step in progress; ScratchAdamW's files are hard-linked into it. Every 20th step stays (main.yaml).
+  save_optimizer: true
+  ft_save_period: 1
+  ft_keep_latest_k: 1
+
+policy:
+  # Gym asks vLLM's HTTP server for chat completions, and vLLM refuses a tokenizer without a chat template; this one
+  # passes the messages through unchanged (the Apertus 2 frames are already in them), as in recipes/megachonk.yaml.
+  tokenizer:
+    chat_template: "{{ bos_token }}{% for message in messages %}{{ message['content'] }}{% endfor %}"
+  # One optimizer step per GRPO step.
+  train_global_batch_size: 1024
+  megatron_cfg:
+    optimizer:
+      lr: 1.0e-5
+      min_lr: 1.0e-6
+      adam_eps: 1.0e-14
+    scheduler:
+      lr_decay_style: cosine
+      lr_decay_iters: 200
+      lr_warmup_iters: 0
+  generation:
+    temperature: 1.0
+    top_p: 1.0
+    thinking_token_budget: null
+    output_format: apertus2
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system.json
+    stop_token_ids: [12]
+    stop_strings: null
+    vllm_cfg:
+      max_model_len: ${policy.max_total_sequence_length}
+      async_engine: true
+      expose_http_server: true
+      # The checkpoint tokenizer has no chat template, and the HTTP server does not use policy.tokenizer.chat_template
+      # on its own.
+      http_server_serving_chat_kwargs:
+        chat_template: ${policy.tokenizer.chat_template}
+    vllm_kwargs:
+      # Chonk's hybrid layers need it.
+      enable_chunked_prefill: true
+
+data:
+  _override_: true
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:RL_DATA_DIR}/lean-kimina/goedel-clean.v434.jsonl
+  validation:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:RL_DATA_DIR}/lean-kimina/minif2f-corrected-x2.v434.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+
+env:
+  _override_: true
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  # Full results of every rollout, next to the weights. Never in W&B.
+  rollout_dir: ${checkpointing.checkpoint_dir}/rollouts
+  nemo_gym:
+    skip_venv_if_present: true
+    port_range_low: 5000
+    port_range_high: 5999
+    is_trajectory_collection: false
+    # Gym servers live on several Ray nodes and must advertise the node IP.
+    use_absolute_ip: true
+    # NeMo-RL patch 0030: the Gym agent server holds every request in flight; keep it off the trainer nodes.
+    place_on_generation_node: true
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/math_formal_lean/configs/math_formal_lean.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          # NeMo-RL clears its own stop settings for Gym, so they travel with each request.
+          extra_body:
+            stop: []
+            stop_token_ids: [12]
+    math_formal_lean:
+      resources_servers:
+        math_formal_lean:
+          # Gym patch 0016. The server's address and key and the requests in flight (its REPLs) are set at launch
+          # (experts/lean/scripts/kimina/run.sh).
+          verifier: kimina
+          kimina_url: ???
+          kimina_api_key: ???
+          kimina_max_inflight: 16
+          sandbox_host: unused
+          compilation_timeout: 120
+
+logger:
+  tensorboard_enabled: true

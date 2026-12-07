@@ -1,0 +1,7 @@
+# kimina-goedel.yaml at 64K. On the budget sizes a pipeline stage has 4 GPUs, so CP stays at 4 and a GPU holds
+# 16,384 tokens of a packed micro-batch; their long-context settings (recipes/sizes/chonk-sftv02.yaml) set that and
+# the layer split 12/11/11/8. On the base layout (size cheap) CP is 8.
+#   bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-64k.yaml                    (async, 4 + 2)
+#   SIZE=budget-sync bash experts/lean/scripts/kimina/run.sh experts/lean/dev/kimina-goedel-64k.yaml   (sync, 4)
+defaults: kimina-goedel.yaml
+context: 65536
