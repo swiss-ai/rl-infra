@@ -52,7 +52,7 @@ spec() {
         # (fetch-hermes.sh: CPython 3.14 + Hermes's locked deps + the source tree + ripgrep + bin/hermes);
         # the bundle's sha256 varies across build hosts (fetch-hermes.sh prints it, not gates it), so no pin here
         hermes)  VERSION="${HERMES_VERSION}"; REPO=NousResearch/hermes-agent
-                 ASSET="hermes-agent-${HERMES_VERSION}-linux-x64.tar.gz"; UNPACK=tar; BIN=bin/hermes
+                 ASSET="hermes-agent-${HERMES_VERSION}-linux-x64.tar.gz"; UNPACK=tarstrip; BIN=bin/hermes
                  LOCAL_ASSET="${HERMES_BUNDLE:?set HERMES_BUNDLE to the fetch-hermes.sh bundle tarball}"
                  LICENSE_FILE=LICENSE; LICENSE_GREP='MIT License'; LICENSES=MIT
                  CHECK="HOME=/tmp ./bin/hermes --version" ;;
@@ -143,6 +143,8 @@ build_one() {
     case "${UNPACK}" in
         gunzip) gunzip -c "${asset}" > "${dir}/${BIN}" ;;
         tar)    tar -xzf "${asset}" -C "${dir}" --no-same-owner ;;
+        # hermes: the bundle wraps its tree in a hermes/ directory -> strip the leading component
+        tarstrip) tar -xzf "${asset}" -C "${dir}" --no-same-owner --strip-components=1 ;;
         # copilot: the asset's internal layout is not pinned, so unpack to a staging dir and locate the binary
         find)   mkdir -p "${ctx}/staging"; tar -xzf "${asset}" -C "${ctx}/staging" --no-same-owner
                 local bin; bin="$(find "${ctx}/staging" -type f -name "${BIN}" | head -n 1)"
