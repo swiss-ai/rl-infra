@@ -14,7 +14,11 @@
 #   cheap      the base                         Chonk  8 +  8
 #   expensive  twice the base                   Chonk 16 + 16
 #   ultra      expensive with twice the vLLM    Chonk 16 + 32
-# or explicit counts, e.g. size: 16+64.
+# or explicit counts, e.g. size: 16+64; or a named size with trainer settings of its own, from
+# recipes/sizes/<recipe>.yaml (Chonk SFT v0.2 only so far; other recipes refuse them):
+#   budget       4 trainer + 2 vLLM nodes, async               Chonk  4 +  2
+#   budget-sync  4 nodes, vLLM on the trainer GPUs, sync       Chonk  4 +  0
+# All sizes: recipes/sizes/README.md.
 size: cheap # will be funny if I name them after like: Lite, Pro, Max, Ultra :DD (make sure to review the comments before committing this). or try to come up with an alternative wordings.
 job_time: 2-00:00:00
 context: 32768

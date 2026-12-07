@@ -30,7 +30,9 @@
 #              lite (base trainer, half the vLLM; with a single vLLM node, one node with its GPUs split in half),
 #              cheap (the base), expensive (twice the base), ultra (expensive with twice the vLLM); or explicit
 #              counts, <trainer>+<vLLM> (e.g. 16+32); or one node with its GPUs split, <trainer GPUs>g+<vLLM GPUs>g
-#              (e.g. 2g+2g)
+#              (e.g. 2g+2g); or a named size from recipes/sizes/<recipe>.yaml, with trainer settings of its own
+#              (Chonk SFT v0.2: budget, 4 trainer + 2 vLLM nodes; budget-sync, 4 nodes with vLLM on the trainer
+#              GPUs). All sizes: recipes/sizes/README.md
 #   job_time:  Slurm time limit; a checkpointing run saves and stops 30 minutes before it
 #   pydeps:    a list of extra Python packages for the job (pip requirement strings), installed in an overlay
 #              of their own (backends/nemo-rl/job/pydeps.sh)
@@ -105,6 +107,48 @@ if [[ -n "${RECIPE:-}" || -n "${TASK_RECIPE}" ]]; then
     if [[ -n "${RECIPE:-}" ]]; then R="$(realpath "${RECIPE}")"; else R="${ROOT}/${TASK_RECIPE}"; fi
     [[ -f "${R}" ]] || { echo "ERROR: recipe ${R} not found" >&2; exit 1; }
     config_freeze "${R}" "${DIR}"; parents+=("${FROZEN}")
+    # A named size (size: budget) from recipes/sizes/<recipe>.yaml, or from the file of the recipe it builds on: its
+    # `config`, and above `long_context.above` tokens its `long_context.config`, go into files between the recipe and
+    # the rest; `base` names a size applied first; `max_context` refuses a longer context (recipes/sizes/README.md).
+    SIZES=""
+    if [[ -n "${SIZE}" && ! "${SIZE}" =~ ^(lite|cheap|expensive|ultra|[0-9]+\+[0-9]+|[0-9]+g\+[0-9]+g)$ ]]; then
+        r="${R}"
+        while [[ -n "${r}" ]]; do
+            f="${ROOT}/recipes/sizes/$(basename "${r}")"
+            if [[ -f "${f}" && -n "$(yq r "${f}" "${SIZE}" 2>/dev/null)" ]]; then SIZES="${f}"; break; fi
+            p="$(_config_defaults "${r}" | head -1)"
+            if [[ -n "${p}" && "${p}" != /opt/nemo-rl/* ]]; then r="$(_config_parent "${r}" "${p}")"; else r=""; fi
+        done
+    fi
+    if [[ -n "${SIZES}" ]]; then
+        NAMED_SIZE="${SIZE}"; chain=(); l="${SIZE}"; max=""
+        while [[ -n "${l}" && "${l}" != null ]]; do
+            [[ -n "$(yq r "${SIZES}" "${l}")" ]] || { echo "ERROR: size ${SIZE}: its base ${l} is not in ${SIZES}" >&2; exit 1; }
+            chain=("${l}" ${chain[@]+"${chain[@]}"})
+            if [[ -z "${max}" ]]; then max="$(yq r "${SIZES}" "${l}.max_context")"; fi
+            if [[ "${max}" == null ]]; then max=""; fi
+            l="$(yq r "${SIZES}" "${l}.base")"
+        done
+        if [[ -n "${max}" && -n "${CONTEXT}" ]] && (( CONTEXT > max )); then
+            echo "ERROR: size ${SIZE} takes a context of up to ${max} tokens, not ${CONTEXT} (${SIZES#"${ROOT}"/} says why); a size with more trainer nodes takes it, e.g. size cheap" >&2
+            exit 1
+        fi
+        for l in "${chain[@]}"; do
+            for part in config long_context.config; do
+                f="${DIR}/size-${l}.yaml"
+                if [[ "${part}" == long_context.config ]]; then
+                    above="$(yq r "${SIZES}" "${l}.long_context.above")"
+                    [[ "${above}" =~ ^[0-9]+$ && -n "${CONTEXT}" ]] && (( CONTEXT > above )) || continue
+                    f="${DIR}/size-${l}-long-context.yaml"
+                fi
+                [[ -n "$(yq r "${SIZES}" "${l}.${part}")" ]] || continue
+                { echo "# Size ${l} of ${SIZES} (${part}), made at launch."; printf 'defaults:\n  - %s\n' "${parents[0]}"
+                  yq r "${SIZES}" "${l}.${part}"
+                  [[ "${part}" == config ]] && echo "nodes: $(yq r -j "${SIZES}" "${l}.nodes")"; } > "${f}"
+                parents[0]="${f}"
+            done
+        done
+    fi
     if [[ -n "${TASK_RECIPE}" ]]; then
         # Expert layout: recipe, then the shared run settings, then the expert's files. NeMo-RL applies a file's
         # `_override_: true` only against that file's own `defaults` chain (and OmegaConf refuses to merge a list
@@ -158,13 +202,27 @@ if [[ -n "$(yq r "${TMP}/merged.yaml" env.llm_judge 2>/dev/null)" ]]; then
 fi
 TRAIN_GPUS=""; GEN_GPUS=""
 if [[ -n "${SIZE}" ]]; then
+    if [[ -z "${NAMED_SIZE:-}" && ! "${SIZE}" =~ ^(lite|cheap|expensive|ultra|[0-9]+\+[0-9]+|[0-9]+g\+[0-9]+g)$ ]]; then
+        with=""
+        for f in "${ROOT}"/recipes/sizes/*.yaml; do [[ -n "$(yq r "${f}" "${SIZE}" 2>/dev/null)" ]] && with+=" recipes/${f##*/}"; done
+        if [[ -n "${with}" ]]; then
+            echo "ERROR: size ${SIZE} is not implemented for ${R#"${ROOT}"/} (recipes/sizes/ defines it for:${with})" >&2
+        else
+            echo "ERROR: size ${SIZE}: a tier (lite, cheap, expensive, ultra), a named size (recipes/sizes/README.md), <trainer>+<vLLM> nodes (e.g. 16+32) or <n>g+<m>g" >&2
+        fi
+        exit 1
+    fi
     # lite on a base layout with a single vLLM node (MiniChonk 1 x 1): half of it is less than a node, so lite is one
     # node with its GPUs split in half.
     LAYOUT="${SIZE}"; BI="$(cfg nodes.inference)"
     if [[ "${SIZE}" == lite && "${BI}" =~ ^[0-9]+$ ]] && (( BI < 2 )); then
         LAYOUT="$(( GPUS_PER_NODE / 2 ))g+$(( GPUS_PER_NODE / 2 ))g"
     fi
-    if [[ "${LAYOUT}" =~ ^([0-9]+)g\+([0-9]+)g$ ]]; then
+    if [[ -n "${NAMED_SIZE:-}" ]]; then
+        TRAIN="$(yq r "${SIZES}" "${SIZE}.nodes.trainer")"; GEN="$(yq r "${SIZES}" "${SIZE}.nodes.inference")"
+        [[ "${TRAIN}" =~ ^[0-9]+$ && "${GEN}" =~ ^[0-9]+$ ]] \
+            || { echo "ERROR: size ${SIZE} in ${SIZES} needs nodes: {trainer: <n>, inference: <n>}" >&2; exit 1; }
+    elif [[ "${LAYOUT}" =~ ^([0-9]+)g\+([0-9]+)g$ ]]; then
         # One node, its GPUs split between the trainer and vLLM (NeMo-RL's single-node layout for inference that is
         # not colocated: both run at the same time, so async GRPO works), e.g. 2g+2g.
         TRAIN_GPUS="${BASH_REMATCH[1]}"; GEN_GPUS="${BASH_REMATCH[2]}"
@@ -190,15 +248,25 @@ if [[ -n "${SIZE}" ]]; then
             cheap)     TRAIN="${BT}";         GEN="${BI}" ;;
             expensive) TRAIN=$(( 2 * BT ));   GEN=$(( 2 * BI )) ;;
             ultra)     TRAIN=$(( 2 * BT ));   GEN=$(( 4 * BI )) ;;
-            *) echo "ERROR: size ${SIZE}: a tier (lite, cheap, expensive, ultra) or <trainer>+<vLLM> nodes, e.g. 16+32" >&2; exit 1 ;;
+            *) echo "ERROR: size ${SIZE}: a tier (lite, cheap, expensive, ultra), a named size (recipes/sizes/README.md), <trainer>+<vLLM> nodes (e.g. 16+32) or <n>g+<m>g" >&2; exit 1 ;;
         esac
     fi
     NODES=$(( TRAIN + GEN + JUDGE ))
+    COLOCATED="$(cfg policy.generation.colocated.enabled)"
     if [[ -n "${TRAIN_GPUS}" ]]; then
+        # A colocated size (vLLM on the trainer GPUs, e.g. budget-sync) shares every GPU.
+        [[ "${COLOCATED}" == true ]] \
+            && { echo "ERROR: size ${SIZE}: the recipe runs vLLM on the trainer GPUs (colocated); one node with its GPUs split needs a recipe that is not" >&2; exit 1; }
         OVR+=(cluster.num_nodes=1 policy.generation.colocated.resources.num_nodes=null
               policy.generation.colocated.resources.gpus_per_node="${GEN_GPUS}")
     else
-        OVR+=(cluster.num_nodes="${NODES}" policy.generation.colocated.resources.num_nodes="${GEN}")
+        OVR+=(cluster.num_nodes="${NODES}")
+        # A colocated recipe has no vLLM nodes of its own.
+        if [[ "${COLOCATED}" == true ]]; then
+            (( GEN == 0 )) || { echo "ERROR: size ${SIZE}: the recipe runs vLLM on the trainer nodes (colocated); give 0 vLLM nodes, e.g. ${TRAIN}+0" >&2; exit 1; }
+        else
+            OVR+=(policy.generation.colocated.resources.num_nodes="${GEN}")
+        fi
     fi
 else
     NODES="$(cfg cluster.num_nodes)"
@@ -320,7 +388,8 @@ echo "Recipe:  ${R}"
 if [[ -n "${TRAIN_GPUS}" ]]; then
     echo "Nodes:   1 = ${TRAIN_GPUS} trainer GPUs + ${GEN_GPUS} vLLM GPUs (size ${SIZE})"
 else
-    echo "Nodes:   ${NODES} = ${TRAIN} trainer + ${GEN} vLLM + ${JUDGE} judge${SIZE:+ (tier ${SIZE})}"
+    kind=tier; [[ -n "${NAMED_SIZE:-}" ]] && kind=size
+    echo "Nodes:   ${NODES} = ${TRAIN} trainer + ${GEN} vLLM + ${JUDGE} judge${SIZE:+ (${kind} ${SIZE})}"
 fi
 [[ -n "${CONTEXT}" ]] && echo "Context: ${CONTEXT} tokens: CP ${CP} ($( (( CP > 4 )) && echo kcp || echo head)), packing ${PACK}, memory fraction ${MEMFRAC:-not set}"
 echo "Run:     ${RUN} ($([[ "${DEBUG}" == 1 ]] && echo debug || echo full) run, time limit ${JOB_TIME})"
