@@ -38,6 +38,10 @@ Runs write under `SFT_OUT`
 (`$SCRATCH/megatron-sft`): `configs/<run>/` (frozen task, recipe and flags), `logs/`, `ckpts/<run>/`, `runs/`
 (TensorBoard, W&B) and `cache/` (dataset indices, Python packages, Triton caches).
 
+A shallow copy of a recipe for a quick check on few nodes: `BASE_CKPT_DIR=none` (random weights) with
+`SFT_EXTRA_ARGS` replacing the depth flags (`--num-layers`, `--linear-attention-freq`, `--moe-layer-freq`, the pipeline
+layout) and `TP`, `PP`, `EP`, `CP` set for the smaller node count. It tests the flags and the layout, not the checkpoint.
+
 ## Sites
 
 `DEBUG=1` uses the site's debug settings: `DEBUG_PARTITION`, `DEBUG_MAX_NODES` and `DEBUG_JOB_TIME` (default: `debug`,

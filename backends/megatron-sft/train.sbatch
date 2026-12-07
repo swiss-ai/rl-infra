@@ -330,7 +330,9 @@ DATA_ARGS+=(
     --num-workers "${NUM_WORKERS:-1}"          # NUM_WORKERS: data-loader processes per rank
 )
 
-RUN_ARGS=(--load "$CKPT_DIR" --exit-on-missing-checkpoint)
+RUN_ARGS=(--load "$CKPT_DIR")
+# Stop rather than train from random weights when nothing loads, unless random weights are asked for (BASE_CKPT_DIR=none).
+[ "$BASE_CKPT_DIR" = none ] || RUN_ARGS+=(--exit-on-missing-checkpoint)
 [ "$NO_SAVE" = 1 ] || RUN_ARGS+=(--save "$CKPT_DIR" --save-interval $SAVE_INTERVAL)
 RUN_ARGS+=(
     --ckpt-format torch_dist
@@ -344,6 +346,9 @@ if [ -n "$EXIT_ITERS" ]; then
 fi
 if [ -f "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
     RESUME_FROM="$CKPT_DIR ($(tr -dc '0-9' < "$CKPT_DIR/latest_checkpointed_iteration.txt"))"
+elif [ "$BASE_CKPT_DIR" = none ]; then
+    # BASE_CKPT_DIR=none: random weights, for a shallow debug copy of a recipe (SFT_EXTRA_ARGS --num-layers ...).
+    RESUME_FROM="random init (BASE_CKPT_DIR=none)"
 else
     # A folder with latest_checkpointed_iteration.txt, or a pinned base_iteration whose iter_<N> exists (a checkpoint
     # dump without a tracker file, such as the MegaChonk pretraining folder).
