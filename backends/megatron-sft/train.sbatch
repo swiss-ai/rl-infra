@@ -284,6 +284,10 @@ DISTRIBUTED_ARGS=(
 if [ "$CP" -gt 1 ]; then
     DISTRIBUTED_ARGS+=(--linear-attention-cp-impl "$CP_IMPL")
 fi
+# TP > 1 also splits the activations along the sequence (MegaChonk: TP2, as in its pretraining).
+if [ "$TP" -gt 1 ]; then
+    DISTRIBUTED_ARGS+=(--sequence-parallel)
+fi
 
 LOGGING_ARGS=(
     --log-throughput

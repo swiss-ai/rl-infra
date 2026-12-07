@@ -91,6 +91,12 @@ fi
 # Run layout: configs (frozen copies), logs, checkpoints and caches under SFT_OUT.
 export RUN EXP_NAME="sft/${RUN}" WORK_DIR="${SFT_OUT}" CACHE_DIR="${SFT_OUT}/cache"
 export CKPT_DIR="${CKPT_DIR:-${SFT_OUT}/ckpts/${RUN}}"
+# A recipe may pin its own trainer commit (megatron_commit; MegaChonk: --embedding-norm), cloned next to the default.
+RECIPE_MEGATRON_COMMIT="$(key megatron_commit || true)"
+if [[ -n "${RECIPE_MEGATRON_COMMIT}" && "${RECIPE_MEGATRON_COMMIT}" != "${MEGATRON_SFT_COMMIT}" ]]; then
+    MEGATRON_SFT_COMMIT="${RECIPE_MEGATRON_COMMIT}"; MEGATRON_SFT_DIR="${MEGATRON_SFT_DIR}-${RECIPE_MEGATRON_COMMIT:0:9}"
+fi
+export MEGATRON_SFT_COMMIT MEGATRON_SFT_DIR
 export MEGATRON_LM_DIR="${MEGATRON_SFT_DIR}" CONTAINER_ENV="${SFT_EDF}" TOKENIZER_MODEL FLA_VERSION FLA_GATE_URL
 export SFT_EXTRA_ARGS="${SFT_EXTRA_ARGS:-}"
 CONF="${SFT_OUT}/configs/${RUN}"; mkdir -p "${CONF}" "${SFT_OUT}/logs"
