@@ -1,4 +1,5 @@
 """CPU-only lifecycle checks for the reusable Gym server environment."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,32 @@ import kisti_environment as environment
 
 
 class KistiEnvironmentTests(unittest.TestCase):
+    def test_native_judge_requirements_participate_in_source_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gym = Path(tmp)
+            manifests = (
+                "pyproject.toml",
+                "uv.lock",
+                "ifgym-checkers/pyproject.toml",
+                "resources_servers/ifgym/pyproject.toml",
+                "responses_api_agents/ifgym_agent/pyproject.toml",
+                "responses_api_models/vllm_model/pyproject.toml",
+                "responses_api_models/openai_model/requirements.txt",
+            )
+            for relative in manifests:
+                path = gym / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n", encoding="utf-8")
+            requirements = gym / "responses_api_models/openai_model/requirements.txt"
+            with patch.object(environment, "_run", return_value="fixture-commit"):
+                first = environment._source_info(gym)
+                requirements.write_text("updated fixture\n", encoding="utf-8")
+                second = environment._source_info(gym)
+            key = "responses_api_models/openai_model/requirements.txt"
+            expected = hashlib.sha256(b"fixture\n").hexdigest()
+            self.assertEqual(first["manifest_sha256"][key], expected)
+            self.assertNotEqual(first["manifest_sha256"][key], second["manifest_sha256"][key])
+
     def test_same_dependencies_reuse_across_datasets_but_new_image_changes_key(self):
         image = {'path': '/image.sqsh', 'size': 100, 'mtime_ns': 20}
         first = {'run_id': 'debug', 'dataset_root': '/rl-debug',
@@ -166,6 +193,9 @@ class KistiEnvironmentTests(unittest.TestCase):
             for alias in environment._alias_paths(root):
                 self.assertTrue(alias.is_symlink())
                 self.assertEqual(alias.resolve(), root.resolve())
+            native_judge_venv = root / "responses_api_models/openai_model/.venv"
+            self.assertIn(native_judge_venv, environment._alias_paths(root))
+            self.assertTrue(native_judge_venv.is_symlink())
 
     def test_invalid_ready_root_fails_closed_without_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:

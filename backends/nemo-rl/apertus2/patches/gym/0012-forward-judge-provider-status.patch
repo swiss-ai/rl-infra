@@ -1,0 +1,108 @@
+diff --git a/nemo_gym/server_utils.py b/nemo_gym/server_utils.py
+--- a/nemo_gym/server_utils.py
++++ b/nemo_gym/server_utils.py
+@@ -22,6 +22,7 @@
+ from abc import abstractmethod
+ from asyncio.exceptions import CancelledError
+ from contextlib import asynccontextmanager
++from email.utils import parsedate_to_datetime
+ from ipaddress import ip_network
+ from os import environ, getenv
+ from pathlib import Path
+@@ -970,6 +971,31 @@
+                 response_content = f"Hit an exception in {self.get_session_middleware_key()} calling an inner server: {e.response_content}"
+                 print(_format_upstream_error_log(self.get_session_middleware_key(), e), flush=True)
+ 
++                if request.headers.get("x-ifgym-judge-provider-error") == "1" and 400 <= e.status < 600:
++                    response_headers = {}
++                    if e.status in {408, 429} or e.status >= 500:
++                        retry_after = (e.headers or {}).get("Retry-After")
++                        if (
++                            isinstance(retry_after, str)
++                            and 0 < len(retry_after) <= 128
++                            and retry_after.isascii()
++                            and retry_after.isprintable()
++                        ):
++                            if retry_after.isdecimal():
++                                response_headers["Retry-After"] = retry_after
++                            else:
++                                try:
++                                    parsedate_to_datetime(retry_after)
++                                except (TypeError, ValueError, OverflowError):
++                                    pass
++                                else:
++                                    response_headers["Retry-After"] = retry_after
++                    return JSONResponse(
++                        content={"detail": "upstream provider request failed"},
++                        status_code=e.status,
++                        headers=response_headers,
++                    )
++
+                 return JSONResponse(content=response_content, status_code=500)
+             except CancelledError:
+                 return JSONResponse(content="Request was cancelled", status_code=500)
+diff --git a/tests/unit_tests/test_server_utils.py b/tests/unit_tests/test_server_utils.py
+--- a/tests/unit_tests/test_server_utils.py
++++ b/tests/unit_tests/test_server_utils.py
+@@ -832,6 +832,61 @@
+         assert "[upstream_request_failed]" in captured
+         assert "ValueError: actionable inner failure" in captured
+ 
++    async def test_exception_middleware_preserves_opted_in_provider_status(self, monkeypatch: MonkeyPatch) -> None:
++        callbacks = []
++        app = MagicMock()
++
++        def register_middleware(kind):
++            assert kind == "http"
++
++            def register(callback):
++                callbacks.append(callback)
++                return callback
++
++            return register
++
++        app.middleware.side_effect = register_middleware
++        server = MagicMock()
++        server.get_session_middleware_key.return_value = "TestSimpleServer___my_server"
++        SimpleServer.setup_exception_middleware(server, app)
++        request_info = RequestInfo(
++            url=URL("http://provider.test/v1/chat/completions"),
++            method="POST",
++            headers=CIMultiDictProxy(CIMultiDict()),
++            real_url=URL("http://provider.test/v1/chat/completions"),
++        )
++
++        def provider_error(retry_after):
++            error = ClientResponseError(
++                request_info=request_info,
++                history=(),
++                status=429,
++                message="rate limited",
++                headers=CIMultiDictProxy(CIMultiDict({"Retry-After": retry_after})),
++            )
++            error.response_content = b"private provider response"
++            return error
++
++        async def fail(_request, error):
++            raise error
++
++        marked_request = MagicMock()
++        marked_request.headers = CIMultiDict({"x-ifgym-judge-provider-error": "1"})
++        monkeypatch.setattr(nemo_gym.server_utils, "_GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG", False)
++        response = await callbacks[0](marked_request, lambda request: fail(request, provider_error("30")))
++        assert response.status_code == 429
++        assert response.headers["retry-after"] == "30"
++        assert b"private provider response" not in response.body
++
++        invalid = await callbacks[0](marked_request, lambda request: fail(request, provider_error("not a date")))
++        assert invalid.status_code == 429
++        assert "retry-after" not in invalid.headers
++
++        unmarked_request = MagicMock()
++        unmarked_request.headers = CIMultiDict()
++        legacy = await callbacks[0](unmarked_request, lambda request: fail(request, provider_error("30")))
++        assert legacy.status_code == 500
++
+     def _mock_global_client(self, monkeypatch: MonkeyPatch, connection_errors: int) -> MagicMock:
+         """Global-client stand-in whose request() raises ClientOSError `connection_errors` times, then succeeds."""
+         client = MagicMock()

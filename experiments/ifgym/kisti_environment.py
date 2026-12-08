@@ -27,6 +27,7 @@ SERVERS = (
     ("responses_api_agents", "ifgym_agent"),
     ("responses_api_models", "vllm_model"),
 )
+SERVER_ALIASES = (*SERVERS, ("responses_api_models", "openai_model"))
 MANIFEST_NAME = ".ifgym-gym-environment.json"
 READY_MARKER = ".ifgym-gym-environment-ready"
 LOCK_TIMEOUT_SECONDS = 1800
@@ -86,6 +87,7 @@ def _source_info(gym: Path) -> dict[str, Any]:
         Path("resources_servers/ifgym/pyproject.toml"),
         Path("responses_api_agents/ifgym_agent/pyproject.toml"),
         Path("responses_api_models/vllm_model/pyproject.toml"),
+        Path("responses_api_models/openai_model/requirements.txt"),
     ]
     hashes: dict[str, str] = {}
     for relative in manifests:
@@ -221,7 +223,7 @@ def _service_dirs(gym: Path) -> list[Path]:
 
 
 def _alias_paths(root: Path) -> list[Path]:
-    return [root / group / name / ".venv" for group, name in SERVERS]
+    return [root / group / name / ".venv" for group, name in SERVER_ALIASES]
 
 
 def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
@@ -277,6 +279,7 @@ import nemo_gym.global_config
 import resources_servers.ifgym.app
 import responses_api_agents.ifgym_agent.app
 import responses_api_models.vllm_model.app
+import responses_api_models.openai_model.app
 """.strip()
 
 

@@ -24,6 +24,7 @@ PMIX_MCA_psec = "native"
 NCCL_PXN_DISABLE = "1"
 NCCL_CROSS_NIC = "0"
 UCCL_EP_TRANSPORT = "cxi"
+OPENBLAS_NUM_THREADS = "1"
 
 # NeMo-RL, Automodel, Megatron-LM and Megatron-Bridge are not installed in the image: the clone,
 # its Automodel and Gym checkouts and the Megatron checkouts are imported from the mounts. PYDEPS =

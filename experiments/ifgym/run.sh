@@ -176,6 +176,22 @@ export IFGYM_NEMO_RL_DIR="${IFGYM_NEMO_RL_DIR:-${MODEL_CHECKOUT}}"
     echo "Prepare one with ${IFGYM_BACKEND_DIR}/prepare_checkout.sh before launching." >&2
     exit 1
 }
+if [[ -n "${IFGYM_JUDGE_ENV_ROOT:-}" ]]; then
+    [[ "${SITE:-}" == hangang ]] || {
+        echo "ERROR: IFGYM_JUDGE_ENV_ROOT is supported only on HANGANG." >&2
+        exit 1
+    }
+    JUDGE_ENV_PYTHON="${IFGYM_RUNTIME_PYTHON:-${PY:-python3.11}}"
+    "${JUDGE_ENV_PYTHON}" "${IFGYM_DIR}/judge_env.py" \
+        --dotenv "${WORKSPACE_ROOT}/.env" \
+        --secret-root "${IFGYM_JUDGE_ENV_ROOT}" \
+        --scratch-root "${SCRATCH}" \
+        --runtime-checkout "${IFGYM_NEMO_RL_DIR}" \
+        --existing-roots "${NEMO_GYM_EXTRA_ROOTS:-}"
+    export NEMO_GYM_EXTRA_ROOTS="${IFGYM_JUDGE_ENV_ROOT}${NEMO_GYM_EXTRA_ROOTS:+:${NEMO_GYM_EXTRA_ROOTS}}"
+    yq w -i "${TASK_DIR}/ifgym.yaml" 'env.nemo_gym.config_paths[+]' \
+        "${IFGYM_JUDGE_ENV_ROOT}/env.yaml"
+fi
 export IFGYM_EDF_NAME="${IFGYM_EDF_NAME:-nemo-rl-ifgym-${MODEL}-rollouts}"
 export RECIPE="${RECIPE:-${MODEL_RECIPE}}"
 export PARTITION="${PARTITION:-preemptable}"

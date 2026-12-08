@@ -49,6 +49,48 @@ export WANDB_KEY_FILE="${IFGYM_WANDB_KEY_FILE}"
 export APERTUS2_IMAGE_MASTER="${KISTI_IMAGE}" APERTUS2_IMAGE_WORK="${KISTI_IMAGE_WORK}"
 export IMAGE_MASTER="${KISTI_IMAGE}" IMAGE_WORK="${KISTI_IMAGE_WORK}" IFGYM_IMAGE_WORK="${KISTI_IMAGE_WORK}"
 
+ifgym_kisti_ensure_yq() {
+    local arch install_dir binary build_dir source_dir actual_commit
+    case "$(uname -m)" in
+        aarch64) arch=linux-arm64 ;;
+        x86_64) arch=linux-amd64 ;;
+        *) echo "ERROR: no pinned yq build for $(uname -m)." >&2; return 1 ;;
+    esac
+    if command -v yq >/dev/null 2>&1 && yq --version 2>/dev/null | grep -qx "yq version 3.4.1"; then
+        return 0
+    fi
+    install_dir="${KISTI_SCRATCH}/ifgym/tools/yq-v3.4.1-${arch}"
+    binary="${install_dir}/yq"
+    if [[ ! -x "${binary}" ]] || ! "${binary}" --version 2>/dev/null | grep -qx "yq version 3.4.1"; then
+        command -v git >/dev/null 2>&1 && command -v go >/dev/null 2>&1 || {
+            echo "ERROR: IFGym requires yq v3.4.1; install git and Go or provide a compatible yq." >&2; return 1;
+        }
+        mkdir -p "${KISTI_SCRATCH}/ifgym/tools"
+        build_dir="$(mktemp -d "${KISTI_SCRATCH}/ifgym/tools/.yq-build.XXXXXX")"
+        source_dir="${build_dir}/source"
+        if ! git clone --quiet --filter=blob:none --depth 1 --branch 3.4.1 https://github.com/mikefarah/yq.git "${source_dir}"; then
+            rm -rf "${build_dir}"
+            echo "ERROR: could not fetch the pinned yq v3.4.1 source." >&2; return 1;
+        fi
+        actual_commit="$(git -C "${source_dir}" rev-parse HEAD)"
+        if [[ "${actual_commit}" != 6afc2e918934a5df90a14cd09fc122972fa8ff81 ]]; then
+            rm -rf "${build_dir}"
+            echo "ERROR: fetched yq source did not match the pinned v3.4.1 commit." >&2; return 1;
+        fi
+        if ! (cd "${source_dir}" && go build -trimpath -o "${build_dir}/yq" .); then
+            rm -rf "${build_dir}"
+            echo "ERROR: could not build the pinned yq v3.4.1 source." >&2; return 1;
+        fi
+        mkdir -p "${install_dir}"
+        chmod 755 "${build_dir}/yq"
+        mv -f "${build_dir}/yq" "${binary}.tmp"
+        mv -f "${binary}.tmp" "${binary}"
+        rm -rf "${build_dir}"
+    fi
+    PATH="${install_dir}:${PATH}"
+    export PATH
+}
+
 ifgym_kisti_python() {
     local candidate version major minor venv
     if [[ -n "${PY:-}" ]]; then

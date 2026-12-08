@@ -512,12 +512,23 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
         blockers.append(f"{args.model} requests {nodes} nodes; {args.partition} permits {limits['max_nodes']}. "
                         "A separate Chonk recipe with at most 3 trainer nodes and 1 generation node, reduced expert parallelism, "
                         "and a memory check is needed before Chonk can use debug.")
+    validation_file = getattr(args, "validation_file", None)
+    validation_file_rows = None
+    if validation_file is not None:
+        validation_file = Path(validation_file).expanduser().resolve()
+        if not validation_file.is_file():
+            raise ValueError(f"validation file does not exist: {validation_file}")
+        with validation_file.open() as source:
+            validation_file_rows = sum(1 for line in source if line.strip())
+        if validation_file_rows == 0:
+            raise ValueError(f"validation file is empty: {validation_file}")
     phase_order = tuple(getattr(args, "phases", PHASES))
     phases, cumulative = [], 0
     for phase_index, phase in enumerate(phase_order):
         source_phases = ("single",) if phase == "single" else ("random", "correlated")
         n = sum(counts[source]["train"]["rows"] for source in source_phases)
         validation_rows = sum(counts[source]["val"]["rows"] for source in source_phases)
+        effective_validation_rows = validation_file_rows if validation_file_rows is not None else validation_rows
         test_rows = sum(counts[source]["test"]["rows"] for source in source_phases)
         steps = n // batch
         trained_rows = steps * batch
@@ -529,6 +540,7 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
         current_checkpoint = max(checkpoints, key=lambda p: int(p.name[5:]), default=None)
         phases.append({"name": phase, "rows": n, "trained_rows": trained_rows,
                        "dropped_rows": dropped_rows, "validation_rows": validation_rows,
+                       "effective_validation_rows": effective_validation_rows,
                        "test_rows": test_rows, "minimum_steps": steps,
                        "start_step": cumulative, "target_step": cumulative + steps,
                        "train": str(run_dir / "datasets" / phase / "train.jsonl"),
@@ -617,19 +629,19 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
                            "trained_rows": sum(p["trained_rows"] for p in phases), "dropped_rows": 0,
                            "minimum_steps": cumulative, "start_step": 0, "target_step": cumulative,
                            "validation_rows": sum(p["validation_rows"] for p in phases),
+                           "effective_validation_rows": validation_file_rows or
+                               sum(p["effective_validation_rows"] for p in phases),
                            "test_rows": sum(p["test_rows"] for p in phases),
                            "train": str(run_dir / "datasets/curriculum/train.jsonl"),
                            "validation": str(run_dir / "datasets/curriculum/validation.jsonl"),
                            "checkpoint_dir": str(run_dir / "checkpoints" / ("final" if final_only else "curriculum")),
                            "initial_resume_source": "base model"}
-    validation_file = getattr(args, "validation_file", None)
-    if validation_file is not None:
-        validation_file = Path(validation_file).expanduser().resolve()
-        if not validation_file.is_file():
-            raise ValueError(f"validation file does not exist: {validation_file}")
     return {"version": 3, "site": site, "model": args.model, "mode": args.mode, "dataset": args.dataset,
             "model_path": str(model_path),
             "validation_file": str(validation_file) if validation_file else None,
+            "validation_file_rows": validation_file_rows,
+            "validation_rows": (validation_file_rows if validation_file_rows is not None else
+                                sum(phase["validation_rows"] for phase in phases)),
             "validation_file_sha256": (
                 hashlib.sha256(validation_file.read_bytes()).hexdigest() if validation_file else None
             ),

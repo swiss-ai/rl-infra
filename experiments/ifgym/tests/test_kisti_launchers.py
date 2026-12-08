@@ -1,12 +1,16 @@
 import hashlib
+import json
 import os
 from pathlib import Path
+import sys
 import subprocess
 import tempfile
 import unittest
 
 
 IFGYM = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(IFGYM))
+from judge_env import prepare_native_judge_env
 SCRIPTS = (
     "kisti-env.sh",
     "chonk-9n-normal-kisti.sh",
@@ -64,6 +68,93 @@ class KistiLauncherTests(unittest.TestCase):
             )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires Python 3.11+", result.stderr)
+
+    def test_judge_env_bridge_writes_private_native_yaml_without_logging_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch"
+            secret_root = scratch / "ifgym/secrets/nonverifiable"
+            source_env = root / ".env"
+            source_env.write_text('SWISSAI_RESEARCH_API_KEY="fixture-secret-value"\n')
+            source_env.chmod(0o600)
+            checkout = root / "nemo-rl"
+            checkout.mkdir()
+            result = prepare_native_judge_env(
+                dotenv_path=source_env,
+                secret_root=secret_root,
+                scratch_root=scratch,
+                runtime_checkout=checkout,
+                existing_roots="/existing/gym/root",
+            )
+            output = result / "env.yaml"
+            self.assertEqual(result, secret_root)
+            written = json.loads(output.read_text())
+            self.assertEqual(written["judge_api_key"], "fixture-secret-value")
+            resource = written["ifgym_resources_server"]["resources_servers"]["ifgym"]
+            self.assertTrue(resource["judge_enabled"])
+            self.assertEqual(resource["num_workers"], 1)
+            self.assertEqual(resource["judge_max_concurrency"], 64)
+            self.assertEqual(resource["judge_max_attempts"], 4)
+            self.assertEqual(resource["judge_timeout_seconds"], 300)
+            model = written["ifgym_judge_model"]["responses_api_models"]["openai_model"]
+            self.assertEqual(model["num_workers"], 1)
+            self.assertEqual(model["max_concurrent_requests"], 64)
+            self.assertEqual(model["openai_api_key"], "${judge_api_key}")
+            self.assertEqual(model["openai_base_url"], "https://api.swissai.svc.cscs.ch/v1")
+            self.assertEqual(model["openai_model"], "SwissAI-Research/Qwen/Qwen3.8-27B")
+            self.assertEqual(model["openai_max_retries"], 0)
+            self.assertEqual(model["extra_body"]["chat_template_kwargs"]["enable_thinking"], False)
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(secret_root.stat().st_mode & 0o777, 0o700)
+
+    def test_judge_env_bridge_refuses_symlink_secret_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch"
+            secret_parent = scratch / "ifgym/secrets"
+            secret_parent.mkdir(parents=True)
+            outside = root / "outside"
+            outside.mkdir()
+            secret_root = secret_parent / "nonverifiable"
+            secret_root.symlink_to(outside, target_is_directory=True)
+            source_env = root / ".env"
+            source_env.write_text('SWISSAI_RESEARCH_API_KEY="fixture-secret-value"\n')
+            source_env.chmod(0o600)
+            checkout = root / "nemo-rl"
+            checkout.mkdir()
+            with self.assertRaisesRegex(ValueError, "must not traverse symlinks"):
+                prepare_native_judge_env(
+                    dotenv_path=source_env,
+                    secret_root=secret_root,
+                    scratch_root=scratch,
+                    runtime_checkout=checkout,
+                    existing_roots="",
+                )
+            self.assertFalse((outside / "env.yaml").exists())
+
+    def test_judge_env_bridge_refuses_to_shadow_existing_gym_env(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scratch = root / "scratch"
+            secret_root = scratch / "ifgym/secrets/nonverifiable"
+            source_env = root / ".env"
+            source_env.write_text('SWISSAI_RESEARCH_API_KEY="fixture-secret-value"\n')
+            source_env.chmod(0o600)
+            checkout = root / "nemo-rl"
+            existing_gym_root = checkout / "3rdparty/Gym-workspace/Gym"
+            existing_gym_root.mkdir(parents=True)
+            existing = existing_gym_root / "env.yaml"
+            existing.write_text("policy_api_key: configured elsewhere\n")
+            with self.assertRaisesRegex(ValueError, "another env.yaml"):
+                prepare_native_judge_env(
+                    dotenv_path=source_env,
+                    secret_root=secret_root,
+                    scratch_root=scratch,
+                    runtime_checkout=checkout,
+                    existing_roots="",
+                )
+            self.assertEqual(existing.read_text(), "policy_api_key: configured elsewhere\n")
+            self.assertFalse((secret_root / "env.yaml").exists())
 
     def test_prepared_checkout_must_match_current_patch_fingerprint(self):
         infra = IFGYM.parents[1]

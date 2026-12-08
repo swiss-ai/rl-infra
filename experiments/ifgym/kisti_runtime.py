@@ -17,7 +17,7 @@ from pathlib import Path
 def pin_values(pin: Path) -> dict[str, str]:
     needed = {
         "NEMO_RL_COMMIT", "AUTOMODEL_COMMIT", "MEGATRON_COMMIT", "BRIDGE_COMMIT",
-        "GYM_COMMIT", "VLLM_RUNNER_BLOB", "VLLM_APERTUS2_BLOB",
+        "GYM_COMMIT", "VLLM_RUNNER_BLOB", "VLLM_APERTUS2_BLOB", "APERTUS_COMMON_COMMIT",
     }
     values: dict[str, str] = {}
     for line in pin.read_text().splitlines():
@@ -149,7 +149,7 @@ def verify(checkout: Path, projects: Path, scratch: Path, repo: Path) -> dict:
     pin_file = repo / "rl-infra/backends/nemo-rl/apertus2/pin"
     pins = pin_values(pin_file)
     required = ("NEMO_RL_COMMIT", "AUTOMODEL_COMMIT", "MEGATRON_COMMIT", "BRIDGE_COMMIT",
-                "GYM_COMMIT", "VLLM_RUNNER_BLOB", "VLLM_APERTUS2_BLOB")
+                "GYM_COMMIT", "VLLM_RUNNER_BLOB", "VLLM_APERTUS2_BLOB", "APERTUS_COMMON_COMMIT")
     missing = [key for key in required if not pins.get(key)]
     if missing:
         raise ValueError("pin file is missing required values: " + ", ".join(missing))
@@ -175,6 +175,10 @@ def verify(checkout: Path, projects: Path, scratch: Path, repo: Path) -> dict:
     require(git_head(paths["megatron"]) == pins.get("MEGATRON_COMMIT"), "Megatron checkout does not match pin")
     require(reverse_patch_check(paths["megatron"], repo / "rl-infra/backends/nemo-rl/apertus2/patches/megatron"), "Megatron patches are missing or stale")
     require(git_head(paths["bridge"]) == pins.get("BRIDGE_COMMIT"), "Megatron-Bridge checkout does not match pin")
+
+    common = scratch / "nemo-rl-apertus2" / f"apertus-common-{pins['APERTUS_COMMON_COMMIT'][:9]}"
+    require(git_head(common) == pins["APERTUS_COMMON_COMMIT"], "apertus-common checkout is missing or does not match pin")
+    require((common / "pyproject.toml").is_file(), "apertus-common package metadata is missing")
 
     gym = paths["gym"]
     require(git_head(gym) == pins.get("GYM_COMMIT"), "NeMo Gym checkout does not match pin")

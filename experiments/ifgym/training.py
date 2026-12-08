@@ -169,6 +169,7 @@ def phase_overrides(plan: dict, phase: dict, start_step: int, job_name: str, bef
             f"checkpointing.checkpoint_dir={phase['checkpoint_dir']}",
             f"logger.log_dir={run_dir / 'logs' / job_name}",
             f"env.rollout_dir={run_dir / 'rollouts' / job_name}",
+            f"++env.nemo_gym.nemo_gym_log_dir={run_dir / 'gym-logs' / job_name}",
             f"logger.wandb.project={plan['wandb_project']}",
             f"++logger.wandb.entity={plan['wandb_entity']}",
             f"logger.wandb.name={plan['run_id']}", f"++logger.wandb.id={plan['run_id']}",

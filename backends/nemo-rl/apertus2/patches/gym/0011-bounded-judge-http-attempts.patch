@@ -1,0 +1,278 @@
+diff --git a/nemo_gym/openai_utils.py b/nemo_gym/openai_utils.py
+index 07341b7..751b8f3 100644
+--- a/nemo_gym/openai_utils.py
++++ b/nemo_gym/openai_utils.py
+@@ -1247,6 +1247,11 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
+         ),
+     )
+ 
++    max_retries: Optional[int] = Field(
++        default=None, ge=0,
++        description="Retries after the initial request; None preserves Gym's existing retry behavior.",
++    )
++
+     default_headers: Dict[str, str] = Field(
+         default_factory=dict,
+         description="Extra headers to include in every request.",
+@@ -1263,10 +1268,12 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
+             "_internal": self.internal,
+             "_max_connection_retries": self.max_connection_retries,
+         }
++        if self.max_retries is not None:
++            request_kwargs["_max_attempts"] = 1
+         return await self._request_with_retry(**request_kwargs)
+ 
+     async def _request_with_retry(self, **request_kwargs: Dict) -> ClientResponse:
+-        max_num_tries = MAX_NUM_TRIES
++        max_num_tries = MAX_NUM_TRIES if self.max_retries is None else self.max_retries + 1
+         tries = 0
+         while tries < max_num_tries:
+             tries += 1
+@@ -1274,7 +1281,7 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
+ 
+             if response.status in RETRY_ERROR_CODES:
+                 # Internal NeMo Gym servers extend max tries for retryable errors.
+-                if response.status in RATE_LIMIT_ERROR_CODES and self.internal:
++                if response.status in RATE_LIMIT_ERROR_CODES and self.internal and self.max_retries is None:
+                     max_num_tries += 1
+ 
+                 content = (await response.content.read()).decode()
+diff --git a/nemo_gym/server_utils.py b/nemo_gym/server_utils.py
+index b0db802..3876e10 100644
+--- a/nemo_gym/server_utils.py
++++ b/nemo_gym/server_utils.py
+@@ -229,6 +229,7 @@ async def request(
+     url: str,
+     _internal: bool = False,
+     _max_connection_retries: Optional[int] = None,
++    _max_attempts: Optional[int] = None,
+     **kwargs: Unpack[_RequestOptions],
+ ) -> ClientResponse:  # pragma: no cover
+     """Make an outbound HTTP call through Gym's shared aiohttp client.
+@@ -237,6 +238,9 @@ async def request(
+     trace context has to be injected: every agent -> model and agent -> resources hop goes
+     through here. `CLAUDE.md` bans httpx precisely to keep it that way.
+     """
++    if _max_attempts is not None and _max_attempts < 1:
++        raise ValueError("_max_attempts must be at least 1")
++
+     # Faster JSON dumps than the default aiohttp json
+     if kwargs.get("json"):
+         kwargs["data"] = orjson.dumps(kwargs.pop("json"))
+@@ -247,10 +251,12 @@ async def request(
+     # 16k+ concurrency, so this is a hot path (kb/knowledge/conventions/hot-path-overhead.md).
+     if is_span_group_enabled(GymSpanGroup.HTTP_CLIENT):
+         return await _traced_request(
+-            method, url, _internal=_internal, _max_connection_retries=_max_connection_retries, **kwargs
++            method, url, _internal=_internal, _max_connection_retries=_max_connection_retries,
++            _max_attempts=_max_attempts, **kwargs
+         )
+     return await _request_with_retries(
+-        method, url, _internal=_internal, _max_connection_retries=_max_connection_retries, **kwargs
++        method, url, _internal=_internal, _max_connection_retries=_max_connection_retries,
++        _max_attempts=_max_attempts, **kwargs
+     )
+ 
+ 
+@@ -259,6 +265,7 @@ async def _traced_request(
+     url: str,
+     _internal: bool = False,
+     _max_connection_retries: Optional[int] = None,
++    _max_attempts: Optional[int] = None,
+     **kwargs: Unpack[_RequestOptions],
+ ) -> ClientResponse:  # pragma: no cover
+     """`_request_with_retries` wrapped in a CLIENT span, with `traceparent` injected.
+@@ -294,7 +301,8 @@ async def _traced_request(
+             safe_set_span_attributes(span, attributes)
+ 
+         response = await _request_with_retries(
+-            method, url, _internal=_internal, _max_connection_retries=_max_connection_retries, **kwargs
++            method, url, _internal=_internal, _max_connection_retries=_max_connection_retries,
++            _max_attempts=_max_attempts, **kwargs
+         )
+ 
+         if span is not None:
+@@ -343,13 +351,16 @@ async def _request_with_retries(
+     url: str,
+     _internal: bool = False,
+     _max_connection_retries: Optional[int] = None,
++    _max_attempts: Optional[int] = None,
+     **kwargs: Unpack[_RequestOptions],
+ ) -> ClientResponse:  # pragma: no cover
+     client = get_global_aiohttp_client()
+     num_tries = 1
+     retries = 0
++    attempts = 0
+     retry_start = time.monotonic()
+     while True:
++        attempts += 1
+         try:
+             return await client.request(method=method, url=url, **kwargs)
+         except ServerDisconnectedError:
+@@ -364,6 +375,8 @@ async def _request_with_retries(
+                 )
+ 
+             # Retrying forever is wrong if the endpoint is expected to sometimes die and move.
++            if _max_attempts is not None and attempts >= _max_attempts:
++                raise
+             if _max_connection_retries is not None and retries >= _max_connection_retries:
+                 raise
+ 
+@@ -379,6 +392,8 @@ async def _request_with_retries(
+                     flush=True,
+                 )
+ 
++            if _max_attempts is not None and attempts >= _max_attempts:
++                raise
+             if _max_connection_retries is not None and retries >= _max_connection_retries:
+                 raise
+ 
+@@ -387,6 +402,12 @@ async def _request_with_retries(
+             if _GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG:
+                 print_exc()
+ 
++            if _max_attempts is not None:
++                if attempts >= _max_attempts:
++                    raise
++                await asyncio.sleep(0.5)
++                continue
++
+             # Don't increment internal since we know we are ok. If we are not, the head server will shut everything down anyways.
+             if not _internal:
+                 print(
+@@ -488,7 +509,8 @@ class ServerClient(BaseModel):
+         return cls(head_server_config=head_server_config, global_config_dict=global_config_dict)
+ 
+     async def request(
+-        self, server_name: str, url_path: str, method: str, **kwargs: Unpack[_RequestOptions]
++        self, server_name: str, url_path: str, method: str, _max_attempts: Optional[int] = None,
++        **kwargs: Unpack[_RequestOptions]
+     ) -> ClientResponse:
+         model_server_name = getenv(NEMO_GYM_MODEL_SERVER_NAME_ENV_VAR_NAME)
+         model_server_base_url = getenv(NEMO_GYM_MODEL_SERVER_BASE_URL_ENV_VAR_NAME)
+@@ -525,7 +547,9 @@ class ServerClient(BaseModel):
+         ):
+             url_path = f"{rollout_path_prefix(rollout_id)}{url_path}"
+ 
+-        return await request(method=method, url=f"{base_url}{url_path}", _internal=True, **kwargs)
++        return await request(
++            method=method, url=f"{base_url}{url_path}", _internal=True, _max_attempts=_max_attempts, **kwargs
++        )
+ 
+     async def get(
+         self,
+@@ -552,6 +576,7 @@ class ServerClient(BaseModel):
+         self,
+         server_name: str,
+         url_path: str,
++        _max_attempts: Optional[int] = None,
+         **kwargs: Unpack[_RequestOptions],
+     ) -> ClientResponse:
+         """
+@@ -566,6 +591,7 @@ class ServerClient(BaseModel):
+             server_name=server_name,
+             url_path=url_path,
+             method="POST",
++            _max_attempts=_max_attempts,
+             **kwargs,
+         )
+ 
+diff --git a/responses_api_models/openai_model/app.py b/responses_api_models/openai_model/app.py
+index f72ac9e..b5355b7 100644
+--- a/responses_api_models/openai_model/app.py
++++ b/responses_api_models/openai_model/app.py
+@@ -36,6 +36,10 @@ class SimpleModelServerConfig(BaseResponsesAPIModelConfig):
+     openai_base_url: str
+     openai_api_key: str
+     openai_model: str
++    openai_max_retries: Optional[int] = Field(
++        default=None, ge=0,
++        description="Retries after the initial provider request; None preserves Gym's existing default.",
++    )
+ 
+     extra_body: Dict[str, Any] = Field(default_factory=dict)
+     openai_default_headers: Dict[str, str] = Field(default_factory=dict)
+@@ -68,6 +72,7 @@ class SimpleModelServer(SimpleResponsesAPIModel):
+             base_url=self.config.openai_base_url,
+             api_key=self.config.openai_api_key,
+             default_headers=self.config.openai_default_headers,
++            max_retries=self.config.openai_max_retries,
+         )
+         self._semaphore = (
+             asyncio.Semaphore(self.config.max_concurrent_requests)
+diff --git a/tests/unit_tests/test_openai_utils.py b/tests/unit_tests/test_openai_utils.py
+index decbea8..2cf2acc 100644
+--- a/tests/unit_tests/test_openai_utils.py
++++ b/tests/unit_tests/test_openai_utils.py
+@@ -142,6 +142,22 @@ class TestOpenAIUtils:
+ 
+         assert request.await_count == MAX_NUM_TRIES
+ 
++    async def test_explicit_zero_retries_means_one_provider_attempt(self, monkeypatch: pytest.MonkeyPatch) -> None:
++        response = SimpleNamespace(status=504, content=SimpleNamespace(read=AsyncMock(return_value=b"busy")))
++        request = AsyncMock(return_value=response)
++        monkeypatch.setattr("nemo_gym.openai_utils.request", request)
++        monkeypatch.setattr("nemo_gym.openai_utils.sleep", AsyncMock())
++        monkeypatch.setattr("nemo_gym.openai_utils.raise_for_status", AsyncMock(side_effect=RuntimeError))
++
++        client = NeMoGymAsyncOpenAI(
++            api_key="abc", base_url="https://example.com/v1", max_retries=0
++        )
++        with pytest.raises(RuntimeError):
++            await client.create_chat_completion(messages=[])
++
++        assert request.await_count == 1
++        assert request.await_args.kwargs["_max_attempts"] == 1
++
+ 
+ class TestNeMoGymResponseCreateParamsNonStreaming:
+     def test_seed_rejected_at_top_level(self) -> None:
+diff --git a/tests/unit_tests/test_server_utils.py b/tests/unit_tests/test_server_utils.py
+index f7465e6..845a49a 100644
+--- a/tests/unit_tests/test_server_utils.py
++++ b/tests/unit_tests/test_server_utils.py
+@@ -852,6 +852,44 @@ class TestServerUtils:
+         assert response is client.success_response
+         assert client.request.await_count == 5
+ 
++    async def test_request_explicit_attempt_cap_bounds_disconnects(self, monkeypatch: MonkeyPatch) -> None:
++        client = self._mock_global_client(monkeypatch, connection_errors=10)
++        with raises(ClientOSError):
++            await nemo_gym.server_utils.request(
++                "POST", "http://flaky-host:1/v1", _max_connection_retries=10, _max_attempts=2
++            )
++        assert client.request.await_count == 2
++
++    async def test_request_explicit_attempt_cap_bounds_internal_generic_errors(
++        self, monkeypatch: MonkeyPatch
++    ) -> None:
++        client = MagicMock()
++        client.request = AsyncMock(side_effect=RuntimeError("transport failed after peer handling"))
++        monkeypatch.setattr(nemo_gym.server_utils, "get_global_aiohttp_client", lambda: client)
++        monkeypatch.setattr(nemo_gym.server_utils.asyncio, "sleep", AsyncMock())
++        with raises(RuntimeError):
++            await nemo_gym.server_utils.request(
++                "POST", "http://judge.test/v1", _internal=True, _max_attempts=2
++            )
++        assert client.request.await_count == 2
++
++    async def test_ServerClient_post_forwards_explicit_attempt_cap(self, monkeypatch: MonkeyPatch) -> None:
++        server_client = ServerClient(
++            head_server_config=BaseServerConfig(host="head", port=12345),
++            global_config_dict=DictConfig({}),
++        )
++        monkeypatch.setattr(ServerClient, "_resolve_base_url", lambda self, name: "http://judge.test")
++        request_mock = AsyncMock(return_value="response")
++        monkeypatch.setattr(nemo_gym.server_utils, "request", request_mock)
++        response = await server_client.post(
++            "judge_model", "/v1/chat/completions", _max_attempts=1, json={"messages": []}
++        )
++        assert response == "response"
++        request_mock.assert_awaited_once_with(
++            method="POST", url="http://judge.test/v1/chat/completions", _internal=True,
++            _max_attempts=1, json={"messages": []}
++        )
++
+ 
+ _SPOOFED_HOST = "203.0.113.99"
+ _LOOPBACK = "127.0.0.1"

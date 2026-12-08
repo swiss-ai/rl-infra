@@ -167,7 +167,8 @@ container_build_preload() {
 # (the CE does not apply the image's own environment, pyxis does). Every exported variable is
 # listed in --container-env so that it also replaces a value the image sets itself.
 container_pyxis_env() {
-    local kind a b mounts=() names=() writable=0 kv
+    local kind a b mounts=() names=() writable=0 kv site_extra_roots duplicate name
+    local inherited_nemo_gym_extra_roots="${NEMO_GYM_EXTRA_ROOTS:-}"
     container_build_preload || return 1
     CONTAINER=""
     while IFS=$'\t' read -r kind a b; do
@@ -176,7 +177,11 @@ container_pyxis_env() {
             MOUNT) [[ "${a}" == *:* ]] && mounts+=("${a}") || mounts+=("${a}:${a}") ;;
             WRITABLE) writable=1 ;;
             ENV) [[ "${a}" == PATH ]] && continue
-                 export "${a}=${b}"; names+=("${a}") ;;
+                 if [[ "${a}" == NEMO_GYM_EXTRA_ROOTS && -n "${inherited_nemo_gym_extra_roots}" ]]; then
+                     b="${inherited_nemo_gym_extra_roots}${b:+:${b}}"
+                 fi
+                 export "${a}=${b}"; names+=("${a}")
+                 [[ "${a}" == NEMO_GYM_EXTRA_ROOTS ]] && inherited_nemo_gym_extra_roots="${b}" ;;
         esac
     done < <(container_render | awk '
         function unquote(s) { gsub(/^[[:space:]]*"|"[[:space:]]*,?[[:space:]]*$/, "", s); return s }
@@ -194,8 +199,68 @@ container_pyxis_env() {
         }
     ')
     for kv in "${SITE_ENV[@]+"${SITE_ENV[@]}"}"; do
-        export "${kv}"; names+=("${kv%%=*}")
+        if [[ "${kv%%=*}" == NEMO_GYM_EXTRA_ROOTS && -n "${inherited_nemo_gym_extra_roots}" ]]; then
+            site_extra_roots="${kv#*=}"
+            if [[ -z "${site_extra_roots}" || "${site_extra_roots}" == "${inherited_nemo_gym_extra_roots}" ]]; then
+                kv="NEMO_GYM_EXTRA_ROOTS=${inherited_nemo_gym_extra_roots}"
+            else
+                kv="NEMO_GYM_EXTRA_ROOTS=${inherited_nemo_gym_extra_roots}:${site_extra_roots}"
+            fi
+        fi
+        export "${kv}"
+        if [[ "${kv%%=*}" == NEMO_GYM_EXTRA_ROOTS ]]; then
+            inherited_nemo_gym_extra_roots="${NEMO_GYM_EXTRA_ROOTS}"
+            duplicate=0
+            for name in "${names[@]}"; do
+                [[ "${name}" == NEMO_GYM_EXTRA_ROOTS ]] && duplicate=1
+            done
+            (( duplicate )) || names+=(NEMO_GYM_EXTRA_ROOTS)
+        else
+            names+=("${kv%%=*}")
+        fi
     done
+    if [[ -n "${NEMO_GYM_EXTRA_ROOTS:-}" ]]; then
+        local has_extra_roots=0 name
+        for name in "${names[@]}"; do
+            [[ "${name}" == NEMO_GYM_EXTRA_ROOTS ]] && has_extra_roots=1
+        done
+        (( has_extra_roots )) || names+=(NEMO_GYM_EXTRA_ROOTS)
+    fi
+    if [[ -n "${WANDB_BASE_URL:-}" ]]; then
+        export WANDB_BASE_URL
+        local has_wandb_base_url=0
+        for name in "${names[@]}"; do
+            [[ "${name}" == WANDB_BASE_URL ]] && has_wandb_base_url=1
+        done
+        (( has_wandb_base_url )) || names+=(WANDB_BASE_URL)
+    fi
+    if [[ -n "${IFGYM_JUDGE_ENV_ROOT:-}" ]]; then
+        local judge_root root_path resolved_root
+        local -a gym_roots=()
+        [[ -n "${IFGYM_NEMO_RL_DIR:-}" ]] || {
+            echo "ERROR: IFGYM_NEMO_RL_DIR is required to validate judge env roots." >&2
+            return 1
+        }
+        judge_root="$(realpath -m -- "${IFGYM_JUDGE_ENV_ROOT}")"
+        IFS=: read -r -a gym_roots <<< "${NEMO_GYM_EXTRA_ROOTS:-}"
+        for root_path in "${gym_roots[@]}"; do
+            [[ -n "${root_path}" ]] || continue
+            [[ "${root_path}" == /* ]] || root_path="${IFGYM_NEMO_RL_DIR}/${root_path}"
+            resolved_root="$(realpath -m -- "${root_path}")"
+            [[ "${resolved_root}" == "${judge_root}" ]] && continue
+            if [[ -f "${resolved_root}/env.yaml" ]]; then
+                echo "ERROR: judge env root would hide existing Gym env.yaml: ${resolved_root}/env.yaml" >&2
+                return 1
+            fi
+        done
+        for root_path in "${IFGYM_NEMO_RL_DIR}" "${IFGYM_NEMO_RL_DIR}/3rdparty/Gym-workspace/Gym"; do
+            resolved_root="$(realpath -m -- "${root_path}")"
+            if [[ -f "${resolved_root}/env.yaml" ]]; then
+                echo "ERROR: judge env root would hide existing Gym env.yaml: ${resolved_root}/env.yaml" >&2
+                return 1
+            fi
+        done
+    fi
     [[ -n "${CONTAINER}" ]] || { echo "ERROR: no image in ${CONTAINER_SPEC}" >&2; return 1; }
     MOUNTS="$(IFS=,; echo "${mounts[*]-}")"
     PYXIS_EXTRA_ARGS=""

@@ -96,6 +96,7 @@ class TrainLauncherTests(unittest.TestCase):
                 'KISTI_CHONK_MODEL_DIR=/legacy/default\n'
                 'ifgym_kisti_python() { printf "%s\\n" "$PY"; }\n'
                 'ifgym_kisti_check_dependencies() { :; }\n'
+                'ifgym_kisti_ensure_yq() { :; }\n'
                 'ifgym_kisti_validate_inputs() { printf "check=%s\\n" "$1" >> "$CAPTURE"; }\n'
             )
             (scripts / "stage_chonk-kisti.sh").write_text(
@@ -146,6 +147,7 @@ class TrainLauncherTests(unittest.TestCase):
             (fake_script_dir / "kisti-env.sh").write_text(
                 'ifgym_kisti_python() { printf "%s\\n" "$PY"; }\n'
                 'ifgym_kisti_check_dependencies() { :; }\n'
+                'ifgym_kisti_ensure_yq() { :; }\n'
                 'ifgym_kisti_validate_inputs() {\n'
                 '  [[ "$1" == apertus8b ]] && [[ "$KISTI_APERTUS_MODEL_DIR" == "$EXPECTED_MODEL" ]] && '
                 '[[ "$IFGYM_APERTUS_MODEL_DIR" == "$EXPECTED_MODEL" ]] && return 0\n'

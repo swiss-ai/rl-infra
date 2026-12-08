@@ -176,6 +176,7 @@ fi
 
 if [[ "${CLUSTER}" == kisti ]]; then
   source "${SCRIPT_DIR}/kisti-env.sh"
+  ifgym_kisti_ensure_yq
   # kisti-env clears inherited generic paths; restore only the runtime selected
   # and validated by launch_training.sh, preserving it in the saved run plan.
   if [[ -n "${KISTI_RUNTIME_CHECKOUT:-}" && -n "${KISTI_RUNTIME_PROJECTS_DIR:-}" ]]; then
