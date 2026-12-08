@@ -1,0 +1,34 @@
+Subject: [PATCH] HybridDeviceOptimizer: load_state_dict with meta fp32 master placeholders
+
+With SCRATCH_ADAM_MASTER=1 a checkpoint load failed in torch's Optimizer.load_state_dict, which casts every state
+tensor to its param's device: 'Cannot copy out of meta tensor'. The pre-load hook drops meta state tensors (the
+master placeholders, restored by ScratchAdamW from the checkpoint's scratch files) and
+_update_fp32_params_by_new_state skips a missing or meta master. Real masters are unchanged.
+---
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -413,7 +413,10 @@
+         for param, v in self.state.items():
+             # fp32 params get no fp32 clone; their inner param is the CPU copy (or the param).
+             fp32_param = self.param_to_inner_param[param]
+-            fp32_param.data.copy_(v["master_param"])
++            master = v.get("master_param")
++            if master is None or master.is_meta or fp32_param.is_meta:
++                continue        # SCRATCH_ADAM_MASTER=1: the master is in ScratchAdamW's scratch files
++            fp32_param.data.copy_(master)
+ 
+     def update_fp32_param_by_new_param(self):
+         """
+@@ -439,6 +442,12 @@
+             Returns:
+                 dict: The modified state dictionary with `float32` parameters.
+             """
++            # SCRATCH_ADAM_MASTER=1: meta master placeholders cannot be cast to their param's device; ScratchAdamW
++            # restores the master from the checkpoint's scratch files, and the next step adds the placeholder again.
++            for param_state in state_dict.get("state", {}).values():
++                for k in [k for k, v in param_state.items() if torch.is_tensor(v) and v.is_meta]:
++                    del param_state[k]
++
+             if not self.param_update_in_fp32:
+                 return state_dict
+ 

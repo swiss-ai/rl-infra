@@ -1,0 +1,27 @@
+From 30b3a4f4e4f60af2db89faff67aa15f34577e385 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Mon, 30 Nov 2026 23:52:55 +0100
+Subject: [PATCH] Megatron force-sync: skip ScratchAdamW meta master
+ placeholders (SCRATCH_ADAM_MASTER=1)
+
+---
+ nemo_rl/models/megatron/setup.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/nemo_rl/models/megatron/setup.py b/nemo_rl/models/megatron/setup.py
+index 988e6cca4..9fc324f2a 100644
+--- a/nemo_rl/models/megatron/setup.py
++++ b/nemo_rl/models/megatron/setup.py
+@@ -218,6 +218,9 @@ def _force_sync_optimizer_fp32_from_model(optimizer, model):
+         # Level 2: gpu_params_map_cpu_copy (CPU clones the CPU sub-optimizer uses)
+         if hasattr(hdo, "gpu_params_map_cpu_copy"):
+             for gpu_param, cpu_clone in hdo.gpu_params_map_cpu_copy.items():
++                # ScratchAdamW with SCRATCH_ADAM_MASTER=1: a meta placeholder; its first step takes the GPU weights.
++                if cpu_clone.device.type == "meta":
++                    continue
+                 cpu_clone.data.copy_(gpu_param.data)
+ 
+         # Level 3: param_to_fp32_param (extra FP32 working copy)
+-- 
+2.43.0
+

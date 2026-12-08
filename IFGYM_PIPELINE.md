@@ -37,7 +37,7 @@ flowchart LR
 | `backends/nemo-rl/` | Generic NeMo-RL setup, container integration, Slurm launcher, and patches. |
 | `backends/nemo-rl/apertus2/` | Apertus 2 image, source pins, setup, Gym setup, and model-specific patches. |
 | `backends/nemo-rl/apertus2/ifgym/` | IFGym checkout preparation, Gym staging, and backend tests. |
-| `experiments/ifgym/run.sh` | Select an IFGym model recipe and submit an experiment. |
+| `backends/nemo-rl/job/instruction-following/run.sh` | Select an IFGym model recipe and submit an experiment. |
 | `envs/ifgym.yaml` | IFGym task, Gym configuration, and dataset processor. |
 | `experiments/ifgym/ifgym-baseline.yaml` | Shared dataset paths and logging settings. |
 | `experiments/ifgym/*-ifgym-*.yaml` | Model and node layouts with math-baseline hyperparameters. |
@@ -79,9 +79,9 @@ The files are `$SCRATCH/ifgym-data/v3-multiturn-if-2k/train.jsonl` and `validati
 From the workspace root, select a layout and submit a job:
 
 ```bash
-bash rl-infra/experiments/ifgym/run.sh apertus8b
-bash rl-infra/experiments/ifgym/run.sh chonk-9n
-bash rl-infra/experiments/ifgym/run.sh chonk-12n
+bash rl-infra/backends/nemo-rl/job/instruction-following/run.sh apertus8b
+bash rl-infra/backends/nemo-rl/job/instruction-following/run.sh chonk-9n
+bash rl-infra/backends/nemo-rl/job/instruction-following/run.sh chonk-12n
 ```
 
 The 8B layout uses one node with colocated DTensor training and vLLM. The Chonk layouts use eight trainer nodes and either one or four vLLM nodes. Chonk uses async GRPO; the pinned trainer does not support async GRPO with colocated vLLM, so 8B uses sync GRPO without importance correction. An Apertus 8B 16k debug run reached training but failed with a CUDA illegal memory access; the cause remains under investigation. Chonk still needs an integrated training run. All default to the `preemptable` partition and a five-hour limit. The launcher accepts a named `*-ifgym-*.yaml` file from `experiments/ifgym/` and NeMo-RL overrides after the selection. A shorter `JOB_TIME` also needs an earlier `checkpointing.checkpoint_must_save_by` override.
@@ -135,7 +135,7 @@ flowchart TD
 
 The staging script copies the IFGym resource server, agent, and checker package into marked directories inside the pinned Gym checkout. It adapts the checker dependency and the Gym configuration to that checkout. It refuses to overwrite an unmanaged target. Avoid staging into a checkout while jobs are using its files.
 
-`0034-Gym-carry-IFGym-turn-rewards.patch` transports each rollout's turn reward vector into NeMo-RL. `0035-IFGym-per-turn-GRPO.patch` adds the per-turn advantage estimator and its adapter. Both are under `backends/nemo-rl/apertus2/patches/nemo-rl/` and must be present in the prepared checkout used by IFGym.
+`0034-Gym-carry-IFGym-turn-rewards.patch` transports each rollout's turn reward vector into NeMo-RL. `0035-IFGym-per-turn-GRPO.patch` adds the per-turn advantage estimator and its adapter. Both are under `backends/nemo-rl/patches/nemo-rl/` and must be present in the prepared checkout used by IFGym.
 
 ## Slurm, container, and trainer startup
 

@@ -40,7 +40,7 @@ The estimator rejects scalar-based dynamic sampling, zero-advantage group filter
 
 ## Dependency setup
 
-`backends/nemo-rl/apertus2/pin` identifies the NeMo-RL and Gym revisions used by this backend. `setup.sh` prepares the NeMo-RL checkout and applies the NeMo-RL patches. It creates local Git commits when merging and applying patches; do not run it if commits are not authorized. `setup-gym.sh` prepares the pinned Gym checkout and applies its Gym patches. Gym builds isolated server environments using the container's Python.
+`backends/nemo-rl/env/pin` identifies the NeMo-RL and Gym revisions used by this backend. `setup.sh` prepares the NeMo-RL checkout and applies the NeMo-RL patches. It creates local Git commits when merging and applying patches; do not run it if commits are not authorized. `setup-gym.sh` prepares the pinned Gym checkout and applies its Gym patches. Gym builds isolated server environments using the container's Python.
 
 When `IFGYM_ROOT` points to the IFGym repository, `setup-gym.sh` calls `ifgym/stage_ifgym.py`. The staging script copies the resource server, agent, and original checker package into the pinned Gym checkout, rewrites the checker's local dependency path, and removes the environment-server block that is specific to the newer workspace checkout. Existing target directories must carry the `.ifgym-managed` marker; unmanaged directories are not overwritten. The IFGym launcher sets `IFGYM_ROOT` automatically. Staging updates managed files in place and should not run concurrently with jobs using the same checkout.
 
@@ -48,9 +48,9 @@ The launcher selects dedicated prepared NeMo-RL checkouts for Chonk and Apertus 
 
 ```bash
 cd ~/if-gym/rl-infra
-bash backends/nemo-rl/apertus2/ifgym/prepare_checkout.sh \
+bash backends/nemo-rl/setup/instruction-following/prepare_checkout.sh \
   "${SCRATCH:-/iopsstor/scratch/cscs/$USER}/ifgym-nemo-rl-8b-rollouts/nemo-rl"
-bash backends/nemo-rl/apertus2/ifgym/prepare_checkout.sh \
+bash backends/nemo-rl/setup/instruction-following/prepare_checkout.sh \
   "${SCRATCH:-/iopsstor/scratch/cscs/$USER}/ifgym-nemo-rl-chonk-rollouts/nemo-rl"
 ```
 
@@ -58,7 +58,7 @@ The preparation script applies the four upstream changes and the `rl-infra` patc
 
 The runtime container must see the staged Gym checkout, the dataset path, and any required NLTK data. The `ifgym` Conda environment used for local tests is separate from Gym's isolated server environments.
 
-The container image and its mounts are configured by `backends/nemo-rl/apertus2/env` and `edf.toml.template`. The driver uses Python 3.12 from the image; `pydeps.sh` installs an additional runtime overlay. Each Gym service has its own virtual environment, built from its `pyproject.toml`. For IFGym, staging places a copy of the checker package inside the pinned Gym checkout so the resource-server dependency is available at the same path on each node. NLTK's English tokenizer data must be available through `NLTK_DATA`; the IFGym launcher defaults it to the submitting user's `~/nltk_data`.
+The container image and its mounts are configured by `backends/nemo-rl/env/stack.env` and `edf.toml.template`. The driver uses Python 3.12 from the image; `pydeps.sh` installs an additional runtime overlay. Each Gym service has its own virtual environment, built from its `pyproject.toml`. For IFGym, staging places a copy of the checker package inside the pinned Gym checkout so the resource-server dependency is available at the same path on each node. NLTK's English tokenizer data must be available through `NLTK_DATA`; the IFGym launcher defaults it to the submitting user's `~/nltk_data`.
 
 ## Training configuration and observability
 
@@ -70,14 +70,14 @@ The current IFGym experiments limit each response to 2,048 generated tokens and 
 
 These changes are in the workspace Gym server and agent, the IFGym environment configuration, and the experiment YAMLs. They use the existing prepared NeMo-RL patches; they do not require a new NeMo-RL patch or checkout. Launch setup stages the current workspace Gym sources into the selected checkout before submission, so do not stage into a checkout that a running job is using.
 
-For a reproducible one-node debug run, use `bash experiments/ifgym/apertus8b-debug.sh`. It requests the debug partition for 90 minutes, saves after each completed step, retains one periodic checkpoint by recency, and requests a final save and stop around 80 minutes. It sets `CUDA_LAUNCH_BLOCKING=1` on DTensor trainer workers to help locate GPU errors; this can slow training. It does not reduce the dataset or override `grpo.max_num_steps`.
+For a reproducible one-node debug run, use `bash backends/nemo-rl/job/instruction-following/apertus8b-debug.sh`. It requests the debug partition for 90 minutes, saves after each completed step, retains one periodic checkpoint by recency, and requests a final save and stop around 80 minutes. It sets `CUDA_LAUNCH_BLOCKING=1` on DTensor trainer workers to help locate GPU errors; this can slow training. It does not reduce the dataset or override `grpo.max_num_steps`.
 
 With the prepared checkouts and credentials in place, submit a job from `rl-infra` with:
 
 ```bash
-bash experiments/ifgym/run.sh apertus8b
-bash experiments/ifgym/run.sh chonk-9n
-bash experiments/ifgym/run.sh chonk-12n
+bash backends/nemo-rl/job/instruction-following/run.sh apertus8b
+bash backends/nemo-rl/job/instruction-following/run.sh chonk-9n
+bash backends/nemo-rl/job/instruction-following/run.sh chonk-12n
 ```
 
 Each command submits a Slurm job and prints its job ID and log paths. Set `DRY_RUN=1` to inspect the launch command without submitting. The experiments request 128 prompts and 16 rollouts per prompt. See [IFGym pipeline](IFGYM_PIPELINE.md) for the model layouts, dataset and job limits.

@@ -1,0 +1,63 @@
+# CSCS Container Engine environment (EDF) for the Apertus 2 NeMo-RL stack; setup.sh renders it
+# into ~/.edf/. Network settings follow the image's own example EDF (alps-extended-images#64):
+# the image carries its libfabric/NCCL plugin, so no aws_ofi_nccl/cxi hooks.
+image = "@@IMAGE_WORK@@"
+
+mounts = [
+  @@SITE_MOUNTS@@
+  "@@NEMO_RL_DIR@@:/opt/nemo-rl",
+  "@@VLLM_RUNNER@@:/usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu_model_runner.py",
+  "@@VLLM_APERTUS2@@:/usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/apertus2.py",
+]
+
+writable = true
+
+workdir = "/opt/nemo-rl"
+
+[annotations]
+com.hooks.cxi.enabled = "false"
+com.hooks.netstack.source = "host"
+
+[env]
+PATH = "/usr/local/lib/python3.12/dist-packages/torch_tensorrt/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/mpi/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/ucx/bin:/opt/amazon/efa/bin:/opt/tensorrt/bin"
+PMIX_MCA_psec = "native"
+NCCL_PXN_DISABLE = "1"
+NCCL_CROSS_NIC = "0"
+UCCL_EP_TRANSPORT = "cxi"
+OPENBLAS_NUM_THREADS = "1"
+
+# NeMo-RL, Automodel, Megatron-LM and Megatron-Bridge are not installed in the image: the clone,
+# its Automodel and Gym checkouts and the Megatron checkouts are imported from the mounts. PYDEPS =
+# runtime overlay (driver.sh); PYDEPS_PKGS and PYDEPS_PKGS_PY313 = the extra packages pydeps.sh puts
+# in it (run.sh). Gym builds its server venvs in NEMO_GYM_VENV_DIR, which every node sees.
+PYTHONPATH = "/opt/nemo-rl:/opt/nemo-rl/3rdparty/Automodel-workspace/Automodel:/opt/nemo-rl/3rdparty/Gym-workspace/Gym:@@BRIDGE_DIR@@/src:@@MEGATRON_DIR@@:@@PYDEPS@@"
+PYDEPS = "@@PYDEPS@@"
+PYDEPS_PKGS = "@@PYDEPS_PKGS@@"
+PYDEPS_PKGS_PY313 = "@@PYDEPS_PKGS_PY313@@"
+NEMO_GYM_VENV_DIR = "@@GYM_VENV_DIR@@"
+UV_LINK_MODE = "@@UV_LINK_MODE@@"
+PYTHONNOUSERSITE = "1"
+PYTHONDONTWRITEBYTECODE = "1"
+TOKENIZERS_PARALLELISM = "false"
+RAY_USAGE_STATS_ENABLED = "0"
+# vLLM appends a usage-stats record per engine to VLLM_CONFIG_ROOT (default ~/.config/vllm), which
+# is the 50 GB home quota; 128 engines filled it and every write then failed with Errno 122.
+VLLM_NO_USAGE_STATS = "1"
+DO_NOT_TRACK = "1"
+VLLM_CONFIG_ROOT = "@@SCRATCH@@/.config/vllm"
+RAY_ENABLE_UV_RUN_RUNTIME_ENV = "0"
+VLLM_WORKER_MULTIPROC_METHOD = "spawn"
+HF_DEACTIVATE_ASYNC_LOAD = "1"
+
+NRL_DISABLE_NUMA_BINDING = "1"
+
+SCRATCH = "@@SCRATCH@@"
+HF_HOME = "@@SCRATCH@@/huggingface/"
+VLLM_CACHE_ROOT = "@@VLLM_CACHE_ROOT@@"
+FLASHINFER_WORKSPACE_BASE = "@@SCRATCH@@/.cache/flashinfer"
+XDG_CACHE_HOME = "@@SCRATCH@@/.cache"
+UV_CACHE_DIR = "@@UV_CACHE_DIR@@"
+TORCH_EXTENSIONS_DIR = "@@SCRATCH@@/.cache/torch_extensions"
+TRITON_CACHE_DIR = "/tmp/triton-nemo-rl-apertus2"
+TORCHINDUCTOR_CACHE_DIR = "/tmp/nemo_rl_jit/torchinductor"
+MEGATRON_CONFIG_LOCK_DIR = "/tmp/megatron-config-locks"

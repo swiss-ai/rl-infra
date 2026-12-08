@@ -1,0 +1,9 @@
+unit	decision	evidence	result
+baseline	Capture all three model configs before moving files	7f025a9; experts/instruction-following/scripts/equivalence	379/414/415 launch leaves retained
+upstream	Merge restructure locally and preserve its patch numbering	origin/restructure; docs/MIGRATION.md section7	NeMo IF0072-0074;main0075;Gym0017-0019
+ownership	Expert files hold tasks/data checks; backend holds drivers	AGENTS.md;experts/README.md	runtime under backends/nemo-rl/job/instruction-following
+context	Opt out of inferred packing/generation changes for established IF recipes	before/after config equivalence	Apertus32K/32prompts;Chonk16K/128prompts;all16generations/2048newtokens
+patches	Apply complete patch stacks in fresh temporary clones	/tmp/ifgym-check-restructured-series.log;/tmp/ifgym-check-restructured-deps.log	NeMo/Gym/Megatron PASS;96upstream patches unchanged
+runtime	Prepare a fresh isolated runtime	Clariden4136021;clariden-20261208-restructured/runtime.json	GH200 CUDA/data/tokenizer imports PASS
+cpu	Run migrated suite with real pinned config defaults	/tmp/ifgym-migrated-cpu-runtime-suite.log	161tests PASS;10skipped
+launch	Run DRY_RUN for every active task and compare frozen configs	/tmp/ifgym-dry-apertus8b.log;/tmp/ifgym-dry-chonk-9n.log;/tmp/ifgym-dry-chonk-12n.log	all3 PASS;all training leaves unchanged

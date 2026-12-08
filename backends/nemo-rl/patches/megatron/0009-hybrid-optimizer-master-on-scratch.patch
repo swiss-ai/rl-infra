@@ -1,0 +1,54 @@
+Subject: HybridDeviceOptimizer: master on scratch for ScratchAdamW (SCRATCH_ADAM_MASTER=1)
+
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -117,6 +117,8 @@
+ 
+         # Sync the grads from GPU to CPU.
+         for optimizer in self.cpu_optimizers:
++            if getattr(optimizer, "master_on_scratch", False):
++                continue        # it copies each gradient chunk from the GPU itself
+             for param in _param_generator(optimizer):
+                 gpu_param = self.cpu_copys_map_gpu_param[param]
+                 grad = getattr(gpu_param, "decoupled_grad", gpu_param.grad)
+@@ -163,7 +165,8 @@
+ 
+         for optimizer in self.sub_optimizers:
+             if optimizer is not self.gpu_optimizer:
+-                optimizer.register_step_post_hook(param_copy_back_gpu_hook_closure())
++                if not getattr(optimizer, "master_on_scratch", False):   # it writes the weights back itself
++                    optimizer.register_step_post_hook(param_copy_back_gpu_hook_closure())
+             elif self.param_update_in_fp32:
+                 optimizer.register_step_post_hook(fp32_param_copy_back_gpu_hook_closure())
+ 
+@@ -227,6 +230,9 @@
+             )
+         elif len(self.cpu_param_groups) > 0:
+             self.cpu_optimizers = [self.cpu_optimizer_cls(self.cpu_param_groups)]
++        for optimizer in self.cpu_optimizers:
++            if hasattr(optimizer, "attach_gpu_params"):
++                optimizer.attach_gpu_params(self.cpu_copys_map_gpu_param)
+ 
+         if len(self.gpu_param_groups) > 0:
+             self.gpu_optimizer = self.gpu_optimizer_cls(self.gpu_param_groups)
+@@ -282,6 +288,8 @@
+         gpu_params_map_cpu_copy = {}
+         cpu_copys_map_gpu_param = {}
+         param_to_fp32_param = {}
++        # ScratchAdamW with SCRATCH_ADAM_MASTER=1 keeps the fp32 master on scratch: its CPU "copies" are meta placeholders.
++        meta_master = getattr(self.cpu_optimizer_cls, "wants_meta_master", lambda: False)()
+         for group in self.param_groups:
+             gpu_group = group.copy()
+             cpu_group = group.copy()
+@@ -297,7 +305,10 @@
+                     fp32_param = self.state.get(param, {}).get("master_param")
+                 if offload_params_numel < offload_threshold and param.is_cuda:
+                     if fp32_param is None:
+-                        param = param.detach().clone().cpu().pin_memory()
++                        if meta_master:
++                            param = torch.empty(param.shape, dtype=torch.float32, device="meta")
++                        else:
++                            param = param.detach().clone().cpu().pin_memory()
+                     offload_params_numel += param.numel()
+                     cpu_copy = True
+                 if fp32_param is not None:

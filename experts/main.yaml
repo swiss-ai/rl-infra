@@ -1,0 +1,50 @@
+# The run: what every expert's run shares, and the resources it gets. run.sh puts this file between the recipe and
+# the expert's files:
+#   bash run.sh <expert>                      recipe, then this file, then experts/<expert>/base.yaml
+#   bash run.sh experts/<expert>/dev/x.yaml   recipe, then this file, then base.yaml and the dev file
+# An expert's base.yaml defines what to train on (datasets, environments, validation, steps); a dev file may also
+# change anything here for one variant. Task files in the older layout (archive/ files that name their recipe in
+# `defaults`) do not take this file and run as they ran.
+
+# Resources (rl-infra keys, read by run.sh): the node tier, the Slurm time limit (checkpoints are saved and the run
+# stops 30 minutes before it) and the longest prompt + answer, which sets CP, packing and the memory fraction with
+# the recipe's context_parallel block. Also replaceable per launch: SIZE=, JOB_TIME=.
+# Tiers, from the recipe's base layout (`nodes:`; Chonk 8 trainer x 8 vLLM, MegaChonk 32 x 32), judge nodes on top:
+#   lite       base trainer, half the vLLM      Chonk  8 +  4
+#   cheap      the base                         Chonk  8 +  8
+#   expensive  twice the base                   Chonk 16 + 16
+#   ultra      expensive with twice the vLLM    Chonk 16 + 32
+# or explicit counts, e.g. size: 16+64; or a named size with trainer settings of its own, from
+# recipes/sizes/<recipe>.yaml (Chonk SFT v0.2 only so far; other recipes refuse them):
+#   budget       4 trainer + 2 vLLM nodes, async               Chonk  4 +  2
+#   budget-sync  4 nodes, vLLM on the trainer GPUs, sync       Chonk  4 +  0
+# All sizes: recipes/sizes/README.md.
+size: cheap # will be funny if I name them after like: Lite, Pro, Max, Ultra :DD (make sure to review the comments before committing this). or try to come up with an alternative wordings.
+job_time: 2-00:00:00
+context: 32768
+
+grpo:
+  # Validation before the first step, every 20 steps and after the last.
+  val_at_start: true
+  val_at_end: true
+  val_period: 20
+
+logger:
+  tensorboard_enabled: true
+
+checkpointing:
+  # Weights only (no optimizer state), every 20 steps, the last 10 kept (about 200 GB each for Chonk, so about
+  # 2 TB per run on the group's 80 TB scratch).
+  enabled: true
+  save_period: 20
+  keep_top_k: 10
+  metric_name: null
+  save_optimizer: false
+  # A step that saves and validates saves first (NeMo-RL patch 0047): a failure in the validation loses nothing.
+  save_before_validation: true
+
+env:
+  # Every step's rollouts as text (prompt, answer, reward, length) without the per-token arrays (NeMo-RL patch
+  # 0043): train_data_step<N>.jsonl in the log directory, about 200 MB per step at 32K.
+  should_log_nemo_gym_responses: false
+  train_dump_text_only: true

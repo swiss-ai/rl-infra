@@ -1,0 +1,153 @@
+# MiniChonk (the 5B KDA MoE) after SFT (chonk-sft-v0.2 mix with the v0.3 hyperparameters, iteration 4,440) trained
+# with async GRPO, the recipe in one file. Built from chonk-sftv02.yaml (see there for the keys both share); what
+# differs comes from the model's size: MiniChonk fits on one node, so the trainer has no pipeline stages and dispatches
+# its experts inside the node (all-to-all over NVLink, no DeepEP/UCCL), keeps the optimizer on the GPU, and vLLM runs
+# one BF16 replica per GPU.
+defaults: /opt/nemo-rl/examples/configs/grpo_math_1B.yaml
+# Base node layout, the "cheap" tier: one trainer node (EP4 over its 4 GPUs) and one vLLM node (4 replicas). run.sh
+# derives the other tiers from it: lite is one node, the trainer on 2 GPUs (EP lowered to 2) and vLLM on the other 2;
+# expensive is 2 trainer + 2 vLLM nodes, ultra 2 + 4.
+nodes: {trainer: 1, inference: 1}
+# A 16K pack fits one trainer GPU: CP 1 up to context 16,384.
+context_parallel: {tokens_per_gpu: 16384}
+
+# The checkpoint: the hfconverter export of SFT iteration 4,440 with the Apertus_2_instruct tokenizer of the SFT data
+# (its README.md says how it was made; readable by infra01).
+sft_export: /capstor/store/cscs/swissai/infra01/models/SFT/minichonk-5b-sft-iter4440
+
+policy:
+  # Apertus 2 message format: apertus-common encodes the prompt, generation stops at <|wait|> (token 12).
+  tokenizer:
+    chat_template: null
+
+  # ====================================================================== trainer: Megatron
+  # Global batch = prompts per step x 16 answers: one optimizer step per GRPO step.
+  train_global_batch_size: 8192
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  logprob_chunk_size: 512
+  sequence_packing:
+    enabled: true
+  optimizer: null
+  scheduler: null
+  dtensor_cfg:
+    enabled: false
+  megatron_cfg:
+    enabled: true
+    # TP1, PP1, the experts over the trainer GPUs of the node.
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    expert_model_parallel_size: 4
+    sequence_parallel: false
+    activation_checkpointing: true
+    gradient_accumulation_fusion: true
+    apply_rope_fusion: false
+    defer_fp32_logits: true
+    distributed_timeout_minutes: 60
+    # Quantile balancing with the router frozen. MiniChonk was trained with the marin_exact estimator, which this
+    # Megatron lacks; frozen, every raw-logit estimator selects the same experts (raw logits minus the stored qb_beta).
+    moe_router_load_balancing_type: quantile_balancing
+    moe_router_dtype: fp32
+    moe_token_dispatcher_type: alltoall
+    moe_enable_deepep: false
+    model_overrides:
+      moe_router_quantile_balancing_freeze: true
+      moe_router_quantile_balancing_method: marin_histogram
+      moe_router_quantile_balancing_marin_num_bins: 10000
+    # Adam, constant LR from the first step, its state on the GPU (about 25 GB per GPU at EP4).
+    optimizer:
+      lr: 2.0e-6
+      optimizer_cpu_offload: false
+    scheduler:
+      lr_warmup_iters: 0
+      lr_warmup_init: 0.0
+    distributed_data_parallel_config:
+      grad_reduce_in_fp32: true
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+    checkpoint:
+      async_save: false
+    env_vars:
+      CUDA_DEVICE_MAX_CONNECTIONS: "1"
+      TORCHINDUCTOR_COMPILE_THREADS: "1"
+      # Weight transfer to vLLM (refit): buffer share and count; vllm_cfg.env_vars must match or the transfer hangs.
+      NRL_REFIT_BUFFER_MEMORY_RATIO: "0.005"
+      NRL_REFIT_NUM_BUFFERS: "1"
+      NRL_NCCL_TIMEOUT_MINUTES: "60"
+      # Debugging and forensics, as chonk-sftv02.yaml.
+      NRL_LOG_LEVEL: DEBUG
+      NRL_FORENSICS_DIR: ${logger.log_dir}/forensics
+      NRL_MEM_HISTORY: "1"
+      NRL_NCCL_WARMUP: "1"
+      NCCL_DEBUG: INFO
+      NCCL_DEBUG_SUBSYS: INIT,ALLOC
+      NCCL_DEBUG_FILE: ${logger.log_dir}/forensics/nccl-%h-%p.log
+      TORCH_SHOW_CPP_STACKTRACES: "1"
+      TORCH_NCCL_TRACE_BUFFER_SIZE: "2000"
+      TORCH_NCCL_DUMP_ON_TIMEOUT: "1"
+      TORCH_FR_DUMP_TEMP_FILE: ${logger.log_dir}/fr-rank
+      TORCH_NCCL_DEBUG_INFO_TEMP_FILE: ${logger.log_dir}/fr-rank
+      CUDA_ENABLE_COREDUMP_ON_EXCEPTION: "1"
+      CUDA_COREDUMP_GENERATION_FLAGS: skip_nonrelocated_elf_images,skip_global_memory,skip_shared_memory,skip_local_memory,skip_abort
+      CUDA_COREDUMP_FILE: ${logger.log_dir}/core_%h_%p
+
+  # ====================================================================== inference: vLLM, one replica per GPU
+  generation:
+    output_format: apertus2
+    stop_token_ids: [12]
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+    vllm_cfg:
+      # BF16 weights and KV cache; starts on dummy weights, the first refit loads the trainer's.
+      precision: bfloat16
+      kv_cache_dtype: auto
+      use_deep_gemm: false
+      load_format: dummy
+      tensor_parallel_size: 1
+      pipeline_parallel_size: 1
+      expert_parallel_size: 1
+      async_engine: true
+      enforce_eager: false
+      gpu_memory_utilization: 0.88
+      env_vars:
+        NRL_REFIT_BUFFER_MEMORY_RATIO: "0.005"
+        NRL_REFIT_NUM_BUFFERS: "1"
+        NCCL_DEBUG: WARN
+        CUDA_ENABLE_COREDUMP_ON_EXCEPTION: "1"
+        CUDA_COREDUMP_GENERATION_FLAGS: skip_nonrelocated_elf_images,skip_global_memory,skip_shared_memory,skip_local_memory,skip_abort
+        CUDA_COREDUMP_FILE: ${logger.log_dir}/core_vllm_%h_%p
+    vllm_kwargs:
+      max_num_batched_tokens: 16384
+      max_num_seqs: 512
+
+# ======================================================================== algorithm: async GRPO
+grpo:
+  num_prompts_per_step: 512
+  # Advantage: group mean subtracted, standard deviation divided; groups with equal rewards left out of the step.
+  use_leave_one_out_baseline: false
+  skip_zero_advantage_groups: true
+  # A truncated answer gets reward 0 (no other length penalty).
+  reward_shaping:
+    enabled: true
+    stop_properly_penalty_coef: 0.0
+    overlong_buffer_length: null
+    overlong_buffer_penalty: null
+    max_response_length: null
+  # Generation runs ahead of training; a rollout may be up to 2 weight versions old, and vLLM takes new weights while
+  # requests are in flight.
+  async_grpo:
+    enabled: true
+    max_trajectory_age_steps: 2
+    in_flight_weight_updates: true
+
+loss_fn:
+  # As chonk-sftv02.yaml: dual clip 3.0, no KL penalty, one optimizer step per batch (ratio 1), truncated importance
+  # sampling (cap 2.0) between vLLM's and the trainer's probabilities.
+  ratio_clip_c: 3.0
+  reference_policy_kl_penalty: 0
+  force_on_policy_ratio: true
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2.0

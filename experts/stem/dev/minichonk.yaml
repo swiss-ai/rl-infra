@@ -1,0 +1,106 @@
+# STEM expert on MiniChonk after SFT (recipes/minichonk.yaml), async GRPO. The six single-turn environments of
+# base.yaml: openqa is left out (its LLM judge needs nodes of its own), and so is ScienceWorld: NeMo-RL's native
+# rollouts finish a batch only when every sample is done, and each ScienceWorld turn queues in vLLM behind the batches
+# the async collector keeps in flight, so its episodes set the step time (2026-12-02: no batch finished in 100 min at
+# 512 prompts). 128 prompts per step (global batch 2,048): 32 each DAPO-Math, NuminaMath and multiple choice, 12
+# Reasoning Gym, 8 Enigmata, 12 chemistry. Context 16K, 30 steps, validation and a checkpoint every 10 steps.
+#   bash run.sh experts/stem/dev/minichonk.yaml                  cheap: 1 trainer node + 1 vLLM node
+#   SIZE=lite bash run.sh experts/stem/dev/minichonk.yaml        lite: one node, 2 GPUs trainer + 2 GPUs vLLM
+#   SIZE=expensive (2 + 2 nodes) or SIZE=ultra (2 + 4); DEBUG=1 for 3 steps; the learning rate of the lr 5e-6 run:
+#   bash run.sh experts/stem/dev/minichonk.yaml policy.megatron_cfg.optimizer.lr=5.0e-6
+defaults: ../base.yaml
+recipe: recipes/minichonk.yaml
+size: cheap
+context: 16384
+job_time: "10:00:00"
+
+# 30 steps, validation (AIME 2024 x32, GPQA-Diamond x8, chemistry; base.yaml) at the start, every 10 steps and at the end.
+grpo:
+  num_prompts_per_step: 128
+  max_num_steps: 30
+  val_at_start: true
+  val_at_end: true
+  val_period: 10
+
+policy:
+  train_global_batch_size: 2048
+
+checkpointing:
+  save_period: 10
+
+# base.yaml's data without openqa and ScienceWorld (replaced whole: the dataset list and the shares go together).
+data:
+  _override_: true
+  max_input_seq_length: 4096
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: true
+  custom_dataloader: examples.custom_dataloader.custom_dataloader.example_custom_dataloader
+  num_prompts_per_dataloader:
+    DAPOMath17K: 32
+    run3-numina_clean: 32
+    run3-mcqa_science_cs: 32
+    reasoning_gym-train: 12
+    train-enigmata_v1: 8
+    chem_faithful-train: 12
+  train:
+    - dataset_name: DAPOMath17K
+      deduplicate: true
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/run3/numina_clean.jsonl
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/run3/mcqa_science_cs.jsonl
+      env_name: math_default
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/reasoning_gym/train.jsonl
+      env_name: reasoning_gym
+      system_prompt_file: ${frames.reasoning_gym}
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/enigmata/train/enigmata_v1.jsonl
+      env_name: enigmata
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/chem_faithful/train.jsonl
+      system_prompt_file: ${frames.chemistry}
+  validation:
+    - dataset_name: DAPOMathAIME2024
+      split: test
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/gpqa_diamond_x8.jsonl
+      env_name: math_default
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/chem_faithful/validation.jsonl
+      system_prompt_file: ${frames.chemistry}
+  default:
+    prompt_file: null
+    system_prompt_file: ${frames.default}
+    processor: apertus2_math_data_processor
+    env_name: math
+
+# base.yaml's environments without the LLM judge (and its server) and ScienceWorld, replaced whole (the judge comes in through base.yaml's
+# defaults), so the keys of experts/main.yaml and NeMo-RL's math defaults are restated.
+env:
+  _override_: true
+  should_log_nemo_gym_responses: false
+  train_dump_text_only: true
+  math:
+    num_workers: 8
+    math_verify_impl: hf_math_verify
+    reward_frame: claim
+  math_default:
+    num_workers: 8
+    verifier_type: claim_multichoice
+    reward_frame: claim
+  reasoning_gym:
+    num_workers: 8
+    verifier_type: reasoning_gym
+    reward_frame: claim
+  enigmata:
+    repo_dir: ${oc.env:RL_DATA_DIR}/stem-rl/enigmata/repo
+    num_workers: 16
+    reward_frame: claim
+    fallback_frame: reply
+    timeout_s: 10.0
+    hard_timeout_s: 120.0
+    log_every: 1024
+    stats_path: ${logger.log_dir}/enigmata_stats.jsonl
+    stats_text_chars: 0

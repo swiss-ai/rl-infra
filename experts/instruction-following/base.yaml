@@ -1,0 +1,83 @@
+checkpointing:
+  checkpoint_dir: results/grpo
+  checkpoint_must_save_by: 00:04:40:00
+  enabled: true
+  ft_keep_latest_k: 2
+  ft_save_period: 100
+  higher_is_better: true
+  keep_top_k: 0
+  load_replay_buffer: true
+  metric_name: null
+  save_data_plane: false
+  save_optimizer: true
+  save_period: 100
+  _override_: true
+data:
+  train:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:RL_DATA_DIR}/ifgym/nemo-gym/rl-v1/single/train.jsonl
+  validation:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:RL_DATA_DIR}/ifgym/nemo-gym/rl-v1/single/validation.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+  _override_: true
+  max_input_seq_length: null
+  shuffle: false
+  num_workers: 0
+  use_multiple_dataloader: false
+env:
+  should_use_nemo_gym: true
+  should_mask_flagged_samples: true
+  rollout_dir: ${checkpointing.checkpoint_dir}/rollouts
+  nemo_gym:
+    mask_degenerate_rollouts: true
+    use_absolute_ip: true
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/ifgym/configs/ifgym.yaml
+  _override_: true
+  should_log_nemo_gym_responses: false
+logger:
+  gpu_monitoring:
+    collection_interval: 10
+    flush_interval: 10
+  log_dir: logs
+  mlflow:
+    experiment_name: grpo-dev
+    run_name: grpo-dev-logger
+    tracking_uri: http://localhost:5000
+  mlflow_enabled: false
+  monitor_gpus: true
+  num_val_samples_to_print: 0
+  swanlab:
+    name: grpo-dev-logger
+    project: grpo-dev
+  swanlab_enabled: false
+  tensorboard: {}
+  tensorboard_enabled: true
+  wandb:
+    entity: nutemmax-epfl
+    log_nemo_gym_full_result_tables: true
+    name: grpo-dev-logger
+    project: if-gym
+  wandb_enabled: true
+  _override_: true
+grpo:
+  max_num_epochs: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_EPOCHS,1}}
+  max_num_steps: ${oc.decode:${oc.env:IFGYM_SMOKE_MAX_STEPS,${oc.env:IFGYM_PHASE_MAX_STEPS,58}}}
+  max_val_samples: null
+  val_at_end: true
+  val_at_start: true
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  val_period: 10
+script: examples/nemo_gym/run_grpo_nemo_gym.py
+recipe: recipes/instruction-following-chonk-12n.yaml
+context: 16384
+size: ''
+job_time: 05:00:00

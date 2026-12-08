@@ -1,0 +1,4 @@
+defaults: ../base.yaml
+grpo:
+  max_num_steps: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_STEPS,58}}
+recipe: recipes/instruction-following-chonk-9n.yaml

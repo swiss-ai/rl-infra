@@ -1,0 +1,35 @@
+Subject: [PATCH] HybridDeviceOptimizer: resume with ScratchAdamW's meta fp32 master placeholders
+
+With SCRATCH_ADAM_MASTER=1 a checkpoint load failed in dummy_step(): a CPU zero gradient cannot be assigned to a
+meta parameter. Meta CPU params now get no gradient (ScratchAdamW's skipped step reads none), and
+_move_new_state_to_right_device() leaves meta state tensors in place. Real CPU params are unchanged.
+---
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -398,7 +398,8 @@
+         for optimizer in self.sub_optimizers:
+             for param, state in optimizer.state.items():
+                 for k, v in state.items():
+-                    if not isinstance(v, torch.Tensor):
++                    # Meta tensors (ScratchAdamW's fp32 master placeholders) hold no data to move.
++                    if not isinstance(v, torch.Tensor) or v.is_meta:
+                         continue
+                     orig_param = self.inner_param_to_orig_param.get(param, param)
+                     if isinstance(optimizer, self.defaults["cpu_optimizer_cls"]):
+@@ -501,10 +502,13 @@
+         # Only the state is wanted, so the CPU params share one zero grad. Grads of their own
+         # would take as much host memory as the params, during a load that does not use them.
+         cpu_params = [p for optimizer in self.cpu_optimizers for p in _param_generator(optimizer)]
+-        if cpu_params:
+-            largest = max(cpu_params, key=lambda p: p.numel())
++        # SCRATCH_ADAM_MASTER=1: the CPU params are meta placeholders, which take no CPU gradient; ScratchAdamW's
++        # skipped step only creates the step counts and reads none.
++        real_cpu_params = [p for p in cpu_params if not p.is_meta]
++        if real_cpu_params:
++            largest = max(real_cpu_params, key=lambda p: p.numel())
+             zeros = torch.zeros(largest.numel(), dtype=largest.dtype)
+-            for param in cpu_params:
++            for param in real_cpu_params:
+                 param.grad = zeros[: param.numel()].view_as(param).to(param.dtype)
+         for group in self.param_groups:
+             for param in group["params"]:

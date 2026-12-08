@@ -1,0 +1,73 @@
+# Named sizes of recipes/chonk-sftv02.yaml (Chonk SFT v0.2), below its tiers: `size: budget` or `size: budget-sync`
+# in a task, or SIZE= at launch (recipes/sizes/README.md). run.sh writes a size's `config`, and above
+# `long_context.above` tokens its `long_context.config`, into files between the recipe and the task, and takes the
+# node counts from `nodes`; `base` names a size applied first. Staleness, batch and data stay with the task.
+
+# 4 trainer + 2 vLLM nodes, async GRPO. Each of the 4 pipeline stages is one node (PP4; layers 12/10/10/10: the 3
+# dense layers, 9 MoE layers and the embedding, then 10 with the output layer last), and the 4 GPUs of a node split the
+# experts (EP4), so the expert all-to-all stays on NVLink. The optimizer state stays off the GPUs and out of host
+# memory: the fp32 master weights and Adam's m and v live in files on scratch (ScratchAdamW: Megatron patches
+# 0008-0012, NeMo-RL 0068, 0070, 0071) and pass through the optimizer step chunk by chunk, a few buffers per rank. With
+# the master in host memory the Ray head node kept 26-30 GiB free at 16K and one job of three was killed for running
+# out of memory. PyTorch's share of a GPU is not capped. A resume needs the same size; checkpoints of the base layout
+# resume here only without optimizer state.
+budget:
+  nodes: {trainer: 4, inference: 2}
+  # 128K does not fit on 4 trainer nodes (docs/runs.md): a stage of 4 GPUs allows CP 4 at most, and at 32K tokens per
+  # GPU (job 4094804) or with two stages of 2 nodes (jobs 4094805, 4095074) the trainer ran out of GPU memory.
+  max_context: 65536
+  config:
+    context_parallel: {memory_fraction: null}
+    policy:
+      megatron_cfg:
+        pipeline_model_parallel_size: 4
+        expert_model_parallel_size: 4
+        num_layers_in_first_pipeline_stage: 12
+        num_layers_in_last_pipeline_stage: 10
+        optimizer:
+          # One CPU optimizer per HybridDeviceOptimizer, so one state folder each (<dir>/rank<r>/hdo<n>/), next to the
+          # run's step_<N> folders on the same file system: a checkpoint hard-links the files of its step.
+          overlap_cpu_optimizer_d2h_h2d: false
+          cpu_optimizer_state_dir: ${checkpointing.checkpoint_dir}/scratch-adam-live
+        env_vars:
+          SCRATCH_ADAM_MASTER: "1"
+  # Above 32K CP stays at 4 and a GPU holds context / 4 tokens of a packed micro-batch (16,384 at 64K, as the 16K runs
+  # at CP 1). The last stage also holds the output layer's logits for those tokens: with layers 12/10/10/10 it peaked at
+  # 66.5 GiB allocated and, next to vLLM asleep, ran out of memory (job 4093726); 12/11/11/8 moves two MoE layers
+  # (about 8.5 GiB of weights and gradients per GPU) off it.
+  long_context:
+    above: 32768
+    config:
+      context_parallel: {tokens_per_gpu: 16384}
+      policy:
+        megatron_cfg:
+          num_layers_in_first_pipeline_stage: 12
+          num_layers_in_last_pipeline_stage: 8
+
+# The budget trainer and vLLM on the same 4 nodes, taking turns, with synchronous GRPO (NeMo-RL runs colocated
+# generation synchronously only). During training vLLM sleeps at level 2 (NeMo-RL patch 0069): its weights are dropped
+# and the refit after the step writes the new ones; at level 1 each node would keep a full fp8 model copy in pinned
+# host memory (174 GB), which overflows the host at start-up. vLLM takes 0.65 of a GPU when it wakes: the trainer's
+# weights and gradients are off the GPUs then, but its CUDA context, NCCL buffers and cached blocks stay (12.6 GiB
+# cached after a step and a checkpoint at 32K, 128 x 8), and at 0.75 the wake-up after the first checkpoint ran out of
+# memory (job 4092933); 0.65 leaves about 20 GiB of KV cache per GPU (about 500K tokens). The trainer keeps PyTorch's
+# default allocator: expandable segments slow the step down, and max_split_size_mb:512 left 75 GiB reserved for
+# 51 GiB allocated (job 4093727).
+budget-sync:
+  base: budget
+  nodes: {trainer: 4, inference: 0}
+  config:
+    grpo:
+      async_grpo:
+        enabled: false
+    policy:
+      generation:
+        colocated:
+          enabled: true
+          resources:
+            num_nodes: null
+            gpus_per_node: null
+        vllm_cfg:
+          gpu_memory_utilization: 0.65
+          env_vars:
+            NRL_VLLM_SLEEP_LEVEL: "2"
