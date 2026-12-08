@@ -54,7 +54,7 @@ bash run.sh instruction-following
 
 Use `PARTITION=highprio QOS=highprio2 ACCOUNT=infra01` on Clariden. A standard `DEBUG=1` run has three steps, no validation or checkpoints. A full standard launch derives the checkpoint deadline from its walltime as described in `docs/MIGRATION.md`.
 
-`dev/chonk-v3-12h.yaml` is a checkpoint-enabled base for future 12-hour ablations. It selects no ablation or new dataset: policy, reward and data settings inherit the current base. Check it without submitting:
+`dev/chonk-v3-12h.yaml` is a checkpoint-enabled base for future 12-hour ablations. It validates before step 0, every ten steps and at the end. It selects no ablation or new dataset: policy, reward and data settings inherit the current base. Check it without submitting:
 
 ```bash
 DEBUG=0 DRY_RUN=1 bash run.sh experts/instruction-following/dev/chonk-v3-12h.yaml
