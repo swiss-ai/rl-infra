@@ -1,0 +1,30 @@
+From 0ea5ee6caca2e4370c825cc2bf882d2e0123770f Mon Sep 17 00:00:00 2001
+From: Lean RL v3 <lean-rl@swiss-ai.org>
+Date: Wed, 9 Dec 2026 00:17:44 +0100
+Subject: [PATCH] ray.sub: omit off_head resource on KIMINA_EXCLUDE_TRAIN_NODES
+
+---
+ ray.sub | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/ray.sub b/ray.sub
+index c9b7774ee..7a643495d 100644
+--- a/ray.sub
++++ b/ray.sub
+@@ -634,9 +634,10 @@ else
+   if [[ -n "\$TOPO_RANK" ]]; then
+     RAY_RESOURCES+=', \"topo_rank\": '\$TOPO_RANK
+   fi
+-  # Every node but the head: a placement group that asks for "off_head" stays off the node
+-  # the driver runs on (env.train_off_head in grpo.py).
+-  if [[ "\${SLURMD_NODENAME:-\$(hostname -s)}" != "$head_node" ]]; then
++  # Every node but the head (and any node listed in KIMINA_EXCLUDE_TRAIN_NODES):
++  # a placement group that asks for "off_head" stays off those nodes (env.train_off_head in grpo.py).
++  _node_name="\${SLURMD_NODENAME:-\$(hostname -s)}"
++  if [[ "\$_node_name" != "$head_node" ]] && [[ ",${KIMINA_EXCLUDE_TRAIN_NODES:-}," != *",\$_node_name,"* ]]; then
+     RAY_RESOURCES+=', \"off_head\": 1'
+   fi
+ fi
+-- 
+2.43.0
+

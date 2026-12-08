@@ -1,15 +1,15 @@
-From 6942058967ec8e7863886fe51eb4888e897f55ed Mon Sep 17 00:00:00 2001
+From 74297b90e8a1b37bb01003546e405f8bbb3ead4b Mon Sep 17 00:00:00 2001
 From: Lean RL v3 <lean-rl@swiss-ai.org>
 Date: Tue, 8 Dec 2026 18:18:10 +0100
 Subject: [PATCH] lean_kimina: add Tier 1 stratum, tactic, paired pass@2
  metrics and fix sub-reason rates
 
 ---
- .../environments/lean_kimina_environment.py   | 156 +++++++++++++++++-
- 1 file changed, 151 insertions(+), 5 deletions(-)
+ .../environments/lean_kimina_environment.py   | 242 ++++++++++++++++--
+ 1 file changed, 214 insertions(+), 28 deletions(-)
 
 diff --git a/nemo_rl/environments/lean_kimina_environment.py b/nemo_rl/environments/lean_kimina_environment.py
-index a6cd86c2f..1784235df 100644
+index a6cd86c2f..aca88a93f 100644
 --- a/nemo_rl/environments/lean_kimina_environment.py
 +++ b/nemo_rl/environments/lean_kimina_environment.py
 @@ -81,6 +81,102 @@ HAVE_SPAM_RE = re.compile(r"^([ ]*)have\s+(h[a-zA-Z0-9_₀-₉]*)\s*:\s*([^\n:=]
@@ -115,7 +115,135 @@ index a6cd86c2f..1784235df 100644
  
  @dataclass
  class FencedBlock:
-@@ -1159,15 +1255,40 @@ class LeanKiminaEnvironment(EnvironmentInterface):
+@@ -920,7 +1016,12 @@ def parse_kimina_verdict(result_obj: dict[str, Any]) -> tuple[bool, bool, str]:
+ 
+ 
+ class KiminaLean4Client:
+-    """Async HTTP client for Kimina Lean Server ``/api/check``."""
++    """Async HTTP client for one or more Kimina Lean Server ``/api/check`` endpoints.
++
++    Accepts a single URL or a comma-separated pool of URLs. Requests are dispatched
++    least-inflight across healthy endpoints (with per-endpoint semaphores) and
++    automatically fail over to another endpoint on transient infrastructure errors.
++    """
+ 
+     def __init__(
+         self,
+@@ -931,11 +1032,25 @@ class KiminaLean4Client:
+         max_inflight: int = 64,
+         max_retries: int = 3,
+     ) -> None:
+-        self.url = url.rstrip("/")
++        parsed_urls = [
++            u.strip().strip("'\"").rstrip("/")
++            for u in str(url).strip().strip("'\"").split(",")
++            if u.strip().strip("'\"")
++        ]
++        self.urls: list[str] = parsed_urls or [str(url).strip().strip("'\"").rstrip("/")]
++        self.url = self.urls[0]
+         self.api_key = api_key
+         self.compilation_timeout = float(compilation_timeout)
+         self.max_retries = max(1, int(max_retries))
+-        self._sem = asyncio.Semaphore(max(1, int(max_inflight)))
++        n_eps = len(self.urls)
++        total_inflight = max(1, int(max_inflight))
++        per_ep_inflight = max(1, (total_inflight + n_eps - 1) // n_eps)
++        self._sems: list[asyncio.Semaphore] = [
++            asyncio.Semaphore(per_ep_inflight) for _ in range(n_eps)
++        ]
++        self._sem = self._sems[0]
++        self._inflight: list[int] = [0] * n_eps
++        self._rr_cursor: int = 0
+         self._client = httpx.AsyncClient(
+             timeout=httpx.Timeout(
+                 connect=15.0,
+@@ -944,11 +1059,22 @@ class KiminaLean4Client:
+                 pool=self.compilation_timeout + 60.0,
+             ),
+             limits=httpx.Limits(
+-                max_connections=max(64, int(max_inflight) * 2),
+-                max_keepalive_connections=max(32, int(max_inflight)),
++                max_connections=max(64, total_inflight * 2),
++                max_keepalive_connections=max(32, total_inflight),
+             ),
+         )
+ 
++    def _pick_endpoint(self, failed_indices: set[int]) -> int:
++        n_eps = len(self.urls)
++        if n_eps == 1:
++            return 0
++        candidates = [i for i in range(n_eps) if i not in failed_indices]
++        if not candidates:
++            candidates = list(range(n_eps))
++        start = self._rr_cursor % n_eps
++        self._rr_cursor += 1
++        return min(candidates, key=lambda i: (self._inflight[i], (i - start) % n_eps))
++
+     async def check(self, code: str, custom_id: str = "0") -> tuple[bool, bool, str]:
+         if not code.strip():
+             return False, False, "empty_code"
+@@ -960,14 +1086,18 @@ class KiminaLean4Client:
+             "timeout": int(self.compilation_timeout),
+             "reuse": True,
+         }
+-        async with self._sem:
+-            verdict = (False, True, "empty_results")
+-            for attempt in range(self.max_retries):
+-                if attempt:
+-                    await asyncio.sleep(min(2.0 ** (attempt - 1), 8.0))
+-                try:
++        verdict = (False, True, "empty_results")
++        failed_indices: set[int] = set()
++        for attempt in range(self.max_retries):
++            if attempt:
++                await asyncio.sleep(min(2.0 ** (attempt - 1), 8.0))
++            ep_idx = self._pick_endpoint(failed_indices)
++            ep_url = self.urls[ep_idx]
++            self._inflight[ep_idx] += 1
++            try:
++                async with self._sems[ep_idx]:
+                     resp = await self._client.post(
+-                        f"{self.url}/api/check", json=payload, headers=headers
++                        f"{ep_url}/api/check", json=payload, headers=headers
+                     )
+                     resp.raise_for_status()
+                     results = resp.json().get("results")
+@@ -976,17 +1106,23 @@ class KiminaLean4Client:
+                     )
+                     if not verdict[1]:
+                         return verdict
+-                except httpx.TimeoutException:
+-                    verdict = (False, True, "http_timeout")
+-                except httpx.HTTPStatusError as exc:
+-                    status = exc.response.status_code
+-                    verdict = (False, True, f"http_{status}")
+-                    if status < 500 and status not in (408, 429):
+-                        return verdict
+-                except Exception as exc:
+-                    reason = f"{type(exc).__name__}:{str(exc)[:60]}"
+-                    verdict = (False, True, f"infra_failed:{reason}")
+-            return verdict
++                    failed_indices.add(ep_idx)
++            except httpx.TimeoutException:
++                verdict = (False, True, "http_timeout")
++                failed_indices.add(ep_idx)
++            except httpx.HTTPStatusError as exc:
++                status = exc.response.status_code
++                verdict = (False, True, f"http_{status}")
++                if status < 500 and status not in (408, 429):
++                    return verdict
++                failed_indices.add(ep_idx)
++            except Exception as exc:
++                reason = f"{type(exc).__name__}:{str(exc)[:60]}"
++                verdict = (False, True, f"infra_failed:{reason}")
++                failed_indices.add(ep_idx)
++            finally:
++                self._inflight[ep_idx] -= 1
++        return verdict
+ 
+     async def aclose(self) -> None:
+         await self._client.aclose()
+@@ -1159,15 +1295,40 @@ class LeanKiminaEnvironment(EnvironmentInterface):
              fm[f"lean/penalty/{pname}_rate"] = 1.0 if w > 0.0 else 0.0
              fm[f"lean/penalty/{pname}_mean"] = float(w)
  
@@ -161,7 +289,7 @@ index a6cd86c2f..1784235df 100644
  
          self._total_graded += 1
          self._total_verified += int(outcome.verified)
-@@ -1239,6 +1360,31 @@ class LeanKiminaEnvironment(EnvironmentInterface):
+@@ -1239,6 +1400,31 @@ class LeanKiminaEnvironment(EnvironmentInterface):
                  lengths[verified].float().mean().item() if verified.any() else 0.0
              ),
          }

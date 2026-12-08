@@ -26,7 +26,7 @@
 
 ### Verifier Stack (Native Async `LeanKiminaEnvironment`, no NeMo-Gym)
 - **Toolchain & Libraries:** Lean `v4.36.0` + Mathlib `v4.36.0` + `repl` `v4.36.0` (`1b9fdf8`) + Kimina Lean Server `b3c6c3ec`
-- **Deployment:** In-job Kimina server on `KIMINA_NODE=last`, `64` warm REPLs staged in `/dev/shm` (`8.85 GiB`), `bubblewrap` confinement enabled, `KIMINA_MAX_REPL_USES=100`, `compilation_timeout=120s`, `max_retries=3`
+- **Deployment:** Multi-node in-job Kimina pool (`4` servers × `24` warm REPLs = `96` REPLs on 16n `cheap`, auto-capped to `3 × 24 = 72` on 12n `lite`), pinned to `off_head`-excluded non-head vLLM nodes via `KIMINA_EXCLUDE_TRAIN_NODES` (Patch `ray-sub/0003`) so CPU-offloaded Megatron trainers never share host RAM with Kimina; `numactl --interleave=0-3`, `/dev/shm` staging (`8.85 GiB`/server), `bubblewrap` confinement, `KIMINA_MAX_REPL_USES=100`, `compilation_timeout=120s`, `max_retries=3`, least-inflight load balancing with automatic failover across healthy endpoints
 - **Async Awaiting (Patch `0072`):** Native `calculate_rewards_async` awaits all concurrent Ray/Kimina futures directly on the asyncio event loop (eliminates the 32-thread `asyncio.to_thread` bottleneck)
 
 ### Training Dataset (`train_mixed.v436.jsonl` — `36,888` rows)

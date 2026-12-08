@@ -24,22 +24,45 @@ REPLS="${KIMINA_REPLS:-16}"
 RESTARTS="${KIMINA_RESTARTS:-3}"
 HEAD_LIMIT="${KIMINA_HEAD_LIMIT:-600}"
 MEMBIND="${KIMINA_MEMBIND-0-3}"
-# Where the server runs (KIMINA_NODE): "last" (default) the job's last node, through a job step that shares the node
-# with ray.sub's (srun --overlap; started once the Ray head is up, since ray.sub's steps take every CPU of a node);
-# "first" the job's first node, inside this script; or a node name. The first node also holds the driver (48 GiB at
-# 512 x 16 rollouts), the Ray head (raylet and GCS, 32 GiB) and four trainer or vLLM processes: in jobs 4094845 and
-# 4098648 (512 x 16, sync on 4 nodes) it ran out of host memory and a trainer process there was killed, while the
-# other nodes kept 130-154 GiB free.
-case "${KIMINA_NODE:-last}" in
-    first) SERVER_NODE="$(hostname -s)" ;;
-    last)  SERVER_NODE="$(scontrol show hostnames "${SLURM_JOB_NODELIST}" | tail -n 1)" ;;
-    *)     SERVER_NODE="${KIMINA_NODE}" ;;
-esac
-STEP=()
-if [[ "${SERVER_NODE}" != "$(hostname -s)" ]]; then
-    STEP=(srun --overlap --nodes=1 --ntasks=1 --nodelist="${SERVER_NODE}" --gres=none --cpu-bind=none
-          --kill-on-bad-exit=0 -p "${SLURM_JOB_PARTITION}" -A "${SLURM_JOB_ACCOUNT}")
+NUM_SERVERS="${KIMINA_SERVERS:-1}"
+HEAD_NODE="$(hostname -s)"
+mapfile -t ALL_NODES < <(scontrol show hostnames "${SLURM_JOB_NODELIST}")
+TOTAL_NODES="${#ALL_NODES[@]}"
+
+# Pick Kimina host node(s). In multi-server mode (KIMINA_SERVERS > 1), spread servers across
+# the last K non-head nodes and export KIMINA_EXCLUDE_TRAIN_NODES so ray.sub omits "off_head"
+# on those nodes, guaranteeing env.train_off_head: true places only vLLM (312-359 GiB free
+# host RAM) on them and never CPU-offloaded Megatron trainers.
+SERVER_NODES=()
+if (( NUM_SERVERS > 1 && TOTAL_NODES > 1 )); then
+    # Preserve at least KIMINA_MIN_TRAIN_NODES (default 8 for Chonk) off_head nodes + 1 head node.
+    min_train="${KIMINA_MIN_TRAIN_NODES:-8}"
+    max_k=$(( TOTAL_NODES - min_train - 1 ))
+    if (( max_k < 1 )); then max_k=1; fi
+    if (( NUM_SERVERS > max_k )); then NUM_SERVERS="${max_k}"; fi
+    start_idx=$(( TOTAL_NODES - NUM_SERVERS ))
+    for (( i = start_idx; i < TOTAL_NODES; i++ )); do
+        [[ "${ALL_NODES[i]}" != "${HEAD_NODE}" ]] && SERVER_NODES+=("${ALL_NODES[i]}")
+    done
+    (( ${#SERVER_NODES[@]} == 0 )) && SERVER_NODES=("${HEAD_NODE}")
+else
+    case "${KIMINA_NODE:-last}" in
+        first) SERVER_NODES=("${HEAD_NODE}") ;;
+        last)  SERVER_NODES=("${ALL_NODES[$(( TOTAL_NODES - 1 ))]}") ;;
+        *)     IFS=',' read -r -a SERVER_NODES <<< "${KIMINA_NODE}" ;;
+    esac
 fi
+
+# Exclude non-head Kimina nodes from Megatron's "off_head" pool whenever enough off_head nodes remain.
+exclude_nodes=()
+for n in "${SERVER_NODES[@]}"; do
+    [[ "${n}" != "${HEAD_NODE}" ]] && exclude_nodes+=("${n}")
+done
+if (( ${#exclude_nodes[@]} > 0 && TOTAL_NODES - 1 - ${#exclude_nodes[@]} >= ${KIMINA_MIN_TRAIN_NODES:-8} )); then
+    KIMINA_EXCLUDE_TRAIN_NODES="$(IFS=','; echo "${exclude_nodes[*]}")"
+    export KIMINA_EXCLUDE_TRAIN_NODES
+fi
+
 LOGS="$(dirname "${KIMINA_ENDPOINT_FILE}")/logs"
 # ray.sub's own log folder, where it writes STARTED_RAY_HEAD.
 if [[ -n "${SLURM_RESTART_COUNT:-}" ]]; then
@@ -51,37 +74,99 @@ TAG="${SLURM_JOB_ID}-r${SLURM_RESTART_COUNT:-0}"
 mkdir -p "${LOGS}"
 say() { echo "[kimina $(date '+%F %T')] $*"; }
 
-# numactl keeps the server's memory, and the Lean copy in /dev/shm it writes, on the CPU NUMA nodes.
+# numactl --interleave spreads REPL host RAM evenly across CPU NUMA nodes 0-3, off GPU HBM.
 membind=()
-if [[ -n "${MEMBIND}" ]] && command -v numactl > /dev/null && numactl --membind="${MEMBIND}" true 2> /dev/null; then
-    membind=(numactl --membind="${MEMBIND}")
+if [[ -n "${MEMBIND}" ]] && command -v numactl > /dev/null; then
+    if numactl --interleave="${MEMBIND}" true 2> /dev/null; then
+        membind=(numactl --interleave="${MEMBIND}")
+    elif numactl --membind="${MEMBIND}" true 2> /dev/null; then
+        membind=(numactl --membind="${MEMBIND}")
+    fi
 fi
 
-# The server, restarted while the job runs. PORT, MAX_REPLS, ... are server_job.sh's names; they are set for it
-# alone (ray.sub reads PORT as Ray's own port).
-serve() {
-    local n=0 rc
-    # A step of its own waits for ray.sub's steps (watch_head cancels the job if the head never comes up).
-    if (( ${#STEP[@]} )); then
+# One shared API key across all servers in this job (mode 600).
+SHARED_KEY="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
+mkdir -p "$(dirname "${KIMINA_ENDPOINT_FILE}")"
+rm -f "${KIMINA_ENDPOINT_FILE}" "${KIMINA_ENDPOINT_FILE}.key" "${KIMINA_ENDPOINT_FILE}".[0-9]*
+(umask 077 && : > "${KIMINA_ENDPOINT_FILE}.key" && chmod 600 "${KIMINA_ENDPOINT_FILE}.key")
+echo "${SHARED_KEY}" > "${KIMINA_ENDPOINT_FILE}.key"
+for idx in "${!SERVER_NODES[@]}"; do
+    ef="${KIMINA_ENDPOINT_FILE}.${idx}"
+    (umask 077 && : > "${ef}.key" && chmod 600 "${ef}.key")
+    echo "${SHARED_KEY}" > "${ef}.key"
+done
+
+say "topology: ${#SERVER_NODES[@]} server(s) on [${SERVER_NODES[*]}], ${REPLS} REPLs/server (total $(( ${#SERVER_NODES[@]} * REPLS ))); exclude_train=[${KIMINA_EXCLUDE_TRAIN_NODES:-none}]"
+
+# Each server instance runs its own restart loop on its assigned vLLM node.
+serve_one() {
+    local idx=$1 node=$2 ef="${KIMINA_ENDPOINT_FILE}.$1" n=0 rc
+    local step=()
+    if [[ "${node}" != "${HEAD_NODE}" ]]; then
+        step=(srun --overlap --nodes=1 --ntasks=1 --nodelist="${node}" --gres=none --cpu-bind=none
+              --kill-on-bad-exit=0 -p "${SLURM_JOB_PARTITION}" -A "${SLURM_JOB_ACCOUNT}")
         until [[ -f "${RAY_LOGS}/STARTED_RAY_HEAD" ]]; do sleep 10; done
     fi
     while true; do
-        say "server start ${n} on ${SERVER_NODE}:${KIMINA_PORT:-1120}, ${REPLS} REPLs, log ${LOGS}/${TAG}-kimina-${n}.out"
-        env LEAN_KIMINA_DIR="${KIMINA_DIR}" ROOT="${KIMINA_RL_INFRA}" ENDPOINT_FILE="${KIMINA_ENDPOINT_FILE}" \
+        # Restore per-server key file before every start (server_job.sh deletes it early on line 25).
+        (umask 077 && : > "${ef}.key" && chmod 600 "${ef}.key")
+        echo "${SHARED_KEY}" > "${ef}.key"
+        say "server[${idx}] start ${n} on ${node}:${KIMINA_PORT:-1120}, ${REPLS} REPLs, log ${LOGS}/${TAG}-kimina-${idx}-${n}.out"
+        env LEAN_KIMINA_DIR="${KIMINA_DIR}" ROOT="${KIMINA_RL_INFRA}" ENDPOINT_FILE="${ef}" \
             MAX_REPLS="${REPLS}" PORT="${KIMINA_PORT:-1120}" HEADER_ROWS="${KIMINA_HEADER_ROWS}" KEEP_KEY=1 \
-            SERVER_LOG="${LOGS}/${TAG}-server-${n}.log" \
-            ${STEP[@]+"${STEP[@]}"} ${membind[@]+"${membind[@]}"} nice -n "${KIMINA_NICE:-5}" bash "${KIMINA_DIR}/server_job.sh" \
-            > "${LOGS}/${TAG}-kimina-${n}.out" 2>&1 &
+            SERVER_LOG="${LOGS}/${TAG}-server-${idx}-${n}.log" \
+            ${step[@]+"${step[@]}"} ${membind[@]+"${membind[@]}"} nice -n "${KIMINA_NICE:-5}" bash "${KIMINA_DIR}/server_job.sh" \
+            > "${LOGS}/${TAG}-kimina-${idx}-${n}.out" 2>&1 &
         wait $!; rc=$?
         n=$((n + 1))
         if (( n > RESTARTS )); then
-            say "the server ended (exit ${rc}) and no restart is left: cancelling job ${SLURM_JOB_ID}, it has no verifier"
-            scancel "${SLURM_JOB_ID}"
+            say "server[${idx}] on ${node} ended (exit ${rc}) and no restart is left"
             return "${rc}"
         fi
-        say "the server ended (exit ${rc}); restart ${n} of ${RESTARTS} in 10 s"
+        say "server[${idx}] on ${node} ended (exit ${rc}); restart ${n} of ${RESTARTS} in 10 s"
         sleep 10
     done
+}
+
+# Publish comma-separated URLs to KIMINA_ENDPOINT_FILE once all K servers pass controls.
+publish_endpoints() {
+    local k="${#SERVER_NODES[@]}" urls=() i ef
+    while true; do
+        urls=()
+        for (( i = 0; i < k; i++ )); do
+            ef="${KIMINA_ENDPOINT_FILE}.${i}"
+            [[ -s "${ef}" ]] && urls+=("$(< "${ef}")")
+        done
+        if (( ${#urls[@]} == k )); then
+            local joined
+            joined="$(IFS=','; echo "${urls[*]}")"
+            printf '%s\n' "${joined}" > "${KIMINA_ENDPOINT_FILE}.part"
+            mv -f "${KIMINA_ENDPOINT_FILE}.part" "${KIMINA_ENDPOINT_FILE}"
+            say "all ${k} Kimina server(s) ready: ${joined}"
+            return 0
+        fi
+        sleep 3
+    done
+}
+
+# Supervise all server loops; only cancel the job if ALL servers die permanently.
+serve() {
+    local pids=() idx failed=0
+    publish_endpoints &
+    local pub_pid=$!
+    for idx in "${!SERVER_NODES[@]}"; do
+        serve_one "${idx}" "${SERVER_NODES[idx]}" &
+        pids+=($!)
+    done
+    for pid in "${pids[@]}"; do
+        wait "${pid}" || failed=$((failed + 1))
+    done
+    kill "${pub_pid}" 2>/dev/null || true
+    if (( failed >= ${#SERVER_NODES[@]} )); then
+        say "all ${#SERVER_NODES[@]} Kimina server(s) exhausted restarts: cancelling job ${SLURM_JOB_ID}"
+        scancel "${SLURM_JOB_ID}"
+        return 1
+    fi
 }
 
 # The Ray head check.

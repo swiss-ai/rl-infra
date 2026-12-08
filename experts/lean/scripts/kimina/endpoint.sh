@@ -29,7 +29,13 @@ t0=${SECONDS}
 while true; do
     if [[ -s "${F}" && -s "${F}.key" ]]; then
         url="$(< "${F}")"
-        alive "${url}" && break
+        IFS=',' read -r -a urls <<< "${url}"
+        all_up=1
+        [[ ${#urls[@]} -gt 0 ]] || all_up=0
+        for u in "${urls[@]}"; do
+            [[ -n "${u}" ]] && alive "${u}" || { all_up=0; break; }
+        done
+        (( all_up == 1 )) && break
     fi
     if (( SECONDS - t0 >= LIMIT )); then
         echo "kimina-endpoint: no live Kimina server behind ${F} after ${LIMIT} s" >&2

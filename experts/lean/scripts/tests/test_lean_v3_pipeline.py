@@ -1314,3 +1314,115 @@ def test_tier1_patch0073_wandb_wired_diversity_and_val_pass2():
     sync_div_pos = grpo_src.find("diversity_monitor.process_batch(")
     sync_log_pos = grpo_src.find('logger.log_metrics(metrics, total_steps + 1, prefix="train")')
     assert 0 < sync_div_pos < sync_log_pos
+
+
+def test_kimina_multi_endpoint_load_balancing_and_failover(monkeypatch):
+    env = _import_lean_env()
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_delay):
+        await real_sleep(0)
+
+    monkeypatch.setattr(env.asyncio, "sleep", fast_sleep)
+
+    # 1. URL parsing strips trailing slashes and stray Hydra quotes
+    raw_pool = "'http://n1:1120/, http://n2:1120, http://n3:1120/, http://n4:1120'"
+    c = env.KiminaLean4Client(raw_pool, "secret", max_inflight=96, max_retries=3)
+    assert c.urls == [
+        "http://n1:1120",
+        "http://n2:1120",
+        "http://n3:1120",
+        "http://n4:1120",
+    ]
+    assert len(c._sems) == 4
+    asyncio.run(c.aclose())
+
+    # 2. Concurrent requests spread evenly across all 4 endpoints
+    hits_by_host: dict[str, int] = {}
+
+    async def balanced_run():
+        client = env.KiminaLean4Client(
+            "http://n1:1120,http://n2:1120,http://n3:1120,http://n4:1120",
+            "tok",
+            max_inflight=8,
+            max_retries=3,
+        )
+        await client.aclose()
+
+        def handle_ok(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            hits_by_host[host] = hits_by_host.get(host, 0) + 1
+            return httpx.Response(200, json={"results": [{"response": {"env": 1}}]})
+
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle_ok))
+        try:
+            res = await asyncio.gather(
+                *(client.check(f"example : {i} = {i} := rfl", str(i)) for i in range(8))
+            )
+            return res
+        finally:
+            await client.aclose()
+
+    results = asyncio.run(balanced_run())
+    assert all(r == (True, False, "completed") for r in results)
+    assert hits_by_host == {"n1": 2, "n2": 2, "n3": 2, "n4": 2}
+
+    # 3. Failover: n1 returns 503, n2 times out -> fails over to healthy n3 on attempt 3
+    visited: list[str] = []
+
+    async def failover_run():
+        client = env.KiminaLean4Client(
+            "http://n1:1120,http://n2:1120,http://n3:1120",
+            "tok",
+            max_inflight=6,
+            max_retries=3,
+        )
+        await client.aclose()
+
+        def handle_failover(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            visited.append(host)
+            if host == "n1":
+                return httpx.Response(503)
+            if host == "n2":
+                raise httpx.ConnectTimeout("down", request=request)
+            return httpx.Response(200, json={"results": [{"response": {"env": 1}}]})
+
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle_failover))
+        try:
+            return await client.check("example : True := trivial")
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(failover_run()) == (True, False, "completed")
+    assert visited == ["n1", "n2", "n3"]
+
+
+def test_multikimina_ray_sub_and_shell_scripts():
+    import subprocess
+
+    patch_file = (
+        REPO_ROOT
+        / "backends"
+        / "nemo-rl"
+        / "patches"
+        / "ray-sub"
+        / "0003-ray.sub-KIMINA_EXCLUDE_TRAIN_NODES-omits-off_head.patch"
+    )
+    assert patch_file.is_file()
+    patch_txt = patch_file.read_text()
+    assert "KIMINA_EXCLUDE_TRAIN_NODES" in patch_txt
+    assert '"off_head"' in patch_txt
+
+    kimina_dir = REPO_ROOT / "experts" / "lean" / "scripts" / "kimina"
+    for script in ("in_job.sbatch", "endpoint.sh", "run_native_v436.sh"):
+        p = kimina_dir / script
+        res = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
+        assert res.returncode == 0, f"{script} syntax error: {res.stderr}"
+
+    launcher = (kimina_dir / "run_native_v436.sh").read_text()
+    assert "KIMINA_SERVERS:-4" in launcher
+    assert "KIMINA_REPLS:-24" in launcher
+    # Hydra-safe quoting around $(... endpoint.sh url) so commas never trigger ChoiceSweep
+    assert """kimina_url=\\"'\\$(""" in launcher
+
