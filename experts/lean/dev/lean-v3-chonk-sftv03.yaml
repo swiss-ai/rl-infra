@@ -1,0 +1,2 @@
+# Stage 1 (75-step resumable) Lean v3 training run on Chonk SFT v0.3 (inherits experts/lean/base.yaml).
+defaults: ../base.yaml

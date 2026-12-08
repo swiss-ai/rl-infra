@@ -1,0 +1,44 @@
+# Named sizes of recipes/chonk-sftv03.yaml (Chonk SFT v0.3), mirroring recipes/sizes/chonk-sftv02.yaml.
+budget:
+  nodes: {trainer: 4, inference: 2}
+  max_context: 65536
+  config:
+    context_parallel: {memory_fraction: null}
+    policy:
+      megatron_cfg:
+        pipeline_model_parallel_size: 4
+        expert_model_parallel_size: 4
+        num_layers_in_first_pipeline_stage: 12
+        num_layers_in_last_pipeline_stage: 10
+        optimizer:
+          overlap_cpu_optimizer_d2h_h2d: false
+          cpu_optimizer_state_dir: ${checkpointing.checkpoint_dir}/scratch-adam-live
+        env_vars:
+          SCRATCH_ADAM_MASTER: "1"
+  long_context:
+    above: 32768
+    config:
+      context_parallel: {tokens_per_gpu: 16384}
+      policy:
+        megatron_cfg:
+          num_layers_in_first_pipeline_stage: 12
+          num_layers_in_last_pipeline_stage: 8
+
+budget-sync:
+  base: budget
+  nodes: {trainer: 4, inference: 0}
+  config:
+    grpo:
+      async_grpo:
+        enabled: false
+    policy:
+      generation:
+        colocated:
+          enabled: true
+          resources:
+            num_nodes: null
+            gpus_per_node: null
+        vllm_cfg:
+          gpu_memory_utilization: 0.65
+          env_vars:
+            NRL_VLLM_SLEEP_LEVEL: "2"

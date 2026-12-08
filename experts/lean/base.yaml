@@ -1,8 +1,165 @@
-# Lean (formal proofs) expert, its official run. Not written yet: this expert's runs so far are task files in archive/
-# (older layout: recipe in `defaults`, launch settings on the command line). Until this file is written, it takes
-# lean-sft.yaml (Lean 4 proving with Gym math_formal_lean) through `defaults`, so `bash run.sh lean` runs that run
-# (run.sh submits it only when its dataset files exist).  To make it the expert's base (as experts/stem/base.yaml):
-# move the datasets, environments and validation of the run that becomes official here, name its recipe with
-# `recipe:`, set `context:`, `size:`, `job_time:` and its steps, and drop the defaults line. Variants go to dev/,
-# finished runs to archive/, data builders to scripts/.
-defaults: archive/lean-sft.yaml
+# Lean 4 Formal Theorem Proving Expert (v3 — native async LeanKiminaEnvironment, Lean v4.36.0 + Mathlib v4.36.0).
+#
+# Starting checkpoint: Apertus 2 Chonk SFT v0.3 (recipes/chonk-sftv03.yaml, 108.27B/8.43B MoE, 31 KDA + 11 GQA).
+# Training data:  ${oc.env:SCRATCH}/lean-v436/data/train_mixed.v436.jsonl  (36,888 rows, v4.36.0-verified + miniF2F-decontaminated)
+# Validation:     ${oc.env:SCRATCH}/lean-v436/data/minif2f-corrected-x2.v436.jsonl (972 rows = 486 unique x 2, v4.36.0)
+# Launch (with Kimina Lean Server on KIMINA_NODE=last inside the training job):
+#   DRY_RUN=1 bash experts/lean/scripts/kimina/run_native_v436.sh experts/lean/base.yaml
+#   bash experts/lean/scripts/kimina/run_native_v436.sh experts/lean/base.yaml
+recipe: recipes/chonk-sftv03.yaml
+size: lite
+context: 32768
+job_time: "2-00:00:00"
+
+frames:
+  default: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+
+grpo:
+  num_prompts_per_step: 512
+  num_generations_per_prompt: 8
+  max_num_steps: 75
+  max_num_epochs: 2
+  max_rollout_turns: 1
+
+  # True rollout-level Batch-Std GRPO (Patch 0073): A_i = (r_i - mu_g) / (sigma_batch + eps),
+  # sigma_batch computed across ALL valid_mask rollouts before skip_zero_advantage_groups,
+  # plus Dormant 0/8 L1 token-gradient-share circuit breaker (c = 0.20).
+  normalize_rewards: "batch"
+  use_leave_one_out_baseline: false
+  skip_zero_advantage_groups: true
+  adv_estimator:
+    name: grpo
+    normalize_rewards: ${grpo.normalize_rewards}
+    zero_verified_circuit_breaker_cap: 0.20
+
+  # Selective overlong loss-masking lives inside LeanKiminaEnvironment (Patch 0074 + Patch 0073),
+  # so keep global blind overlong_filtering and reward_shaping disabled to preserve penalties on
+  # looping / gibberish / escape-hatch 32K cut-offs.
+  overlong_filtering: false
+  use_dynamic_sampling: false
+  seq_logprob_error_threshold: 1.5
+  reward_shaping:
+    enabled: false
+
+  async_grpo:
+    enabled: true
+    max_trajectory_age_steps: 2
+    in_flight_weight_updates: true
+
+  # Validation: corrected miniF2F x2 (972 rows = 244 valid x 2 + 242 test x 2 on Lean v4.36.0;
+  # includes the 2 test rows restored with set_option maxRecDepth for exact grpo200 denominator parity)
+  # at steps 0, 15, 30, 45, 60, 75.
+  val_at_start: true
+  val_at_end: true
+  val_period: 15
+  val_batch_size: 972
+  max_val_samples: 972
+  val_num_generations_per_prompt: 1
+
+loss_fn:
+  token_level_loss: true
+  reference_policy_kl_penalty: 0
+  force_on_policy_ratio: true
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.28
+  ratio_clip_c: 3.0
+  use_importance_sampling_correction: true
+  # Gate #3 compares "tis" ([0, 2.0]) vs "icepop" (ratio_min: 0.5, ratio: 2.0) before Stage 1 launch.
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2.0
+  sequence_level_importance_ratios: false
+  use_cispo: false
+  positive_example_nll_weight: 0.0
+
+policy:
+  # 512 x 8 = 4,096 rollouts => exactly 1 on-policy optimizer step per GRPO step.
+  train_global_batch_size: 4096
+  megatron_cfg:
+    freeze_moe_router: true
+    moe_router_bias_update_rate: 0.0
+    optimizer:
+      lr: 1.0e-5
+      min_lr: 1.0e-6
+      adam_eps: 1.0e-14
+      adam_beta1: 0.9
+      adam_beta2: 0.999
+      weight_decay: 0.01
+      clip_grad: 1.0
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+    scheduler:
+      # Resumable Stage 1 (75 steps of a 200-step cosine schedule) with 8-step linear warmup.
+      lr_decay_style: cosine
+      lr_decay_iters: 200
+      lr_warmup_iters: 8
+      lr_warmup_init: 0.0
+  generation:
+    temperature: 1.0
+    top_p: 1.0
+    top_k: null
+    val_temperature: 1.0
+    val_top_p: 1.0
+    thinking_token_budget: null
+    output_format: apertus2
+    stop_token_ids: [12]
+    stop_strings: null
+    vllm_kwargs:
+      enable_chunked_prefill: true
+
+checkpointing:
+  enabled: true
+  save_period: 15
+  save_before_validation: true
+  save_optimizer: true
+  keep_top_k: null
+  ft_save_period: 1
+  ft_keep_latest_k: 1
+  load_replay_buffer: false
+
+data:
+  _override_: true
+  max_input_seq_length: 4096
+  drop_long_prompts: true
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: false
+  train:
+    dataset_name: ResponseDataset
+    data_path: ${oc.env:SCRATCH}/lean-v436/data/train_mixed.v436.jsonl
+    env_name: lean_kimina
+  validation:
+    dataset_name: ResponseDataset
+    data_path: ${oc.env:SCRATCH}/lean-v436/data/minif2f-corrected-x2.v436.jsonl
+    env_name: lean_kimina
+  default:
+    prompt_file: null
+    system_prompt_file: ${frames.default}
+    processor: apertus2_math_data_processor
+    env_name: lean_kimina
+
+env:
+  train_off_head: true
+  should_log_nemo_gym_responses: false
+  train_dump_text_only: true
+  lean_kimina:
+    # kimina_url, kimina_api_key, and kimina_max_inflight are injected at launch by run_native_v436.sh.
+    kimina_url: ???
+    kimina_api_key: ""
+    kimina_max_inflight: 64
+    compilation_timeout: 120.0
+    max_retries: 3
+    construction_weight: 0.10
+    no_termination_weight: 0.15
+    gibberish_weight: 0.50
+    gibberish_min_chars: 30
+    doom_loop_unverified_weight: 0.25
+    doom_loop_verified_weight: 0.10
+    max_trailing_whitespace_chars: 32
+    selective_overlong_masking: true
+    log_every: 512
+
+logger:
+  tensorboard_enabled: true
+  wandb:
+    id: ${logger.wandb.name}
+    resume: allow

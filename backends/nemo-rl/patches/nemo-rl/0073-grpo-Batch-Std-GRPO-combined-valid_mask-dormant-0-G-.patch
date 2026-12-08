@@ -1,0 +1,676 @@
+From cdebed3a7e75b74d82c6d0dc156943067adfd075 Mon Sep 17 00:00:00 2001
+From: Lean RL v3 <lean-rl@swiss-ai.org>
+Date: Tue, 8 Dec 2026 00:45:45 +0100
+Subject: [PATCH 73/74] grpo: Batch-Std GRPO, combined valid_mask, dormant 0/G
+ circuit breaker and gate diagnostics
+
+---
+ nemo_rl/algorithms/advantage_estimator.py     | 186 ++++++++++++++++--
+ .../async_utils/trajectory_collector.py       |   5 +
+ nemo_rl/algorithms/grpo.py                    | 112 ++++++++---
+ nemo_rl/algorithms/grpo_sync.py               |   2 +
+ nemo_rl/algorithms/loss/loss_functions.py     |  73 +++++++
+ nemo_rl/experience/rollouts.py                |   9 +-
+ .../models/generation/vllm/vllm_backend.py    |  32 +++
+ .../policy/workers/megatron_policy_worker.py  |  22 +++
+ 8 files changed, 399 insertions(+), 42 deletions(-)
+
+diff --git a/nemo_rl/algorithms/advantage_estimator.py b/nemo_rl/algorithms/advantage_estimator.py
+index 49e124d13..85f65944c 100644
+--- a/nemo_rl/algorithms/advantage_estimator.py
++++ b/nemo_rl/algorithms/advantage_estimator.py
+@@ -53,9 +53,14 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
+     """Configuration for advantage estimator (GRPO, GDPO, OPD, or Reinforce++)."""
+ 
+     name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
+-    # GRPO specific
+-    normalize_rewards: bool = True
++    # GRPO specific: True = per-group std, False = Dr. GRPO (no std),
++    # "batch" = rollout-level batch std across all valid rollouts (no second mean subtraction).
++    normalize_rewards: bool | Literal["batch"] = True
+     use_leave_one_out_baseline: bool = True
++    # Optional dormant 0/G token-gradient-share circuit breaker (e.g. 0.20):
++    # soft-scales 0/G penalty-only group advantages ONLY when their L1 token-gradient
++    # share exceeds this cap; None disables it (default for all other experts).
++    zero_verified_circuit_breaker_cap: float | None = None
+     # GDPO specific: optional per-component weights w_n for the aggregation.
+     reward_weights: list[float] | None = None
+     # Reinforce++ specific
+@@ -87,6 +92,10 @@ class GRPOAdvantageEstimator:
+     ):
+         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
+         self.normalize_rewards = estimator_config.normalize_rewards
++        self.zero_verified_circuit_breaker_cap = (
++            estimator_config.zero_verified_circuit_breaker_cap
++        )
++        self.last_metrics: dict[str, float] = {}
+ 
+     def compute_advantage(self, prompt_ids, rewards, mask, valid_mask=None, **kwargs):
+         """Compute GRPO advantages.
+@@ -96,17 +105,24 @@ class GRPOAdvantageEstimator:
+                 rollout groups; GRPO callers supply explicit ids with k=1.
+             rewards: Tensor of shape [batch_size] containing reward for each sample.
+             mask: Response token mask of shape [batch_size, seq_len], 1 for valid response tokens, 0 for padding.
+-                  Used only for expanding advantages to token-level shape.
++                  Used for expanding advantages to token-level shape and token-gradient-share accounting.
+             valid_mask: Optional tensor of shape [batch_size], 1.0 for samples whose
+-                  reward should participate in the per-prompt baseline/std. Token-capture
+-                  placeholder rows carry 0.0 (their sample_mask already excludes them
+-                  from the loss; excluding them here keeps siblings' baselines unbiased).
++                  reward should participate in the per-prompt baseline/std. Masked
++                  rows (sequence logprob error, verifier error, or selective overlong
++                  masking) carry 0.0 so they stay out of siblings' baselines and batch std.
+                   None keeps the legacy all-valid behavior.
+-            **kwargs: Additional arguments (unused).
++            **kwargs: Optional ``repeated_batch`` (used for ``lean_verified`` telemetry
++                  and the dormant 0/G token-gradient-share circuit breaker).
+ 
+         Returns:
+             Advantages tensor of shape [batch_size, seq_len].
+         """
++        valid = (
++            torch.ones_like(rewards, dtype=torch.float32)
++            if valid_mask is None
++            else valid_mask.float()
++        )
++        valid_bool = valid > 0.5
+         (
+             baseline,
+             std,
+@@ -114,20 +130,156 @@ class GRPOAdvantageEstimator:
+         ) = calculate_baseline_and_std_per_prompt(
+             prompt_ids,
+             rewards,
+-            torch.ones_like(rewards) if valid_mask is None else valid_mask.float(),
++            valid,
+             leave_one_out_baseline=self.use_leave_one_out_baseline,
+         )
+-        advantages = (rewards - baseline).unsqueeze(-1)
+-
+-        if self.normalize_rewards:
+-            # don't sharpen the ones with no variation
+-            epsilon = 1e-6
+-            normalize_mask = (std > 0) & ~is_trivial_distribution
+-            advantages[normalize_mask] = advantages[normalize_mask] / (
+-                std.unsqueeze(-1)[normalize_mask] + epsilon
++        adv_1d = torch.where(
++            valid_bool,
++            rewards.float() - baseline.float(),
++            torch.zeros_like(rewards, dtype=torch.float32),
++        )
++
++        epsilon = 1e-6
++        if self.normalize_rewards == "batch":
++            # Rollout-level Batch-Std GRPO: divide by std over ALL valid rollouts
++            # (including clean 0/G and G/G zeros, BEFORE skip_zero_advantage_groups),
++            # with NO second mean subtraction (preserves exact sum_g A_i = 0 and 0.0
++            # on clean all-fail / all-pass groups).
++            valid_adv = adv_1d[valid_bool]
++            if valid_adv.numel() > 1:
++                batch_std = valid_adv.std(unbiased=False)
++            else:
++                batch_std = torch.tensor(0.0, dtype=adv_1d.dtype, device=adv_1d.device)
++            if batch_std > 0:
++                adv_1d = adv_1d / (batch_std + epsilon)
++        elif self.normalize_rewards:
++            # Legacy per-group std normalization: don't sharpen groups with no variation.
++            normalize_mask = (std > 0) & ~is_trivial_distribution & valid_bool
++            adv_1d = adv_1d.clone()
++            adv_1d[normalize_mask] = adv_1d[normalize_mask] / (
++                std[normalize_mask] + epsilon
+             )
+ 
+-        return advantages.expand(mask.shape)
++        # Optional Lean gradient-balance telemetry + dormant 0/G token-gradient-share
++        # circuit breaker (active only when repeated_batch carries lean_verified or cap is set).
++        self.last_metrics = {}
++        repeated_batch = kwargs.get("repeated_batch")
++        has_verified = (
++            repeated_batch is not None
++            and isinstance(repeated_batch, dict)
++            and "lean_verified" in repeated_batch
++        ) or (
++            repeated_batch is not None
++            and hasattr(repeated_batch, "__contains__")
++            and "lean_verified" in repeated_batch
++        )
++        if has_verified or self.zero_verified_circuit_breaker_cap is not None:
++            if has_verified:
++                verified_raw = torch.as_tensor(
++                    repeated_batch["lean_verified"],
++                    dtype=torch.float32,
++                    device=adv_1d.device,
++                )
++                verified_bool = (verified_raw > 0.5) & valid_bool
++            else:
++                verified_bool = (rewards.float() > 0.0) & valid_bool
++
++            tok_lens = mask.sum(dim=-1).float().to(adv_1d.device)
++            tok_lens = torch.where(valid_bool, tok_lens, torch.zeros_like(tok_lens))
++
++            # Group membership via prompt_ids
++            pid_2d = prompt_ids.unsqueeze(-1) if prompt_ids.dim() == 1 else prompt_ids
++            _, group_idx = torch.unique(pid_2d, dim=0, return_inverse=True)
++            group_idx = group_idx.to(adv_1d.device)
++            num_groups = int(group_idx.max().item()) + 1 if group_idx.numel() > 0 else 0
++
++            if num_groups > 0:
++                group_verif_counts = torch.zeros(
++                    num_groups, dtype=torch.long, device=adv_1d.device
++                )
++                group_verif_counts.scatter_add_(0, group_idx, verified_bool.long())
++                group_valid_counts = torch.zeros(
++                    num_groups, dtype=torch.long, device=adv_1d.device
++                )
++                group_valid_counts.scatter_add_(0, group_idx, valid_bool.long())
++                group_has_nonzero_adv = torch.zeros(
++                    num_groups, dtype=torch.long, device=adv_1d.device
++                )
++                group_has_nonzero_adv.scatter_add_(
++                    0, group_idx, (adv_1d.abs() > 1e-8).long()
++                )
++
++                zero_verif_groups = (group_verif_counts == 0) & (group_valid_counts > 0)
++                zero_verif_pen_groups = zero_verif_groups & (group_has_nonzero_adv > 0)
++                row_in_zero_verif_pen = zero_verif_pen_groups[group_idx] & valid_bool
++
++                tok_grad_mass = tok_lens * adv_1d.abs()
++                total_mass = tok_grad_mass.sum().item()
++                zero_verif_mass = tok_grad_mass[row_in_zero_verif_pen].sum().item()
++                rho_pre = (zero_verif_mass / total_mass) if total_mass > 0.0 else 0.0
++
++                # Dormant 0/G token-gradient-share circuit breaker (Mechanism 3)
++                cb_scale = 1.0
++                cap = self.zero_verified_circuit_breaker_cap
++                if cap is not None:
++                    c = float(cap)
++                    if 0.0 < c < 1.0 and rho_pre > c:
++                        cb_scale = max(
++                            0.0, (c / (1.0 - c)) * ((1.0 - rho_pre) / rho_pre)
++                        )
++                        adv_1d = torch.where(
++                            row_in_zero_verif_pen, adv_1d * cb_scale, adv_1d
++                        )
++
++                # Post-breaker gradient-balance telemetry (Option 3b)
++                pos_mass = (tok_lens * adv_1d.clamp(min=0.0)).sum().item()
++                neg_mass = (tok_lens * (-adv_1d).clamp(min=0.0)).sum().item()
++                post_total_mass = (tok_lens * adv_1d.abs()).sum().item()
++                post_zero_mass = (
++                    (tok_lens * adv_1d.abs())[row_in_zero_verif_pen].sum().item()
++                )
++                rho_post = (
++                    (post_zero_mass / post_total_mass) if post_total_mass > 0.0 else 0.0
++                )
++
++                valid_groups = int((group_valid_counts > 0).sum().item())
++                denom_groups = max(valid_groups, 1)
++                self.last_metrics["lean/train_pass_at_8"] = 1.0 - (
++                    float(zero_verif_groups.sum().item()) / denom_groups
++                )
++                self.last_metrics["lean/zero_verified_penalty_group_fraction"] = (
++                    float(zero_verif_pen_groups.sum().item()) / denom_groups
++                )
++                self.last_metrics["lean/zero_verified_penalty_token_grad_share"] = (
++                    rho_pre
++                )
++                self.last_metrics[
++                    "lean/zero_verified_penalty_token_grad_share_post"
++                ] = rho_post
++                self.last_metrics["lean/zero_verified_circuit_breaker_scale"] = cb_scale
++                self.last_metrics["lean/pos_to_neg_token_grad_ratio"] = (
++                    pos_mass / max(neg_mass, 1e-8)
++                )
++                if self.normalize_rewards == "batch":
++                    valid_adv_post = adv_1d[valid_bool]
++                    self.last_metrics["lean/adv_batch_std"] = (
++                        float(valid_adv_post.std(unbiased=False).item())
++                        if valid_adv_post.numel() > 1
++                        else 0.0
++                    )
++                # Group pass-count histogram (0/G .. G/G)
++                max_g = int(group_valid_counts.max().item())
++                for k in range(max_g + 1):
++                    cnt_k = int(
++                        ((group_verif_counts == k) & (group_valid_counts > 0))
++                        .sum()
++                        .item()
++                    )
++                    self.last_metrics[f"lean/group_pass_hist/{k}_of_{max_g}"] = (
++                        float(cnt_k) / denom_groups
++                    )
++
++        return adv_1d.unsqueeze(-1).expand(mask.shape)
+ 
+ 
+ class GDPOAdvantageEstimator:
+diff --git a/nemo_rl/algorithms/async_utils/trajectory_collector.py b/nemo_rl/algorithms/async_utils/trajectory_collector.py
+index 27168a6fa..9567700c8 100644
+--- a/nemo_rl/algorithms/async_utils/trajectory_collector.py
++++ b/nemo_rl/algorithms/async_utils/trajectory_collector.py
+@@ -1750,10 +1750,15 @@ class AsyncTrajectoryCollector:
+         rollout_metrics["trajectory_duration_s"] = (
+             time.perf_counter() - collection_started_at
+         )
++        refits_crossed = max(
++            0, int(self.current_weight_version) - int(generation_weight_version)
++        )
++        rollout_metrics["refits_crossed"] = float(refits_crossed)
+         trajectory_group = {
+             "batch": final_batch_cpu,
+             "rollout_metrics": rollout_metrics,
+             "timestamp": time.time(),
++            "refits_crossed": refits_crossed,
+         }
+         group_task_index = rollout_result.task_index
+         if group_task_index is None:
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index fadc119e1..2d063624f 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -20,7 +20,7 @@ from collections.abc import Mapping
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from contextlib import nullcontext
+ from dataclasses import dataclass, fields
+-from typing import Any, Callable, Optional, TypeVar, cast
++from typing import Any, Callable, Literal, Optional, TypeVar, cast
+ 
+ import numpy as np
+ import ray
+@@ -327,7 +327,7 @@ class GRPOConfig(BaseModel, extra="allow"):
+     max_num_epochs: int = 1
+     max_num_steps: int = 1000000
+     max_rollout_turns: int = 1
+-    normalize_rewards: bool = True
++    normalize_rewards: bool | Literal["batch"] = True
+     # Clipping bounds for normalized advantages to prevent extreme values
+     # When set, advantages are clipped to [advantage_clip_low, advantage_clip_high] after normalization
+     # Default: null (no clipping)
+@@ -2470,29 +2470,53 @@ def _build_async_grpo_train_data(
+     return train_data
+ 
+ 
++def _combined_valid_mask(
++    sample_mask: torch.Tensor, repeated_batch: Any
++) -> torch.Tensor:
++    """Combine trainer sample_mask (seq logprob error / non-finite / loss_multiplier)
++    and environment mask_sample into a single float valid_mask for advantage baselines.
++    """
++    valid = sample_mask.float() > 0.5
++    if repeated_batch is not None and "mask_sample" in repeated_batch:
++        env_masked = torch.as_tensor(
++            repeated_batch["mask_sample"], dtype=torch.bool, device=valid.device
++        )
++        valid = valid & (~env_masked)
++    return valid.float()
++
++
+ def _rows_to_train(
+     rewards: torch.Tensor,
+     prompt_ids: torch.Tensor,
+     loss_tokens: torch.Tensor,
+     multiple: int,
++    valid_mask: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+-    """Rows of the prompt groups whose rewards differ, padded to a multiple of ``multiple``.
++    """Rows of the prompt groups whose valid rewards differ, padded to a multiple of ``multiple``.
+ 
+-    A group whose rewards are all equal has zero GRPO advantage, so its rows add
+-    nothing to the policy gradient. The padding takes rows of such groups, those
+-    with the fewest loss tokens first, so the count splits evenly into the
+-    optimizer steps and data-parallel ranks.
++    A group whose valid rewards are all equal has zero GRPO advantage, so its rows add
++    nothing to the policy gradient. Masked rows (mask_sample / sample_mask == 0) are
++    excluded from the min/max check so selective overlong loss-masking or verifier
++    errors never create phantom reward variance.
+     """
+     _, group = torch.unique(prompt_ids, dim=0, return_inverse=True)
+     num_groups = int(group.max().item()) + 1
+     r = rewards.float()
++    if valid_mask is not None:
++        valid_bool = valid_mask.float() > 0.5
++        r_min = torch.where(valid_bool, r, torch.full_like(r, float("inf")))
++        r_max = torch.where(valid_bool, r, torch.full_like(r, float("-inf")))
++    else:
++        valid_bool = torch.ones_like(r, dtype=torch.bool)
++        r_min = r
++        r_max = r
+     group_min = torch.full((num_groups,), float("inf")).scatter_reduce(
+-        0, group, r, reduce="amin"
++        0, group, r_min, reduce="amin"
+     )
+     group_max = torch.full((num_groups,), float("-inf")).scatter_reduce(
+-        0, group, r, reduce="amax"
++        0, group, r_max, reduce="amax"
+     )
+-    has_signal = group_max[group] > group_min[group]
++    has_signal = (group_max[group] > group_min[group]) & valid_bool
+     rows = torch.nonzero(has_signal).flatten()
+     padding = (-rows.numel()) % multiple if rows.numel() else multiple
+     if padding:
+@@ -3822,13 +3846,9 @@ def _grpo_train_impl(
+                     sample_mask = train_data["sample_mask"]
+                     mask = token_mask * sample_mask.unsqueeze(-1)
+ 
+-                    # Samples an environment could not grade (mask_sample) stay out of
+-                    # their siblings' baseline, as they are out of the loss.
+-                    valid_mask = None
+-                    if "mask_sample" in repeated_batch:
+-                        valid_mask = (
+-                            ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
+-                        ).float()
++                    # Combine sample_mask (seq_logprob_error / non-finite / loss_multiplier)
++                    # and env mask_sample so excluded rows stay out of baselines and batch std.
++                    valid_mask = _combined_valid_mask(sample_mask, repeated_batch)
+                     train_data["advantages"] = adv_estimator.compute_advantage(
+                         prompt_ids=prompt_ids_for_adv,
+                         rewards=rewards,
+@@ -5612,6 +5632,9 @@ def async_grpo_train(
+                             * policy.sharding_annotations.get_axis_size(
+                                 "data_parallel"
+                             ),
++                            valid_mask=_combined_valid_mask(
++                                train_data["sample_mask"], repeated_batch
++                            ),
+                         ).tolist()
+                         rollout_metrics["zero_advantage_rows_skipped"] = (
+                             train_data.size - len(train_rows)
+@@ -5734,13 +5757,9 @@ def async_grpo_train(
+                     sample_mask = train_data["sample_mask"]
+                     mask = token_mask * sample_mask.unsqueeze(-1)
+ 
+-                    # Samples an environment could not grade (mask_sample) stay out of
+-                    # their siblings' baseline, as they are out of the loss.
+-                    valid_mask = None
+-                    if "mask_sample" in repeated_batch:
+-                        valid_mask = (
+-                            ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
+-                        ).float()
++                    # Combine sample_mask (seq_logprob_error / non-finite / loss_multiplier)
++                    # and env mask_sample so excluded rows stay out of baselines and batch std.
++                    valid_mask = _combined_valid_mask(sample_mask, repeated_batch)
+                     train_data["advantages"] = adv_estimator.compute_advantage(
+                         prompt_ids=prompt_ids_for_adv,
+                         rewards=rewards,
+@@ -5764,6 +5783,51 @@ def async_grpo_train(
+                         and adv_estimator.last_metrics
+                     ):
+                         rollout_metrics.update(adv_estimator.last_metrics)
++                    # Gate #3 async staleness & refits_crossed summary metrics
++                    if trajectory_versions:
++                        ages = [
++                            max(0, int(step) - int(v)) for v in trajectory_versions
++                        ]
++                        rollout_metrics["async/avg_trajectory_age"] = sum(ages) / len(
++                            ages
++                        )
++                        rollout_metrics["async/frac_age_0"] = sum(
++                            1 for a in ages if a == 0
++                        ) / len(ages)
++                        rollout_metrics["async/frac_age_1"] = sum(
++                            1 for a in ages if a == 1
++                        ) / len(ages)
++                        rollout_metrics["async/frac_age_ge2"] = sum(
++                            1 for a in ages if a >= 2
++                        ) / len(ages)
++                    refits_list = [
++                        int(t["refits_crossed"])
++                        for t in trajectories
++                        if "refits_crossed" in t
++                    ]
++                    if refits_list:
++                        rollout_metrics["async/avg_refits_crossed"] = sum(
++                            refits_list
++                        ) / len(refits_list)
++                        rollout_metrics["async/frac_refits_0"] = sum(
++                            1 for r in refits_list if r == 0
++                        ) / len(refits_list)
++                        rollout_metrics["async/frac_refits_1"] = sum(
++                            1 for r in refits_list if r == 1
++                        ) / len(refits_list)
++                        rollout_metrics["async/frac_refits_ge2"] = sum(
++                            1 for r in refits_list if r >= 2
++                        ) / len(refits_list)
++                    if os.environ.get("GATE_AUDIT") == "1":
++                        print(
++                            f"[GATE4][GRPO] step={step + 1} "
++                            f"normalize_rewards={master_config.grpo.adv_estimator.normalize_rewards} "
++                            f"cb_cap={master_config.grpo.adv_estimator.zero_verified_circuit_breaker_cap} "
++                            f"valid_rows={int(valid_mask.sum().item())}/{int(valid_mask.numel())} "
++                            f"avg_age={rollout_metrics.get('async/avg_trajectory_age', -1):.3f} "
++                            f"avg_refits={rollout_metrics.get('async/avg_refits_crossed', -1):.3f}",
++                            flush=True,
++                        )
+                     del prompt_ids_for_adv
+ 
+                     # Log advantages stats
+diff --git a/nemo_rl/algorithms/grpo_sync.py b/nemo_rl/algorithms/grpo_sync.py
+index 39347e07e..d2ab71f6e 100644
+--- a/nemo_rl/algorithms/grpo_sync.py
++++ b/nemo_rl/algorithms/grpo_sync.py
+@@ -997,10 +997,12 @@ def grpo_train_sync(
+                     )
+                     for k in get_gdpo_reward_component_keys(driver_carry):
+                         adv_inputs[k] = driver_carry[k]
++                    valid_mask = sample_mask.float()
+                     advantages = adv_estimator.compute_advantage(
+                         prompt_ids=prompt_ids_for_adv,
+                         rewards=rewards,
+                         mask=mask,
++                        valid_mask=valid_mask,
+                         repeated_batch=adv_inputs,
+                         logprobs_policy=prev_logprobs,
+                         logprobs_reference=reference_policy_logprobs,
+diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
+index 95c1b429c..b45d4bf0a 100755
+--- a/nemo_rl/algorithms/loss/loss_functions.py
++++ b/nemo_rl/algorithms/loss/loss_functions.py
+@@ -12,7 +12,9 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import json
+ import math
++import os
+ import warnings
+ from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, TypeVar
+ 
+@@ -738,6 +740,76 @@ class ClippedPGLossFn(LossFunction):
+         # whose importance weight falls outside the truncation bounds. Each microbatch
+         # contributes its out-of-bounds count divided by the *global* valid token/seq
+         # count, so the np.sum aggregation in grpo.py recovers the correct global fraction.
++        # Extra Gate #3 IS-tail diagnostics (computed BEFORE clamping/masking,
++        # globally normalized by global_valid_toks so summing across microbatches
++        # recovers exact global fractions).
++        with torch.no_grad():
++            _raw_is_diag = actor_importance_weights_expanded.detach()
++            _is_tail_metrics = {
++                "is_oob_ratio_icepop_05_20": masked_mean(
++                    ((_raw_is_diag < 0.5) | (_raw_is_diag > 2.0)).float(),
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "is_ratio_gt2_frac": masked_mean(
++                    (_raw_is_diag > 2.0).float(),
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "is_ratio_lt05_frac": masked_mean(
++                    (_raw_is_diag < 0.5).float(),
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++            }
++            _gate3_dir = os.environ.get("NRL_GATE3_DIAG_DIR")
++            if _gate3_dir:
++                try:
++                    os.makedirs(_gate3_dir, exist_ok=True)
++                    _rank = (
++                        torch.distributed.get_rank()
++                        if torch.distributed.is_initialized()
++                        else 0
++                    )
++                    _log_diff = (
++                        curr_logprobs.detach() - finite_generation_logprobs.detach()
++                    )
++                    _lines = []
++                    for _b in range(mask.shape[0]):
++                        _m_b = mask[_b].bool()
++                        _n_tok = int(_m_b.sum().item())
++                        if _n_tok == 0:
++                            continue
++                        _is_b = _raw_is_diag[_b][_m_b].float()
++                        _ld_b = _log_diff[_b][_m_b].float()
++                        _kl_b = float((torch.exp(_ld_b) - _ld_b - 1.0).mean().item())
++                        _p99_b = float(torch.quantile(_is_b, 0.99).item())
++                        _oob_b = float(
++                            ((_is_b < 0.5) | (_is_b > 2.0)).float().mean().item()
++                        )
++                        _gt2_b = float((_is_b > 2.0).float().mean().item())
++                        _lt05_b = float((_is_b < 0.5).float().mean().item())
++                        _lines.append(
++                            json.dumps(
++                                {
++                                    "valid_toks": _n_tok,
++                                    "gen_kl_error": _kl_b,
++                                    "is_oob_05_20": _oob_b,
++                                    "is_gt2": _gt2_b,
++                                    "is_lt05": _lt05_b,
++                                    "is_p99": _p99_b,
++                                }
++                            )
++                        )
++                    if _lines:
++                        with open(
++                            os.path.join(_gate3_dir, f"rank_{_rank}.jsonl"),
++                            "a",
++                            encoding="utf-8",
++                        ) as _f:
++                            _f.write("\n".join(_lines) + "\n")
++                except Exception:
++                    pass
+         if self.truncated_importance_sampling_ratio is not None:
+             if self.truncated_importance_sampling_type == "tis":
+                 tis_min = self.truncated_importance_sampling_ratio_min
+@@ -939,6 +1011,7 @@ class ClippedPGLossFn(LossFunction):
+                 "num_valid_samples": sample_mask.sum().item(),
+                 "approx_entropy": seq_entropy_approx.item(),
+                 **_is_filter_metrics,
++                **_is_tail_metrics,
+                 "positive_nll_loss": nll_loss.item(),
+             },
+         )
+diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
+index 1c68bc287..6fdc2b675 100644
+--- a/nemo_rl/experience/rollouts.py
++++ b/nemo_rl/experience/rollouts.py
+@@ -1461,6 +1461,7 @@ async def run_sample_multi_turn_rollout(
+     terminated = False
+     truncated = False
+     mask_sample = False  # set by an environment that could not grade the sample
++    lean_verified: float | None = None
+     max_turns_reached = False
+     frame_metrics: dict[str, float] | None = None  # set by format-aware environments
+ 
+@@ -1553,8 +1554,10 @@ async def run_sample_multi_turn_rollout(
+         if env_output.metadata[0] is not None:
+             frame_metrics = env_output.metadata[0].get("frame_metrics")
+             # An environment marks a sample it could not grade (llm_judge: a failed judge
+-            # call) for zero weight; GRPO's mask_sample filter drops it from the loss.
++            # call; lean_kimina: infrastructure error or selective overlong mask) for zero weight.
+             mask_sample = mask_sample or bool(env_output.metadata[0].get("mask_sample"))
++            if "lean_verified" in env_output.metadata[0]:
++                lean_verified = float(env_output.metadata[0]["lean_verified"])
+         # Check termination
+         terminated = env_output.terminateds[0].item()
+         env_obs_content = env_output.observations[0]["content"]
+@@ -1607,6 +1610,10 @@ async def run_sample_multi_turn_rollout(
+         "idx": sample_idx,
+         "mask_sample": mask_sample,
+     }
++    if lean_verified is not None:
++        final_sample_state["lean_verified"] = torch.tensor(
++            lean_verified, dtype=torch.float32
++        )
+     if multi_reward_seen:
+         for name, acc in reward_acc_dict.items():
+             final_sample_state[name] = torch.tensor(acc)
+diff --git a/nemo_rl/models/generation/vllm/vllm_backend.py b/nemo_rl/models/generation/vllm/vllm_backend.py
+index d42f71129..338511cef 100644
+--- a/nemo_rl/models/generation/vllm/vllm_backend.py
++++ b/nemo_rl/models/generation/vllm/vllm_backend.py
+@@ -478,6 +478,38 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+         )
+ 
+         gpu_id = resolve_visible_gpu_id(torch.cuda.current_device())
++        if (
++            os.environ.get("GATE_AUDIT") == "1"
++            and not getattr(self, "_gate2_audited", False)
++            and getattr(self, "rank", 0) == 0
++        ):
++            self._gate2_audited = True
++            try:
++                model = getattr(self.model_runner, "model", None)
++                if model is not None:
++                    fp8_mods, non_fp8_mods = [], []
++                    lm_head_dtypes = []
++                    for name, param in model.named_parameters():
++                        dt = str(param.dtype)
++                        if "float8" in dt:
++                            fp8_mods.append(name)
++                        else:
++                            non_fp8_mods.append((name, dt))
++                        if "lm_head" in name or "output_layer" in name:
++                            lm_head_dtypes.append((name, dt))
++                    kda_fp8 = [n for n in fp8_mods if "kda" in n.lower() or "linear_attn" in n.lower()]
++                    attn_fp8 = [n for n in fp8_mods if "self_attn" in n]
++                    router_fp8 = [n for n in fp8_mods if "gate" in n.lower() or "qb_beta" in n.lower()]
++                    lm_head_fp8 = [n for n in fp8_mods if "lm_head" in n]
++                    print(
++                        f"[GATE2][vLLM] fp8_params={len(fp8_mods)} non_fp8_params={len(non_fp8_mods)} "
++                        f"kda_fp8={len(kda_fp8)} self_attn_fp8={len(attn_fp8)} "
++                        f"router_fp8={len(router_fp8)} lm_head_fp8={len(lm_head_fp8)} "
++                        f"lm_head_dtypes={lm_head_dtypes}",
++                        flush=True,
++                    )
++            except Exception as _exc:
++                print(f"[GATE2][vLLM] audit error: {_exc}", flush=True)
+         if gpu_id is None:
+             return False
+         return bind_to_gpu_numa(gpu_id)
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 6170a4994..05a404fd1 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -755,6 +755,28 @@ class MegatronPolicyWorkerImpl(
+         log_gpu_memory_diagnostics(
+             label="after_model_setup", worker_type="MegatronPolicyWorker"
+         )
++        if os.environ.get("GATE_AUDIT") == "1":
++            try:
++                _lm_head = [
++                    (n, str(p.dtype))
++                    for n, p in self.model.named_parameters()
++                    if "output_layer" in n or "lm_head" in n
++                ]
++                if _lm_head or self.rank == 0:
++                    opt_cfg = self.megatron_cfg.get("optimizer", {})
++                    sched_cfg = self.megatron_cfg.get("scheduler", {})
++                    print(
++                        f"[GATE2/4][Megatron rank={self.rank}] lm_head={_lm_head} "
++                        f"defer_fp32_logits={self.megatron_cfg.get('defer_fp32_logits')} "
++                        f"fp32_lm_head={self.megatron_cfg.get('fp32_lm_head')} "
++                        f"lr={opt_cfg.get('lr')} min_lr={opt_cfg.get('min_lr')} "
++                        f"warmup={sched_cfg.get('lr_warmup_iters')} "
++                        f"decay_iters={sched_cfg.get('lr_decay_iters')} "
++                        f"eps={opt_cfg.get('adam_eps')} beta2={opt_cfg.get('adam_beta2')}",
++                        flush=True,
++                    )
++            except Exception as _exc:
++                print(f"[GATE2/4][Megatron rank={self.rank}] audit error: {_exc}", flush=True)
+ 
+         # Set the param sync function for the model if needed
+         if param_sync_func is not None:
+-- 
+2.37.1 (Apple Git-137.1)
+

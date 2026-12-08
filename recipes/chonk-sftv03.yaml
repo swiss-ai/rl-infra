@@ -1,0 +1,138 @@
+# Chonk SFT v0.3 (chonk-lc-131k-v0.3, iteration 17,903) trained with async GRPO: identical Chonk 108B/8.4B MoE
+# architecture (31 KDA + 11 GQA layers, 256 routed experts top-8) as recipes/chonk-sftv02.yaml, with 131K context
+# (max_position_embeddings: 131072) and the SFT v0.3 HF export.
+defaults: /opt/nemo-rl/examples/configs/grpo_math_1B.yaml
+# Base node layout, the "cheap" tier (run.sh derives lite=8+4, expensive=16+16, ultra=16+32).
+nodes: {trainer: 8, inference: 8}
+# Context parallelism from the run's `context:` (run.sh): 32K -> CP 4 (tokens_per_gpu: 8192, memory_fraction: 0.74).
+context_parallel: {tokens_per_gpu: 8192, memory_fraction: 0.74}
+
+# ======================================================================== model: checkpoint and message format
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903
+
+policy:
+  tokenizer:
+    chat_template: null
+
+  # ====================================================================== trainer: Megatron (DTensor trainer off)
+  train_global_batch_size: 8192
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  logprob_chunk_size: 512
+  sequence_packing:
+    enabled: true
+  optimizer: null
+  scheduler: null
+  dtensor_cfg:
+    enabled: false
+  megatron_cfg:
+    enabled: true
+    tensor_model_parallel_size: 1
+    pipeline_model_parallel_size: 2
+    expert_model_parallel_size: 16
+    sequence_parallel: true
+    activation_checkpointing: true
+    gradient_accumulation_fusion: true
+    apply_rope_fusion: false
+    defer_fp32_logits: true
+    moe_router_load_balancing_type: quantile_balancing
+    moe_router_dtype: fp32
+    moe_token_dispatcher_type: flex
+    moe_flex_dispatcher_backend: deepep
+    moe_enable_deepep: true
+    model_overrides:
+      moe_router_quantile_balancing_freeze: true
+    optimizer:
+      lr: 2.0e-6
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+    scheduler:
+      lr_warmup_iters: 0
+      lr_warmup_init: 0.0
+    distributed_data_parallel_config:
+      grad_reduce_in_fp32: true
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+    checkpoint:
+      async_save: false
+    env_vars:
+      CUDA_DEVICE_MAX_CONNECTIONS: "1"
+      TORCHINDUCTOR_COMPILE_THREADS: "1"
+      UCCL_EP_TRANSPORT: cxi
+      UCCL_EP_DISPATCH_CONFIG: "24,40,512,32,512"
+      UCCL_EP_COMBINE_CONFIG: "24,7,512,32,512"
+      UCCL_EP_CPU_TIMEOUT_SECS: "480"
+      NRL_REFIT_BUFFER_MEMORY_RATIO: "0.005"
+      NRL_REFIT_NUM_BUFFERS: "1"
+      NRL_HBM_BIND_CPU: "1"
+      NRL_NCCL_TIMEOUT_MINUTES: "60"
+      NRL_LOG_LEVEL: DEBUG
+      NRL_FORENSICS_DIR: ${logger.log_dir}/forensics
+      NRL_MEM_HISTORY: "1"
+      NRL_NCCL_WARMUP: "1"
+      NCCL_DEBUG: INFO
+      NCCL_DEBUG_SUBSYS: INIT,ALLOC
+      NCCL_DEBUG_FILE: ${logger.log_dir}/forensics/nccl-%h-%p.log
+      TORCH_SHOW_CPP_STACKTRACES: "1"
+      TORCH_NCCL_TRACE_BUFFER_SIZE: "2000"
+      TORCH_NCCL_DUMP_ON_TIMEOUT: "1"
+      TORCH_FR_DUMP_TEMP_FILE: ${logger.log_dir}/fr-rank
+      TORCH_NCCL_DEBUG_INFO_TEMP_FILE: ${logger.log_dir}/fr-rank
+      CUDA_ENABLE_COREDUMP_ON_EXCEPTION: "1"
+      CUDA_COREDUMP_GENERATION_FLAGS: skip_nonrelocated_elf_images,skip_global_memory,skip_shared_memory,skip_local_memory,skip_abort
+      CUDA_COREDUMP_FILE: ${logger.log_dir}/core_%h_%p
+
+  # ====================================================================== inference: vLLM on nodes of its own
+  generation:
+    output_format: apertus2
+    stop_token_ids: [12]
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+    vllm_cfg:
+      precision: fp8
+      quantization_ignored_layer_kws:
+        - self_attn
+      use_deep_gemm: false
+      kv_cache_dtype: auto
+      load_format: dummy
+      expert_parallel_size: 4
+      async_engine: true
+      enforce_eager: false
+      gpu_memory_utilization: 0.88
+      env_vars:
+        NRL_REFIT_BUFFER_MEMORY_RATIO: "0.005"
+        NRL_REFIT_NUM_BUFFERS: "1"
+        NCCL_DEBUG: WARN
+        CUDA_ENABLE_COREDUMP_ON_EXCEPTION: "1"
+        CUDA_COREDUMP_GENERATION_FLAGS: skip_nonrelocated_elf_images,skip_global_memory,skip_shared_memory,skip_local_memory,skip_abort
+        CUDA_COREDUMP_FILE: ${logger.log_dir}/core_vllm_%h_%p
+    vllm_kwargs:
+      all2all_backend: allgather_reducescatter
+      max_num_batched_tokens: 16384
+      max_num_seqs: 256
+
+# ======================================================================== algorithm: async GRPO
+grpo:
+  num_prompts_per_step: 512
+  use_leave_one_out_baseline: false
+  skip_zero_advantage_groups: true
+  reward_shaping:
+    enabled: true
+    stop_properly_penalty_coef: 0.0
+    overlong_buffer_length: null
+    overlong_buffer_penalty: null
+    max_response_length: null
+  async_grpo:
+    enabled: true
+    max_trajectory_age_steps: 4
+    in_flight_weight_updates: true
+
+loss_fn:
+  ratio_clip_c: 3.0
+  reference_policy_kl_penalty: 0
+  force_on_policy_ratio: true
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2.0

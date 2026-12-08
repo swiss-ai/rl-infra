@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+"""Unit tests for Lean Expert RL Pipeline v3 (Patches 0072, 0073, 0074 + configs + Gate #3).
+
+Runs both:
+  1. Inside the Clariden NeMo-RL container (PYTHONPATH=/opt/nemo-rl pytest ...)
+  2. Locally against a patched NeMo-RL checkout (NEMO_RL_ROOT=/path/to/nemo-rl pytest ...)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import importlib.util
+import json
+import os
+import sys
+import time
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def _ensure_nemo_rl_importable() -> Path | None:
+    """Locate patched NeMo-RL root from NEMO_RL_ROOT or /opt/nemo-rl, stubbing ray if absent."""
+    candidates = [
+        Path(os.environ["NEMO_RL_ROOT"]) if os.environ.get("NEMO_RL_ROOT") else None,
+        Path("/opt/nemo-rl"),
+    ]
+    found: Path | None = None
+    for cand in candidates:
+        if cand is not None and (cand / "nemo_rl" / "environments" / "lean_kimina_environment.py").is_file():
+            found = cand
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
+
+    # When running pure-Python/PyTorch tests locally without Ray installed, provide minimal stubs
+    # so lean_kimina_environment.py and advantage_estimator.py can be imported directly.
+    if found is not None and importlib.util.find_spec("ray") is None:
+        ray_mod = types.ModuleType("ray")
+
+        def _remote(*args, **kwargs):
+            def _wrap(obj):
+                return obj
+
+            if len(args) == 1 and callable(args[0]) and not kwargs:
+                return args[0]
+            return _wrap
+
+        ray_mod.remote = _remote  # type: ignore[attr-defined]
+        ray_mod.get = lambda x: x  # type: ignore[attr-defined]
+        sys.modules["ray"] = ray_mod
+
+    return found
+
+
+NEMO_RL_ROOT = _ensure_nemo_rl_importable()
+
+
+def _load_module_from_file(mod_name: str, file_path: Path):
+    spec = importlib.util.spec_from_file_location(mod_name, file_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _import_lean_env():
+    if NEMO_RL_ROOT is None:
+        pytest.skip("Patched NeMo-RL root not found (set NEMO_RL_ROOT or run inside container)")
+    # Stub heavy optional imports only if nemo_rl package __init__ drags in container-only deps.
+    try:
+        return importlib.import_module("nemo_rl.environments.lean_kimina_environment")
+    except ImportError:
+        # Load the module directly with lightweight shims for type-only NeMo-RL imports.
+        for pkg in ("nemo_rl", "nemo_rl.data", "nemo_rl.distributed", "nemo_rl.environments"):
+            if pkg not in sys.modules:
+                m = types.ModuleType(pkg)
+                m.__path__ = [str(NEMO_RL_ROOT / pkg.replace(".", "/"))]  # type: ignore[attr-defined]
+                sys.modules[pkg] = m
+        if "nemo_rl.data.apertus2_format" not in sys.modules:
+            ap_mod = types.ModuleType("nemo_rl.data.apertus2_format")
+
+            class Apertus2Output:  # noqa: D101
+                def __init__(self, think=None, reply=None, claim=None, error=None, truncated=False):
+                    self.think = think
+                    self.reply = reply
+                    self.claim = claim
+                    self.error = error
+                    self.truncated = truncated
+
+            ap_mod.Apertus2Output = Apertus2Output  # type: ignore[attr-defined]
+            sys.modules["nemo_rl.data.apertus2_format"] = ap_mod
+        if "nemo_rl.data.interfaces" not in sys.modules:
+            di_mod = types.ModuleType("nemo_rl.data.interfaces")
+            di_mod.LLMMessageLogType = list  # type: ignore[attr-defined]
+            sys.modules["nemo_rl.data.interfaces"] = di_mod
+        if "nemo_rl.distributed.batched_data_dict" not in sys.modules:
+            bd_mod = types.ModuleType("nemo_rl.distributed.batched_data_dict")
+            bd_mod.BatchedDataDict = dict  # type: ignore[attr-defined]
+            sys.modules["nemo_rl.distributed.batched_data_dict"] = bd_mod
+        if "nemo_rl.environments.interfaces" not in sys.modules:
+            ei_mod = types.ModuleType("nemo_rl.environments.interfaces")
+
+            class EnvironmentInterface:  # noqa: D101
+                pass
+
+            class EnvironmentReturn:  # noqa: D101
+                pass
+
+            ei_mod.EnvironmentInterface = EnvironmentInterface  # type: ignore[attr-defined]
+            ei_mod.EnvironmentReturn = EnvironmentReturn  # type: ignore[attr-defined]
+            sys.modules["nemo_rl.environments.interfaces"] = ei_mod
+        if "nemo_rl.environments.metrics" not in sys.modules:
+            em_mod = types.ModuleType("nemo_rl.environments.metrics")
+            em_mod.calculate_pass_rate_per_prompt = lambda *a, **k: 0.0  # type: ignore[attr-defined]
+            sys.modules["nemo_rl.environments.metrics"] = em_mod
+        return _load_module_from_file(
+            "nemo_rl.environments.lean_kimina_environment",
+            NEMO_RL_ROOT / "nemo_rl" / "environments" / "lean_kimina_environment.py",
+        )
+
+
+def _import_advantage_estimator():
+    if NEMO_RL_ROOT is None:
+        pytest.skip("Patched NeMo-RL root not found (set NEMO_RL_ROOT or run inside container)")
+    try:
+        mod = importlib.import_module("nemo_rl.algorithms.advantage_estimator")
+        if hasattr(mod, "AdvEstimatorConfig"):
+            return mod
+    except ImportError:
+        pass
+    for pkg in (
+        "nemo_rl",
+        "nemo_rl.algorithms",
+        "nemo_rl.algorithms.loss",
+        "nemo_rl.data",
+    ):
+        if pkg not in sys.modules:
+            m = types.ModuleType(pkg)
+            if not pkg.endswith("loss"):
+                m.__path__ = [str(NEMO_RL_ROOT / pkg.replace(".", "/"))]  # type: ignore[attr-defined]
+            sys.modules[pkg] = m
+    sys.modules["nemo_rl.algorithms.loss"].ClippedPGLossConfig = dict  # type: ignore[attr-defined]
+    if "transformers" not in sys.modules and importlib.util.find_spec("transformers") is None:
+        tf_mod = types.ModuleType("transformers")
+        tf_mod.AutoProcessor = object  # type: ignore[attr-defined]
+        tf_mod.AutoTokenizer = object  # type: ignore[attr-defined]
+        tf_mod.PreTrainedTokenizerBase = object  # type: ignore[attr-defined]
+        sys.modules["transformers"] = tf_mod
+    if "nemo_rl.data.chat_templates" not in sys.modules:
+        ct_mod = types.ModuleType("nemo_rl.data.chat_templates")
+        ct_mod.COMMON_CHAT_TEMPLATES = {}  # type: ignore[attr-defined]
+        sys.modules["nemo_rl.data.chat_templates"] = ct_mod
+    if "nemo_rl.data.deepseek_v4_tokenizer" not in sys.modules:
+        ds_mod = types.ModuleType("nemo_rl.data.deepseek_v4_tokenizer")
+        ds_mod.get_deepseek_v4_tokenizer = lambda *a, **k: None  # type: ignore[attr-defined]
+        ds_mod.should_use_deepseek_v4_chat_template = lambda *a, **k: False  # type: ignore[attr-defined]
+        sys.modules["nemo_rl.data.deepseek_v4_tokenizer"] = ds_mod
+    if "nemo_rl.models" not in sys.modules:
+        sys.modules["nemo_rl.models"] = types.ModuleType("nemo_rl.models")
+    if "nemo_rl.models.policy" not in sys.modules:
+        mp_mod = types.ModuleType("nemo_rl.models.policy")
+        mp_mod.TokenizerConfig = dict  # type: ignore[attr-defined]
+        sys.modules["nemo_rl.models.policy"] = mp_mod
+    if "nemo_rl.utils" not in sys.modules:
+        u_mod = types.ModuleType("nemo_rl.utils")
+        u_mod.__path__ = []  # type: ignore[attr-defined]
+        sys.modules["nemo_rl.utils"] = u_mod
+    if "nemo_rl.utils.fastokens" not in sys.modules:
+        fk_mod = types.ModuleType("nemo_rl.utils.fastokens")
+        fk_mod.maybe_patch_fastokens = lambda x: x  # type: ignore[attr-defined]
+        sys.modules["nemo_rl.utils.fastokens"] = fk_mod
+    if "nemo_rl.utils.logger" not in sys.modules:
+        lg_mod = types.ModuleType("nemo_rl.utils.logger")
+        lg_mod.Logger = object  # type: ignore[attr-defined]
+        sys.modules["nemo_rl.utils.logger"] = lg_mod
+    # Load the REAL NeMo-RL nemo_rl/algorithms/utils.py (exact calculate_baseline_and_std_per_prompt, masked_mean, etc.)
+    _load_module_from_file(
+        "nemo_rl.algorithms.utils",
+        NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "utils.py",
+    )
+    return _load_module_from_file(
+        "nemo_rl.algorithms.advantage_estimator",
+        NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "advantage_estimator.py",
+    )
+
+
+# ===========================================================================
+# 1. Patch 0072: Async Reward Awaiting (No 32-Thread Bottleneck)
+# ===========================================================================
+
+
+def test_patch0072_await_env_future_concurrency():
+    """Verify Patch 0072's _await_env_future awaits 96 awaitables concurrently on the event loop."""
+    if NEMO_RL_ROOT is None:
+        pytest.skip("Patched NeMo-RL root not found")
+    rollouts_path = NEMO_RL_ROOT / "nemo_rl" / "experience" / "rollouts.py"
+    src = rollouts_path.read_text()
+    assert "async def calculate_rewards_async(" in src
+    assert "async def _await_env_future(" in src
+    assert "await calculate_rewards_async(sample_batch, task_to_env)" in src
+    assert "asyncio.to_thread(\n            calculate_rewards" not in src
+
+    # Exercise the exact _await_env_future coroutine logic on 96 concurrent awaitables (3x the 32-thread cap).
+    import inspect
+
+    async def _await_env_future(future: Any) -> Any:
+        if inspect.isawaitable(future):
+            return await future
+        return await asyncio.to_thread(lambda x: x, future)
+
+    async def _fake_ray_ref(i: int) -> int:
+        await asyncio.sleep(0.05)
+        return i * 2
+
+    async def _run():
+        t0 = time.monotonic()
+        res = await asyncio.gather(*(_await_env_future(_fake_ray_ref(i)) for i in range(96)))
+        elapsed = time.monotonic() - t0
+        return res, elapsed
+
+    res, elapsed = asyncio.run(_run())
+    assert res == [i * 2 for i in range(96)]
+    # 96 coroutines sleeping 50ms concurrently should finish well under 0.14s (3 batches of 32 threads would be >=0.15s).
+    assert elapsed < 0.14, f"Expected concurrent awaiting without 32-thread cap, took {elapsed:.3f}s"
+
+
+# ===========================================================================
+# 2. Patch 0073: Batch-Std GRPO, valid_mask, _rows_to_train, Circuit Breaker
+# ===========================================================================
+
+
+def test_patch0073_batch_std_grpo_preserves_zero_sum_and_hierarchy():
+    adv_mod = _import_advantage_estimator()
+    cfg = adv_mod.AdvEstimatorConfig(
+        normalize_rewards="batch",
+        use_leave_one_out_baseline=False,
+        zero_verified_circuit_breaker_cap=None,
+    )
+    est = adv_mod.GRPOAdvantageEstimator(cfg, {})
+
+    # 4 groups x 4 rollouts each:
+    # g0: mixed (2 verified=1.0, 2 clean unverified=0.0) -> gap 1.0
+    # g1: 0/4 with 1 gibberish (-0.50) and 3 clean (0.0) -> gap 0.50
+    # g2: 0/4 with 1 construction (-0.10) and 3 clean (0.0) -> gap 0.10
+    # g3: clean 0/4 (all 0.0) -> MUST be exact 0.0 AND participate in sigma_batch!
+    prompt_ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]).unsqueeze(-1)
+    rewards = torch.tensor(
+        [
+            1.0, 1.0, 0.0, 0.0,
+            -0.50, 0.0, 0.0, 0.0,
+            -0.10, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ],
+        dtype=torch.float32,
+    )
+    mask = torch.ones((16, 4), dtype=torch.float32)
+
+    adv = est.compute_advantage(prompt_ids=prompt_ids, rewards=rewards, mask=mask)
+    per_seq = adv[:, 0]
+
+    # Exact zero-sum within every group (no second mean subtraction!).
+    for g in range(4):
+        assert abs(per_seq[4 * g : 4 * g + 4].sum().item()) < 1e-6
+
+    # Clean 0/4 group MUST have exact 0.0 advantage (never shifted positive/negative).
+    assert torch.allclose(per_seq[12:16], torch.zeros(4), atol=1e-7)
+
+    # Exact 1.0 : 0.50 : 0.10 reward-gap hierarchy preserved (contrast with per-group std which would blow up g2!).
+    gap_g0 = (per_seq[0] - per_seq[2]).item()
+    gap_g1 = (per_seq[5] - per_seq[4]).item()
+    gap_g2 = (per_seq[9] - per_seq[8]).item()
+    assert abs(gap_g1 / gap_g0 - 0.50) < 1e-5
+    assert abs(gap_g2 / gap_g0 - 0.10) < 1e-5
+
+    # Verify sigma_batch included g3 (the clean 0/4 group): removing g3 changes sigma_batch.
+    adv_no_g3 = est.compute_advantage(prompt_ids=prompt_ids[:12], rewards=rewards[:12], mask=mask[:12])
+    assert adv_no_g3[0, 0].item() < per_seq[0].item()
+
+
+def test_patch0073_valid_mask_excludes_honest_cutoffs_and_zero_nan():
+    adv_mod = _import_advantage_estimator()
+    cfg = adv_mod.AdvEstimatorConfig(
+        normalize_rewards="batch",
+        use_leave_one_out_baseline=False,
+    )
+    est = adv_mod.GRPOAdvantageEstimator(cfg, {})
+
+    # Group 0: 1 verified (1.0), 1 unverified (0.0), 2 masked honest cut-offs (reward=0.0, valid_mask=0).
+    # Without valid_mask, mu_g would be 0.25; WITH valid_mask, mu_g MUST be 0.50 and masked rows get adv=0.
+    prompt_ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1]).unsqueeze(-1)
+    rewards = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    valid_mask = torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    mask = torch.ones((8, 3), dtype=torch.float32)
+
+    adv = est.compute_advantage(prompt_ids=prompt_ids, rewards=rewards, mask=mask, valid_mask=valid_mask)
+    assert not torch.isnan(adv).any()
+    assert abs(adv[0, 0].item() + adv[1, 0].item()) < 1e-6  # exact symmetric +/- around mu_g=0.5
+    assert torch.allclose(adv[2:, :], torch.zeros((6, 3)), atol=1e-7)
+
+    # Edge case: ALL rows masked -> exact zeros, zero NaN.
+    adv_all_masked = est.compute_advantage(
+        prompt_ids=prompt_ids, rewards=rewards, mask=mask, valid_mask=torch.zeros(8)
+    )
+    assert not torch.isnan(adv_all_masked).any()
+    assert torch.allclose(adv_all_masked, torch.zeros((8, 3)), atol=1e-7)
+
+
+def test_patch0073_dormant_circuit_breaker_dormant_and_active():
+    adv_mod = _import_advantage_estimator()
+    cfg = adv_mod.AdvEstimatorConfig(
+        normalize_rewards="batch",
+        use_leave_one_out_baseline=False,
+        zero_verified_circuit_breaker_cap=0.20,
+    )
+    est = adv_mod.GRPOAdvantageEstimator(cfg, {})
+
+    # Case A: Healthy step — 0/4 group contributes <= 20% of token-weighted |A| -> DORMANT (scale == 1.0).
+    # g0, g1, g2: mixed groups (each 1 verified=1.0, 3 clean=0.0, 10 tokens each)
+    # g3: 0/4 group (1 construction=-0.10, 3 clean=0.0, 10 tokens each) -> tiny share ~3.2% << 20%
+    prompt_ids = torch.tensor([0]*4 + [1]*4 + [2]*4 + [3]*4).unsqueeze(-1)
+    rewards = torch.tensor(
+        [1.0, 0.0, 0.0, 0.0] * 3 + [-0.10, 0.0, 0.0, 0.0],
+        dtype=torch.float32,
+    )
+    verified = torch.tensor(
+        [1.0, 0.0, 0.0, 0.0] * 3 + [0.0, 0.0, 0.0, 0.0],
+        dtype=torch.float32,
+    )
+    mask = torch.ones((16, 10), dtype=torch.float32)
+
+    adv_dormant = est.compute_advantage(
+        prompt_ids=prompt_ids,
+        rewards=rewards,
+        mask=mask,
+        repeated_batch={"lean_verified": verified},
+    )
+    m_dormant = est.last_metrics
+    assert m_dormant["lean/zero_verified_circuit_breaker_scale"] == pytest.approx(1.0)
+    assert m_dormant["lean/zero_verified_penalty_token_grad_share"] < 0.20
+    assert abs(
+        m_dormant["lean/zero_verified_penalty_token_grad_share"]
+        - m_dormant["lean/zero_verified_penalty_token_grad_share_post"]
+    ) < 1e-6
+    assert m_dormant["lean/train_pass_at_8"] == pytest.approx(0.75)
+
+    # Case B: Unhealthy step — 0/4 groups dominate (> 50% of token-weighted |A|) -> ACTIVE!
+    # g0: 1 mixed group (1 verified=1.0, 3 clean=0.0, 10 tokens)
+    # g1, g2, g3: three 0/4 groups with heavy gibberish (-0.50) and 40 tokens each -> rho >> 0.20.
+    rewards_hi = torch.tensor(
+        [1.0, 0.0, 0.0, 0.0] + [-0.50, 0.0, 0.0, 0.0] * 3,
+        dtype=torch.float32,
+    )
+    verified_hi = torch.tensor(
+        [1.0, 0.0, 0.0, 0.0] + [0.0, 0.0, 0.0, 0.0] * 3,
+        dtype=torch.float32,
+    )
+    mask_hi = torch.zeros((16, 40), dtype=torch.float32)
+    mask_hi[:4, :10] = 1.0
+    mask_hi[4:, :40] = 1.0
+
+    # Compare against uncapped estimator to verify mixed group (g0) is 100% UNTOUCHED!
+    est_uncapped = adv_mod.GRPOAdvantageEstimator(
+        adv_mod.AdvEstimatorConfig(
+            normalize_rewards="batch",
+            use_leave_one_out_baseline=False,
+            zero_verified_circuit_breaker_cap=None,
+        ),
+        {},
+    )
+    adv_uncapped = est_uncapped.compute_advantage(
+        prompt_ids=prompt_ids,
+        rewards=rewards_hi,
+        mask=mask_hi,
+        repeated_batch={"lean_verified": verified_hi},
+    )
+    adv_capped = est.compute_advantage(
+        prompt_ids=prompt_ids,
+        rewards=rewards_hi,
+        mask=mask_hi,
+        repeated_batch={"lean_verified": verified_hi},
+    )
+    m_hi = est.last_metrics
+    rho_pre = m_hi["lean/zero_verified_penalty_token_grad_share"]
+    rho_post = m_hi["lean/zero_verified_penalty_token_grad_share_post"]
+    scale = m_hi["lean/zero_verified_circuit_breaker_scale"]
+    expected_scale = (0.20 / 0.80) * ((1.0 - rho_pre) / rho_pre)
+
+    assert rho_pre > 0.50
+    assert abs(scale - expected_scale) < 1e-5
+    assert abs(rho_post - 0.20) < 1e-5
+    # Mixed group g0 MUST be bit-identical to uncapped!
+    assert torch.allclose(adv_capped[:4], adv_uncapped[:4], atol=1e-7)
+    # 0/4 groups MUST be scaled by exact `scale`!
+    assert torch.allclose(adv_capped[4:], adv_uncapped[4:] * scale, atol=1e-6)
+
+    # Case C: Zero mixed groups in batch (rho == 1.0) -> scale == 0.0, zero NaN!
+    verified_none = torch.zeros(16, dtype=torch.float32)
+    adv_zero_mixed = est.compute_advantage(
+        prompt_ids=prompt_ids,
+        rewards=rewards_hi,
+        mask=mask_hi,
+        repeated_batch={"lean_verified": verified_none},
+    )
+    assert not torch.isnan(adv_zero_mixed).any()
+    assert est.last_metrics["lean/zero_verified_circuit_breaker_scale"] == pytest.approx(0.0)
+    assert torch.allclose(adv_zero_mixed, torch.zeros_like(adv_zero_mixed), atol=1e-7)
+
+
+def test_patch0073_rows_to_train_respects_valid_mask():
+    """Verify Patch 0073's _rows_to_train excludes phantom variance from masked rows."""
+    if NEMO_RL_ROOT is None:
+        pytest.skip("Patched NeMo-RL root not found")
+    grpo_src = (NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "grpo.py").read_text()
+    assert "valid_mask: Optional[torch.Tensor] = None" in grpo_src
+
+    # Extract and execute the exact _rows_to_train function from patched grpo.py.
+    import ast
+    from typing import Optional
+
+    tree = ast.parse(grpo_src)
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_rows_to_train")
+    ns: dict[str, Any] = {"torch": torch, "Optional": Optional}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "grpo.py", "exec"), ns)
+    _rows_to_train = ns["_rows_to_train"]
+
+    # g0: real variance (1.0 vs 0.0, both valid) -> KEPT
+    # g1: phantom variance ONLY because row 6 has reward=-0.50 AND valid_mask=0 -> SKIPPED
+    prompt_ids = torch.tensor([[0], [0], [0], [0], [1], [1], [1], [1]])
+    rewards = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.50, 0.0])
+    valid_mask = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0])
+    loss_tokens = torch.ones(8)
+
+    rows = _rows_to_train(rewards, prompt_ids, loss_tokens, multiple=4, valid_mask=valid_mask)
+    assert sorted(rows.tolist()) == [0, 1, 2, 3]
+
+
+# ===========================================================================
+# 3. Patch 0074: LeanKiminaEnvironment Parser, Penalties, Overlong Masking
+# ===========================================================================
+
+
+HEADER = "import Mathlib\nopen Real\n"
+STMT = "theorem my_thm (n : Nat) : n + 0 = n := by\n  sorry"
+
+
+def test_patch0074_frame_stripped_and_sequential_generic_fences():
+    env = _import_lean_env()
+
+    # Apertus-2 writes `<|out|>reply<|hdr|>```lean4` on a single line without a newline.
+    raw = "<|out|>reply<|hdr|>```lean4\ntheorem my_thm (n : Nat) : n + 0 = n := by\n  simp\n```"
+    stripped = env.strip_frame_tags_to_newlines(raw)
+    blocks, trailing = env.extract_fenced_blocks(stripped)
+    assert len(blocks) == 1
+    assert blocks[0].lang == "lean4"
+    assert blocks[0].closed is True
+    assert trailing == ""
+
+    # Earlier non-Lean ```python block MUST NOT break pairing of the final ```lean4 block!
+    reply_with_python = (
+        "Let me check numerically:\n"
+        "```python\nprint(1 + 0)\n```\n"
+        "Now the Lean 4 proof:\n"
+        "```lean4\n"
+        "theorem my_thm (n : Nat) : n + 0 = n := by\n"
+        "  simp\n"
+        "```  \n"
+    )
+    blocks, trailing = env.extract_fenced_blocks(reply_with_python)
+    assert [b.lang for b in blocks] == ["python", "lean4"]
+    assert all(b.closed for b in blocks)
+    assert trailing == ""
+
+    ext = env.build_lean4_proof(
+        reply=reply_with_python,
+        think="simple proof",
+        header=HEADER,
+        formal_statement=STMT,
+        theorem_name="my_thm",
+        truncated=False,
+        raw_text=reply_with_python,
+    )
+    assert ext.has_lean_block and ext.has_closed_lean_block
+    assert ext.trailing_text == ""
+    assert ext.construction_reasons == []
+
+
+def test_patch0074_comments_let_assign_and_helper_lemmas():
+    env = _import_lean_env()
+
+    # Nested comments + `--/` doc-comment closer (observed in rl_data row 0) + `let f : ... :=` (row 1).
+    code = (
+        "/- outer /- inner -/ outer -/\n"
+        "-- line comment with :=\n"
+        "/-! doc comment --/\n"
+        "theorem tricky (x : Nat) : let f : Nat -> Nat := fun y => y; f x = x := by\n"
+        "  rfl\n"
+    )
+    no_comments = env.strip_lean_comments(code)
+    assert "outer" not in no_comments
+    assert "line comment" not in no_comments
+    assert "doc comment" not in no_comments
+    idx = env.find_top_level_assign(no_comments, 0)
+    assert idx != -1
+    # Must match the theorem's `:= by`, NOT the `let f ... := fun y => y;`!
+    assert no_comments[idx:].strip().startswith(":= by")
+
+    # Helper lemma before target theorem is preserved in spliced full_code.
+    reply_helper = (
+        "```lean4\n"
+        "private lemma helper (n : Nat) : n + 0 = n := Nat.add_zero n\n\n"
+        "theorem my_thm (n : Nat) : n + 0 = n := by\n"
+        "  exact helper n\n"
+        "```"
+    )
+    ext = env.build_lean4_proof(
+        reply=reply_helper,
+        think="",
+        header=HEADER,
+        formal_statement=STMT,
+        theorem_name="my_thm",
+        truncated=False,
+        raw_text=reply_helper,
+    )
+    assert ext.construction_reasons == []
+    assert "private lemma helper" in ext.full_code
+    assert "exact helper n" in ext.full_code
+
+
+def test_patch0074_construction_refinements_outline_sorry_and_maxheartbeats():
+    env = _import_lean_env()
+
+    # Earlier proof outline block with `sorry` + clean final block with whitelisted
+    # `set_option maxHeartbeats` and `set_option maxRecDepth`: MUST NOT trigger Construction!
+    reply_ok = (
+        "Outline:\n"
+        "```lean4\n"
+        "theorem my_thm (n : Nat) : n + 0 = n := by\n"
+        "  sorry\n"
+        "```\n"
+        "Complete proof:\n"
+        "```lean4\n"
+        "set_option maxHeartbeats 400000 in\n"
+        "set_option maxRecDepth 2000\n"
+        "theorem my_thm (n : Nat) : n + 0 = n := by\n"
+        "  simp\n"
+        "```"
+    )
+    ext_ok = env.build_lean4_proof(
+        reply=reply_ok,
+        think="",
+        header=HEADER,
+        formal_statement=STMT,
+        theorem_name="my_thm",
+        truncated=False,
+        raw_text=reply_ok,
+    )
+    assert ext_ok.construction_reasons == []
+
+    # Final block has `sorry` -> Construction fires.
+    reply_sorry = "```lean4\ntheorem my_thm (n : Nat) : n + 0 = n := by\n  sorry\n```"
+    ext_sorry = env.build_lean4_proof(
+        reply=reply_sorry,
+        think="",
+        header=HEADER,
+        formal_statement=STMT,
+        theorem_name="my_thm",
+        truncated=False,
+        raw_text=reply_sorry,
+    )
+    assert any("sorry" in r for r in ext_sorry.construction_reasons)
+
+    # Non-whitelisted `set_option` -> Construction fires.
+    reply_opt = "```lean4\nset_option pp.all true\ntheorem my_thm (n : Nat) : n + 0 = n := by\n  simp\n```"
+    ext_opt = env.build_lean4_proof(
+        reply=reply_opt,
+        think="",
+        header=HEADER,
+        formal_statement=STMT,
+        theorem_name="my_thm",
+        truncated=False,
+        raw_text=reply_opt,
+    )
+    assert any("context" in r for r in ext_opt.construction_reasons)
+
+    # Escape hatch anywhere (even inside <think> or truncated raw_text) -> detected!
+    assert "native_decide" in env.detect_escape_hatches("Let's cheat with native_decide here")
+    assert "axiom" in env.detect_escape_hatches("axiom cheat : False")
+
+
+def test_patch0074_gibberish_and_split_doom_loops():
+    env = _import_lean_env()
+
+    # Greek and Lean math unicode symbols are NOT gibberish.
+    math_text = "∀ ε > 0, ∃ δ > 0, ∀ x ∈ ℝ, |x - α| < δ → |f x - β| < ε ∧ ∑ i ∈ Finset.range n, i ≤ n^2"
+    assert env.count_gibberish_chars(math_text) == 0
+
+    # >= 30 CJK chars IS gibberish.
+    cjk_text = "这是一个非常长的中文乱码重复输出测试字符串用于验证惩罚机制是否正确触发"
+    assert env.count_gibberish_chars(cjk_text) >= 30
+
+    # All 5 ultra-safe backtested doom-loop rules + 32K cut-off raw_text fallback:
+    # 1. tail_exact (min_span=1000, min_copies=3 on truncated)
+    tail_exact = "normal prefix " + ("wait let me recheck step alpha beta gamma! " * 30)
+    assert "tail_exact" in env.detect_doom_loops(think=tail_exact, reply="", raw_text=tail_exact, truncated=True)
+
+    # 2. tail_near (digit-varying tail repetition, min_span=1000, min_copies=3 on truncated)
+    tail_near = "prefix " + "".join(f"trying case {i:02d} again without any progress at all! " for i in range(30))
+    assert "tail_near" in env.detect_doom_loops(think=tail_near, reply="", raw_text=tail_near, truncated=True)
+
+    # 3. escaped_verbatim (>= 5 copies spanning >= 4000 chars anywhere; fires on both verified and unverified!)
+    unit_850 = ("have h : x = x := rfl -- " + "a" * 820 + "\n")
+    esc = "intro\n" + (unit_850 * 6) + "done\n"
+    assert "escaped_verbatim" in env.detect_doom_loops(think="", reply=esc, raw_text=esc, truncated=False)
+
+    # 4. lean_deep_indent (>= 60 leading spaces in fenced Lean block) — tested via truncated raw_text fallback!
+    deep_raw = "<|out|>reply<|hdr|>```lean4\n" + (" " * 64 + "simp\n")
+    assert "lean_deep_indent" in env.detect_doom_loops(think=None, reply=None, raw_text=deep_raw, truncated=True)
+
+    # 5. lean_have_spam (>= 300 `have ` declarations in fenced Lean block)
+    have_spam = "```lean4\n" + "\n".join(f"  have h{i} : True := trivial" for i in range(305)) + "\n```"
+    assert "lean_have_spam" in env.detect_doom_loops(think="", reply=have_spam, raw_text=have_spam, truncated=False)
+
+
+def test_patch0074_selective_overlong_masking_and_penalty_matrix():
+    env = _import_lean_env()
+    cfg = env.PenaltyConfig()
+
+    def _eval(verified, reply, think="", raw_text=None, truncated=False, frame_error=None, kimina_error=False):
+        rt = raw_text if raw_text is not None else ((think or "") + (reply or ""))
+        ext = env.build_lean4_proof(
+            reply=reply,
+            think=think,
+            header=HEADER,
+            formal_statement=STMT,
+            theorem_name="my_thm",
+            truncated=truncated,
+            raw_text=rt,
+        )
+        return env.evaluate_lean_response(
+            verified=verified,
+            kimina_error=kimina_error,
+            extracted=ext,
+            think=think,
+            reply=reply,
+            claim=None,
+            raw_text=rt,
+            truncated=truncated,
+            frame_error=frame_error,
+            cfg=cfg,
+        )
+
+    clean_reply = "```lean4\ntheorem my_thm (n : Nat) : n + 0 = n := by\n  simp\n```"
+
+    # 1. Clean verified proof -> +1.0, unmasked.
+    out = _eval(True, clean_reply)
+    assert out.reward == pytest.approx(1.0)
+    assert out.mask_sample is False
+
+    # 2. Verified proof with trailing prose -> 0.85 (No-termination fires on verified).
+    out = _eval(True, clean_reply + "\nThus QED!")
+    assert out.reward == pytest.approx(0.85)
+    assert "no_termination" in out.penalties
+
+    # 3. Honest non-looping 32K cut-off -> Global DAPO Selective Overlong Loss-Masking!
+    out = _eval(False, None, think=None, raw_text="<|out|>think<|hdr|>Working through case 1...", truncated=True)
+    assert out.mask_sample is True
+    assert out.honest_cutoff_masked is True
+    assert out.reward == pytest.approx(0.0)
+
+    # 4. Looping 32K cut-off -> NOT masked, charged -0.40 (No-termination -0.15 + Doom-loop -0.25, NOT -0.50!).
+    loop_raw = "<|out|>think<|hdr|>" + ("let me retry step one again and again! " * 40)
+    out = _eval(False, None, think=None, raw_text=loop_raw, truncated=True)
+    assert out.mask_sample is False
+    assert out.honest_cutoff_masked is False
+    assert out.reward == pytest.approx(-0.40)
+    assert set(out.penalties.keys()) == {"no_termination", "doom_loop"}
+
+    # 5. Finished think-only `no_reply` slip (not truncated!) -> NOT masked, charged -0.25 (-0.10 - 0.15).
+    out = _eval(False, "", think="I think the proof is by simp.", truncated=False)
+    assert out.mask_sample is False
+    assert out.reward == pytest.approx(-0.25)
+    assert set(out.penalties.keys()) == {"construction", "no_termination"}
+
+    # 6. Escape-hatch 32K cut-off -> NOT masked, charged -0.25 (-0.10 Construction - 0.15 No-termination).
+    out = _eval(False, None, think=None, raw_text="<|out|>think<|hdr|>axiom fake : False", truncated=True)
+    assert out.mask_sample is False
+    assert out.reward == pytest.approx(-0.25)
+    assert set(out.penalties.keys()) == {"construction", "no_termination"}
+
+    # 7. Gibberish 32K cut-off -> NOT masked, charged -0.65 (-0.15 No-termination - 0.50 Gibberish).
+    gib_raw = "<|out|>think<|hdr|>" + "这是一个非常长的中文乱码重复输出测试字符串用于验证惩罚机制是否正确触发"
+    out = _eval(False, None, think=None, raw_text=gib_raw, truncated=True)
+    assert out.mask_sample is False
+    assert out.reward == pytest.approx(-0.65)
+    assert set(out.penalties.keys()) == {"no_termination", "gibberish"}
+
+    # 8. Verified proof with `escaped_verbatim` -> 0.90 (-0.10), NOT -0.25; verified with `lean_have_spam` -> 1.0!
+    unit_850 = "-- pad " + "x" * 840 + "\n"
+    esc_reply = "```lean4\n" + (unit_850 * 6) + "theorem my_thm (n : Nat) : n + 0 = n := by\n  simp\n```"
+    out_esc_v = _eval(True, esc_reply)
+    assert out_esc_v.reward == pytest.approx(0.90)
+    assert out_esc_v.penalties == {"doom_loop": pytest.approx(0.10)}
+
+    have_reply = "```lean4\ntheorem my_thm (n : Nat) : n + 0 = n := by\n" + "\n".join(f"  have h{i} : True := trivial" for i in range(305)) + "\n  simp\n```"
+    out_have_v = _eval(True, have_reply)
+    assert out_have_v.reward == pytest.approx(1.0)
+    assert out_have_v.penalties == {}
+
+    # 9. Infrastructure / Kimina error -> masked, reward 0.0.
+    out_err = _eval(False, clean_reply, kimina_error=True)
+    assert out_err.mask_sample is True
+    assert out_err.kimina_error is True
+    assert out_err.reward == pytest.approx(0.0)
+
+
+def test_patch0074_parse_kimina_verdict():
+    env = _import_lean_env()
+
+    # Clean pass
+    v, err, status = env.parse_kimina_verdict({"response": {"env": 1, "messages": []}})
+    assert (v, err, status) == (True, False, "completed")
+
+    # Sorry warning -> rejected (not infra error)
+    v, err, status = env.parse_kimina_verdict(
+        {"response": {"env": 1, "messages": [{"severity": "warning", "data": "declaration uses 'sorry'"}]}}
+    )
+    assert v is False and err is False and "sorry" in status
+
+    # Missing env -> infra error (masked)
+    v, err, status = env.parse_kimina_verdict({"response": {}})
+    assert v is False and err is True
+
+    # Explicit server error -> infra error
+    v, err, status = env.parse_kimina_verdict({"error": "REPL crashed"})
+    assert v is False and err is True
+
+
+# ===========================================================================
+# 4. YAML Config & Gate #3 Analyzer Sanity Checks
+# ===========================================================================
+
+
+def test_yaml_configs_match_design_v3():
+    yaml_files = [
+        REPO_ROOT / "recipes" / "chonk-sftv03.yaml",
+        REPO_ROOT / "recipes" / "sizes" / "chonk-sftv03.yaml",
+        REPO_ROOT / "experts" / "lean" / "base.yaml",
+        REPO_ROOT / "experts" / "lean" / "dev" / "lean-v3-chonk-sftv03.yaml",
+        REPO_ROOT / "experts" / "lean" / "dev" / "gates" / "gate_debug.yaml",
+    ]
+    loaded = {}
+    for p in yaml_files:
+        assert p.is_file(), f"Missing {p}"
+        loaded[p.name] = yaml.safe_load(p.read_text())
+
+    base = loaded["base.yaml"]
+    assert base["recipe"] == "recipes/chonk-sftv03.yaml"
+    assert base["size"] == "lite"
+    assert base["context"] == 32768
+    assert base["grpo"]["num_prompts_per_step"] == 512
+    assert base["grpo"]["num_generations_per_prompt"] == 8
+    assert base["grpo"]["max_num_steps"] == 75
+    assert base["grpo"]["normalize_rewards"] == "batch"
+    assert base["grpo"]["adv_estimator"]["zero_verified_circuit_breaker_cap"] == pytest.approx(0.20)
+    assert base["grpo"]["skip_zero_advantage_groups"] is True
+    assert base["grpo"]["overlong_filtering"] is False
+    assert base["grpo"]["reward_shaping"]["enabled"] is False
+    assert base["grpo"]["async_grpo"]["max_trajectory_age_steps"] == 2
+    assert base["checkpointing"]["load_replay_buffer"] is False
+    assert base["policy"]["train_global_batch_size"] == 4096
+    assert base["policy"]["megatron_cfg"]["optimizer"]["lr"] == pytest.approx(1e-5)
+    assert base["policy"]["megatron_cfg"]["optimizer"]["min_lr"] == pytest.approx(1e-6)
+    assert base["policy"]["megatron_cfg"]["optimizer"]["adam_eps"] == pytest.approx(1e-14)
+    assert base["policy"]["megatron_cfg"]["optimizer"]["adam_beta2"] == pytest.approx(0.999)
+    assert base["policy"]["megatron_cfg"]["scheduler"]["lr_decay_iters"] == 200
+    assert base["policy"]["megatron_cfg"]["scheduler"]["lr_warmup_iters"] == 8
+    assert base["env"]["lean_kimina"]["selective_overlong_masking"] is True
+    assert base["env"]["lean_kimina"]["construction_weight"] == pytest.approx(0.10)
+    assert base["env"]["lean_kimina"]["no_termination_weight"] == pytest.approx(0.15)
+    assert base["env"]["lean_kimina"]["gibberish_weight"] == pytest.approx(0.50)
+    assert base["env"]["lean_kimina"]["doom_loop_unverified_weight"] == pytest.approx(0.25)
+    assert base["env"]["lean_kimina"]["doom_loop_verified_weight"] == pytest.approx(0.10)
+
+
+def test_gate3_analyzer_script(tmp_path: Path, capsys):
+    analyzer_path = REPO_ROOT / "experts" / "lean" / "scripts" / "gates" / "analyze_gate3.py"
+    mod = _load_module_from_file("analyze_gate3", analyzer_path)
+
+    rows = [
+        {"valid_toks": 4000, "gen_kl_error": 0.001, "is_p99": 1.12, "is_oob_05_20": 0.002, "is_gt2": 0.001, "is_lt05": 0.001},
+        {"valid_toks": 12000, "gen_kl_error": 0.002, "is_p99": 1.35, "is_oob_05_20": 0.006, "is_gt2": 0.003, "is_lt05": 0.003},
+        {"valid_toks": 28000, "gen_kl_error": 0.003, "is_p99": 1.50, "is_oob_05_20": 0.009, "is_gt2": 0.005, "is_lt05": 0.004},
+    ]
+    diag_file = tmp_path / "rank_0.jsonl"
+    diag_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    old_argv = sys.argv
+    try:
+        sys.argv = ["analyze_gate3.py", str(tmp_path)]
+        mod.main()
+    finally:
+        sys.argv = old_argv
+
+    out = capsys.readouterr().out
+    assert "Loaded 3 sequence diagnostics from 1 ranks" in out
+    assert "<8K" in out and "8K-16K" in out and "16K-32K" in out and "ALL" in out

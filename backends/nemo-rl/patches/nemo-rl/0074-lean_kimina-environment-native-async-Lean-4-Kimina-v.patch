@@ -1,0 +1,1284 @@
+From c28487ffa827fe9be535e5b4d5a57eb1609a038f Mon Sep 17 00:00:00 2001
+From: Lean RL v3 <lean-rl@swiss-ai.org>
+Date: Tue, 8 Dec 2026 00:49:08 +0100
+Subject: [PATCH] lean_kimina environment: native async Lean 4 Kimina verifier,
+ composable penalties and selective overlong masking
+
+---
+ nemo_rl/distributed/actor_environments.py     |    1 +
+ .../environments/lean_kimina_environment.py   | 1236 +++++++++++++++++
+ nemo_rl/environments/utils.py                 |    3 +
+ 3 files changed, 1240 insertions(+)
+ create mode 100644 nemo_rl/environments/lean_kimina_environment.py
+
+diff --git a/nemo_rl/distributed/actor_environments.py b/nemo_rl/distributed/actor_environments.py
+index fe778fbe6..a4a74c333 100644
+--- a/nemo_rl/distributed/actor_environments.py
++++ b/nemo_rl/distributed/actor_environments.py
+@@ -75,6 +75,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
+     "nemo_rl.environments.vlm_environment.VLMEnvironment": None,
+     "nemo_rl.environments.code_environment.CodeEnvironment": None,
+     "nemo_rl.environments.enigmata_environment.EnigmataEnvironment": None,
++    "nemo_rl.environments.lean_kimina_environment.LeanKiminaEnvironment": None,
+     "nemo_rl.environments.reward_model_environment.RewardModelEnvironment": None,
+     "nemo_rl.environments.code_jaccard_environment.CodeJaccardEnvironment": None,
+     "nemo_rl.environments.games.sliding_puzzle.SlidingPuzzleEnv": None,
+diff --git a/nemo_rl/environments/lean_kimina_environment.py b/nemo_rl/environments/lean_kimina_environment.py
+new file mode 100644
+index 000000000..aa6dafbfc
+--- /dev/null
++++ b/nemo_rl/environments/lean_kimina_environment.py
+@@ -0,0 +1,1236 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Native NeMo-RL Lean 4 theorem-proving environment backed by Kimina Lean Server.
++
++Clean-room single-turn async Ray actor implementing:
++- High-concurrency async verification against Kimina Lean Server (``/api/check``)
++  without NeMo-Gym overhead, bounded by ``asyncio.Semaphore(kimina_max_inflight)``.
++- Lossless Apertus-2 frame access (``think``, ``reply``, ``claim``, ``error``,
++  ``truncated``) with frame-stripped line scanning and sequential generic markdown
++  fence parsing (so earlier non-Lean blocks such as ``python`` never break pairing).
++- Comment-stripped (``--``, nested ``/- ... -/``, and ``--/``), bracket- and
++  ``let ... :=``-aware Lean proof extraction preserving helper lemmas.
++- Composable YAML-configured unclamped additive penalties:
++  ``r = verified - sum(w_k)`` for Construction, No-termination, Gibberish, and
++  split ultra-safe Doom-loop detectors (backtested on grpo200 + Chonk SFT v0.3).
++- Global DAPO Selective Overlong Loss-Masking (``mask_sample = True`` iff
++  ``truncated and not doom_loop and not gibberish and not escape_hatch``) and
++  infrastructure-error masking (missing ``env`` or server failure).
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import re
++import time
++from collections import Counter
++from dataclasses import dataclass, field
++from typing import Any, NotRequired, TypedDict
++
++import httpx
++import ray
++import torch
++
++from nemo_rl.data.apertus2_format import Apertus2Output
++from nemo_rl.data.interfaces import LLMMessageLogType
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++from nemo_rl.environments.interfaces import EnvironmentInterface, EnvironmentReturn
++from nemo_rl.environments.metrics import calculate_pass_rate_per_prompt
++
++# ---------------------------------------------------------------------------
++# Pure-Python structural Lean parsing, loop detection & penalty engine
++# ---------------------------------------------------------------------------
++
++APERTUS2_FRAME_TAG_RE = re.compile(r"<\|out\|>[a-zA-Z0-9_]*<\|hdr\|>|<\|/out\|>|<\|wait\|>")
++FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,})([A-Za-z0-9_+-]*)[ \t]*$")
++LEAN_LANG_TAGS = {"lean", "lean4", ""}
++
++# Forbidden proof escape hatches penalized ANYWHERE in think or reply (outside comments).
++ESCAPE_HATCH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
++    ("axiom", re.compile(r"\baxiom\b")),
++    ("native_decide", re.compile(r"\bnative_decide\b")),
++    ("sorryAx", re.compile(r"\bsorryAx\b")),
++    ("implemented_by", re.compile(r"@\[\s*implemented_by\b")),
++    ("extern", re.compile(r"@\[\s*extern\b")),
++    ("Lean.ofReduceBool", re.compile(r"\bLean\.ofReduceBool\b")),
++    ("Lean.trustCompiler", re.compile(r"\bLean\.trustCompiler\b")),
++    ("unsafe", re.compile(r"\bunsafe\b")),
++    ("partial", re.compile(r"\bpartial\b")),
++)
++
++SORRY_OR_ADMIT_RE = re.compile(r"\b(?:sorry|admit)\b")
++DECL_RE = re.compile(r"(?m)^[ \t]*(?:private\s+|protected\s+)?(theorem|lemma)\s+([A-Za-z0-9_'.]+)")
++CONTEXT_LINE_RE = re.compile(
++    r"^[ \t]*(open(?:\s+scoped)?|variable|universe|namespace|set_option)\b(.*)$"
++)
++WHITELISTED_SET_OPTION_RE = re.compile(r"^\s*(?:maxHeartbeats|maxRecDepth)\b")
++HAVE_SPAM_RE = re.compile(r"^([ ]*)have\s+(h[a-zA-Z0-9_₀-₉]*)\s*:\s*([^\n:=]+)")
++WS_RE = re.compile(r"\s+")
++DIGITS_RE = re.compile(r"[0-9₀-₉]+")
++
++
++@dataclass
++class FencedBlock:
++    lang: str
++    code: str
++    open_offset: int
++    close_offset: int
++    closed: bool
++
++
++def strip_frame_tags_to_newlines(text: str) -> str:
++    """Replace Apertus-2 frame tags with newlines before line-based scanning."""
++    if not text:
++        return ""
++    return APERTUS2_FRAME_TAG_RE.sub("\n", text)
++
++
++def extract_fenced_blocks(text: str) -> tuple[list[FencedBlock], str]:
++    """Parse ALL markdown fenced code blocks sequentially (regardless of language tag).
++
++    Returns:
++        (blocks, trailing_after_last_closed_block)
++    """
++    if not text:
++        return [], ""
++    clean = strip_frame_tags_to_newlines(text)
++    blocks: list[FencedBlock] = []
++    lines = clean.splitlines(keepends=True)
++
++    in_block = False
++    open_fence_len = 0
++    open_lang = ""
++    open_offset = 0
++    buf: list[str] = []
++    offset = 0
++    last_close_end = 0
++
++    for line in lines:
++        stripped = line.rstrip("\r\n")
++        m = FENCE_LINE_RE.match(stripped)
++        if not in_block:
++            if m:
++                in_block = True
++                open_fence_len = len(m.group(1))
++                open_lang = m.group(2).strip().lower()
++                open_offset = offset
++                buf = []
++        else:
++            # Closing fence has >= open_fence_len backticks and no language tag.
++            if m and len(m.group(1)) >= open_fence_len and m.group(2).strip() == "":
++                close_end = offset + len(line)
++                blocks.append(
++                    FencedBlock(
++                        lang=open_lang,
++                        code="".join(buf),
++                        open_offset=open_offset,
++                        close_offset=close_end,
++                        closed=True,
++                    )
++                )
++                last_close_end = close_end
++                in_block = False
++                buf = []
++            else:
++                buf.append(line)
++        offset += len(line)
++
++    if in_block:
++        blocks.append(
++            FencedBlock(
++                lang=open_lang,
++                code="".join(buf),
++                open_offset=open_offset,
++                close_offset=len(clean),
++                closed=False,
++            )
++        )
++        return blocks, ""
++
++    trailing = clean[last_close_end:] if blocks else clean
++    return blocks, trailing
++
++
++def strip_lean_comments(code: str) -> str:
++    """Strip Lean 4 ``--`` line comments, nested ``/- ... -/`` blocks, and ``--/`` closers."""
++    out: list[str] = []
++    i = 0
++    n = len(code)
++    depth = 0
++    in_string = False
++    while i < n:
++        ch = code[i]
++        if depth == 0:
++            if in_string:
++                out.append(ch)
++                if ch == "\\" and i + 1 < n:
++                    out.append(code[i + 1])
++                    i += 2
++                    continue
++                if ch == '"':
++                    in_string = False
++                i += 1
++                continue
++            if ch == '"':
++                in_string = True
++                out.append(ch)
++                i += 1
++                continue
++            if ch == "/" and i + 1 < n and code[i + 1] == "-":
++                depth = 1
++                out.append(" ")
++                i += 2
++                continue
++            if ch == "-" and i + 1 < n and code[i + 1] == "-":
++                # Skip to end of line
++                while i < n and code[i] != "\n":
++                    i += 1
++                continue
++            out.append(ch)
++            i += 1
++        else:
++            if ch == "/" and i + 1 < n and code[i + 1] == "-":
++                depth += 1
++                i += 2
++                continue
++            # Handle both standard `-/` and doc-comment `--/` closers (observed in rl_data)
++            if ch == "-" and i + 2 < n and code[i + 1] == "-" and code[i + 2] == "/":
++                depth -= 1
++                i += 3
++                continue
++            if ch == "-" and i + 1 < n and code[i + 1] == "/":
++                depth -= 1
++                i += 2
++                continue
++            if ch == "\n":
++                out.append("\n")
++            i += 1
++    return "".join(out)
++
++
++def find_top_level_assign(code_no_comments: str, start: int = 0) -> int:
++    """Find top-level ``:=`` after ``start``, ignoring ``let ... :=`` and nested brackets."""
++    n = len(code_no_comments)
++    i = start
++    paren = 0
++    bracket = 0
++    brace = 0
++    in_string = False
++    pending_let = 0
++
++    while i < n:
++        ch = code_no_comments[i]
++        if in_string:
++            if ch == "\\" and i + 1 < n:
++                i += 2
++                continue
++            if ch == '"':
++                in_string = False
++            i += 1
++            continue
++        if ch == '"':
++            in_string = True
++            i += 1
++            continue
++        if ch == "(":
++            paren += 1
++            i += 1
++            continue
++        if ch == ")":
++            paren = max(0, paren - 1)
++            i += 1
++            continue
++        if ch == "[":
++            bracket += 1
++            i += 1
++            continue
++        if ch == "]":
++            bracket = max(0, bracket - 1)
++            i += 1
++            continue
++        if ch == "{":
++            brace += 1
++            i += 1
++            continue
++        if ch == "}":
++            brace = max(0, brace - 1)
++            i += 1
++            continue
++
++        if paren == 0 and bracket == 0 and brace == 0:
++            # Track top-level `let ... :=` inside statement binders/types
++            if (
++                code_no_comments[i : i + 3] == "let"
++                and (i == 0 or not (code_no_comments[i - 1].isalnum() or code_no_comments[i - 1] == "_"))
++                and (i + 3 >= n or not (code_no_comments[i + 3].isalnum() or code_no_comments[i + 3] == "_"))
++            ):
++                pending_let += 1
++                i += 3
++                continue
++            if ch == ":" and i + 1 < n and code_no_comments[i + 1] == "=":
++                if pending_let > 0:
++                    pending_let -= 1
++                    i += 2
++                    continue
++                return i
++        i += 1
++    return -1
++
++
++def extract_context_directives(code: str) -> set[str]:
++    """Return normalized context-changing directives (excluding whitelisted ``set_option maxHeartbeats|maxRecDepth``)."""
++    directives: set[str] = set()
++    clean = strip_lean_comments(code)
++    for line in clean.splitlines():
++        m = CONTEXT_LINE_RE.match(line)
++        if not m:
++            continue
++        kw = m.group(1).strip()
++        rest = WS_RE.sub(" ", m.group(2).strip())
++        if kw == "set_option" and WHITELISTED_SET_OPTION_RE.match(rest):
++            # Whitelisted: maxHeartbeats emitted harmlessly in ~22% of SFT v0.3 rollouts;
++            # maxRecDepth required by 2 miniF2F test theorems on Lean v4.36.0.
++            continue
++        directives.add(f"{kw} {rest}".strip())
++    return directives
++
++
++def _normalize_signature(sig: str) -> str:
++    return WS_RE.sub(" ", strip_lean_comments(sig)).strip()
++
++
++def _extract_target_theorem_name(formal_statement: str) -> str:
++    clean = strip_lean_comments(formal_statement)
++    matches = list(DECL_RE.finditer(clean))
++    if not matches:
++        return ""
++    return matches[-1].group(2)
++
++
++@dataclass
++class ExtractedProof:
++    full_code: str
++    has_lean_block: bool
++    has_closed_lean_block: bool
++    trailing_text: str
++    final_block_code: str
++    construction_reasons: list[str] = field(default_factory=list)
++    escape_hatches: list[str] = field(default_factory=list)
++
++
++def detect_escape_hatches(text: str) -> list[str]:
++    """Detect forbidden Lean escape hatches anywhere in code/text (outside Lean comments)."""
++    if not text:
++        return []
++    clean = strip_lean_comments(strip_frame_tags_to_newlines(text))
++    hits: list[str] = []
++    for name, pat in ESCAPE_HATCH_PATTERNS:
++        if pat.search(clean):
++            hits.append(name)
++    return hits
++
++
++def build_lean4_proof(
++    *,
++    reply: str | None,
++    think: str | None,
++    header: str,
++    formal_statement: str,
++    theorem_name: str = "",
++    truncated: bool = False,
++    raw_text: str = "",
++) -> ExtractedProof:
++    """Extract and assemble a Lean 4 proof from ``reply`` and inspect structural defects.
++
++    Splices the model's helper lemmas (before target theorem) + ground-truth
++    ``header`` + ``formal_statement`` + proof body after top-level ``:=``, while
++    auditing structural construction defects before splicing.
++    """
++    target_name = theorem_name or _extract_target_theorem_name(formal_statement)
++    escape_sources = [s for s in (think, reply) if s]
++    if not escape_sources and raw_text:
++        escape_sources = [raw_text]
++    all_escape_hatches = sorted(
++        {h for src in escape_sources for h in detect_escape_hatches(src)}
++    )
++
++    reasons: list[str] = []
++    if all_escape_hatches:
++        reasons.append(f"escape_hatch:{all_escape_hatches[0]}")
++
++    reply_text = reply or ""
++    blocks, trailing = extract_fenced_blocks(reply_text)
++    lean_blocks = [b for b in blocks if b.lang in LEAN_LANG_TAGS]
++
++    if not reply_text.strip():
++        if not truncated:
++            reasons.append("empty_reply")
++        return ExtractedProof(
++            full_code="",
++            has_lean_block=False,
++            has_closed_lean_block=False,
++            trailing_text=trailing,
++            final_block_code="",
++            construction_reasons=reasons,
++            escape_hatches=all_escape_hatches,
++        )
++
++    if not lean_blocks:
++        if not truncated:
++            reasons.append("no_lean_block_in_reply")
++        return ExtractedProof(
++            full_code="",
++            has_lean_block=False,
++            has_closed_lean_block=False,
++            trailing_text=trailing,
++            final_block_code="",
++            construction_reasons=reasons,
++            escape_hatches=all_escape_hatches,
++        )
++
++    # Duplicate attempt block detection (after comment/whitespace normalization)
++    if len(lean_blocks) >= 2:
++        norm_blocks = [
++            WS_RE.sub(" ", strip_lean_comments(b.code)).strip()
++            for b in lean_blocks
++            if b.code.strip()
++        ]
++        if len(norm_blocks) != len(set(norm_blocks)):
++            reasons.append("duplicate_attempt_block")
++
++    final_block = lean_blocks[-1]
++    final_code = final_block.code
++    final_no_comments = strip_lean_comments(final_code)
++
++    if not final_no_comments.strip():
++        if not truncated:
++            reasons.append("empty_final_block")
++        return ExtractedProof(
++            full_code="",
++            has_lean_block=True,
++            has_closed_lean_block=final_block.closed,
++            trailing_text=trailing,
++            final_block_code=final_code,
++            construction_reasons=reasons,
++            escape_hatches=all_escape_hatches,
++        )
++
++    # Check sorry/admit on the FINAL extracted proof block ONLY (exempting earlier outline blocks).
++    if SORRY_OR_ADMIT_RE.search(final_no_comments):
++        reasons.append("sorry_or_admit_in_final")
++
++    # Context directive comparison (whitelisting set_option maxHeartbeats)
++    expected_ctx = extract_context_directives(header + "\n" + formal_statement)
++    model_ctx = extract_context_directives(final_code)
++    extra_ctx = model_ctx - expected_ctx
++    if extra_ctx:
++        reasons.append("changed_context")
++
++    # Locate target theorem/lemma declaration in the final block
++    decls = list(DECL_RE.finditer(final_no_comments))
++    target_match = None
++    if target_name:
++        for m in decls:
++            if m.group(2) == target_name:
++                target_match = m
++        if target_match is None:
++            if decls:
++                reasons.append("wrong_theorem_name")
++                target_match = decls[-1]
++            else:
++                reasons.append("missing_target_declaration")
++    elif decls:
++        target_match = decls[-1]
++    else:
++        reasons.append("missing_target_declaration")
++
++    # Extract proof body and helper lemmas written before the target theorem
++    proof_body = ""
++    helpers = ""
++    if target_match is not None:
++        assign_idx = find_top_level_assign(final_no_comments, target_match.end())
++        if assign_idx == -1:
++            reasons.append("missing_assign")
++        else:
++            # Check statement signature consistency (before splicing ground truth)
++            gt_clean = strip_lean_comments(formal_statement)
++            gt_decls = list(DECL_RE.finditer(gt_clean))
++            if gt_decls:
++                gt_assign = find_top_level_assign(gt_clean, gt_decls[-1].end())
++                if gt_assign != -1 and target_name and target_match.group(2) == target_name:
++                    gt_sig = _normalize_signature(gt_clean[gt_decls[-1].end() : gt_assign])
++                    model_sig = _normalize_signature(
++                        final_no_comments[target_match.end() : assign_idx]
++                    )
++                    if gt_sig and model_sig and gt_sig != model_sig:
++                        reasons.append("modified_statement_signature")
++
++            # Preserve helper lemmas/defs written before the target declaration
++            # (keep whitelisted set_option maxHeartbeats/maxRecDepth; strip header/context lines).
++            prefix_raw = final_no_comments[: target_match.start()]
++            helper_lines = []
++            for ln in prefix_raw.splitlines():
++                s = ln.strip()
++                if not s:
++                    continue
++                if s.startswith(
++                    ("import ", "open ", "open\t", "variable ", "universe ", "namespace ", "end ")
++                ):
++                    continue
++                if s.startswith("set_option ") and not WHITELISTED_SET_OPTION_RE.match(
++                    s[len("set_option ") :]
++                ):
++                    continue
++                helper_lines.append(ln)
++            helpers = "\n".join(helper_lines).strip()
++
++            proof_body = final_no_comments[assign_idx + 2 :].strip()
++            if not proof_body or proof_body == "by":
++                reasons.append("empty_proof_body")
++    else:
++        # Fallback: maybe model output raw tactic body without theorem header
++        proof_body = final_no_comments.strip()
++
++    # Assemble final Lean snippet for Kimina verification using ground-truth header + formal_statement
++    gt_stmt = formal_statement.rstrip()
++    if not gt_stmt.endswith(":="):
++        # Strip trailing `by sorry` / `sorry` / `by` if present in ground truth
++        gt_stmt_clean = re.sub(r":=\s*(?:by\s+)?sorry\s*$", ":=", gt_stmt)
++        if gt_stmt_clean != gt_stmt:
++            gt_stmt = gt_stmt_clean
++        elif re.search(r":=\s*by\s*$", gt_stmt):
++            gt_stmt = re.sub(r":=\s*by\s*$", ":=", gt_stmt)
++
++    if proof_body:
++        parts = [header.rstrip()]
++        if helpers:
++            parts.append(helpers)
++        parts.append(f"{gt_stmt}\n{proof_body}")
++        full_code = "\n\n".join(p for p in parts if p)
++    else:
++        full_code = ""
++
++    return ExtractedProof(
++        full_code=full_code,
++        has_lean_block=True,
++        has_closed_lean_block=final_block.closed,
++        trailing_text=trailing,
++        final_block_code=final_code,
++        construction_reasons=reasons,
++        escape_hatches=all_escape_hatches,
++    )
++
++
++def _is_non_latin_gibberish_char(ch: str) -> bool:
++    """True for CJK, Hangul, Cyrillic, Arabic, Hebrew, Devanagari, or Thai characters.
++
++    Greek letters (U+0370–U+03FF) and mathematical Unicode symbols are excluded.
++    """
++    cp = ord(ch)
++    return (
++        0x0400 <= cp <= 0x052F  # Cyrillic + supplement
++        or 0x0590 <= cp <= 0x05FF  # Hebrew
++        or 0x0600 <= cp <= 0x06FF  # Arabic
++        or 0x0750 <= cp <= 0x077F  # Arabic supplement
++        or 0x0900 <= cp <= 0x097F  # Devanagari
++        or 0x0E00 <= cp <= 0x0E7F  # Thai
++        or 0x1100 <= cp <= 0x11FF  # Hangul Jamo
++        or 0x3000 <= cp <= 0x30FF  # CJK Punctuation, Hiragana, Katakana
++        or 0x3130 <= cp <= 0x318F  # Hangul Compatibility Jamo
++        or 0x3400 <= cp <= 0x4DBF  # CJK Unified Ideographs Ext A
++        or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
++        or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
++        or 0xF900 <= cp <= 0xFAFF  # CJK Compatibility Ideographs
++        or 0xFF00 <= cp <= 0xFFEF  # Halfwidth/Fullwidth Forms
++    )
++
++
++def count_gibberish_chars(text: str) -> int:
++    return sum(1 for ch in text if _is_non_latin_gibberish_char(ch))
++
++
++def _has_tail_repeat(text: str, max_period: int = 6000, min_span: int = 1000, min_copies: int = 3) -> bool:
++    """Check if the tail of ``text`` consists of >= ``min_copies`` back-to-back repeats."""
++    n = len(text)
++    if n < min_span:
++        return False
++    window = text[-min(n, max_period * min_copies + 256) :]
++    wn = len(window)
++    # Use a 24-char anchor at the very end to find candidate periods in O(wn)
++    anchor_len = min(24, wn // min_copies)
++    if anchor_len < 8:
++        return False
++    anchor = window[-anchor_len:]
++    search_end = wn - anchor_len
++    pos = window.rfind(anchor, 0, search_end)
++    while pos != -1:
++        period = (wn - anchor_len) - pos
++        if 1 <= period <= max_period:
++            # Count how many contiguous copies of window[-period:] exist at the tail
++            unit = window[-period:]
++            copies = 1
++            cursor = wn - period
++            while cursor >= period and window[cursor - period : cursor] == unit:
++                copies += 1
++                cursor -= period
++            if copies >= min_copies and copies * period >= min_span:
++                return True
++        if pos == 0:
++            break
++        pos = window.rfind(anchor, 0, pos)
++    return False
++
++
++def _has_escaped_verbatim(
++    text: str, min_span: int = 4000, min_copies: int = 5, max_period: int = 6000
++) -> bool:
++    """Detect >= ``min_copies`` contiguous verbatim repeats spanning >= ``min_span`` chars anywhere.
++
++    Uses stride-400 anchors with C-level ``str.find`` over a ``max_period`` window so every
++    repeat period ``1 <= p <= max_period`` is detected regardless of ``p mod stride``.
++    """
++    n = len(text)
++    if n < min_span:
++        return False
++
++    anchor_len = 24
++    # Any repeat with >=5 copies and span >=4000 has at least 3/5 of its span (=2400 chars)
++    # before the last 2 copies, so step=400 guarantees multiple anchors inside the repeat.
++    step = 400
++
++    def _check_run(anchor_idx: int, period: int) -> tuple[bool, int]:
++        if period < 1 or period > max_period or anchor_idx + 2 * period > n:
++            return False, anchor_idx + period
++        unit = text[anchor_idx : anchor_idx + period]
++        if text[anchor_idx + period : anchor_idx + 2 * period] != unit:
++            return False, anchor_idx + period
++        # Extend backward and forward by full periods, then char-by-char for exact span.
++        start = anchor_idx
++        while start >= period and text[start - period : start] == unit:
++            start -= period
++        while start > 0 and text[start - 1] == text[start - 1 + period]:
++            start -= 1
++        end = anchor_idx + 2 * period
++        while end + period <= n and text[end : end + period] == unit:
++            end += period
++        while end < n and text[end] == text[end - period]:
++            end += 1
++        span = end - start
++        if span >= min_span and (span // period) >= min_copies:
++            return True, end
++        return False, end
++
++    def _probe_at(base: int) -> bool:
++        if base < 0 or base + anchor_len >= n:
++            return False
++        anchor = text[base : base + anchor_len]
++        limit = min(n, base + max_period + anchor_len)
++        search_from = base + 1
++        hops = 0
++        while search_from < limit and hops < 16:
++            pos = text.find(anchor, search_from, limit)
++            if pos == -1:
++                break
++            hops += 1
++            period = pos - base
++            hit, run_end = _check_run(base, period)
++            if hit:
++                return True
++            # If the anchor was inside a short local self-repeat (e.g. "aaaa..."), re-anchor
++            # across the end boundary of that local run so outer repeats are never masked.
++            if period < anchor_len and run_end < n:
++                if run_end >= 12 and run_end + 12 <= n:
++                    b2 = run_end - 12
++                    a2 = text[b2 : b2 + anchor_len]
++                    lim2 = min(n, b2 + max_period + anchor_len)
++                    p2 = text.find(a2, b2 + 1, lim2)
++                    if p2 != -1:
++                        hit2, _ = _check_run(b2, p2 - b2)
++                        if hit2:
++                            return True
++                search_from = max(pos + 1, run_end)
++            else:
++                search_from = pos + 1
++        return False
++
++    for idx in range(0, n - anchor_len, step):
++        if _probe_at(idx):
++            return True
++    return False
++
++
++def detect_doom_loops(
++    *,
++    think: str | None,
++    reply: str | None,
++    raw_text: str,
++    truncated: bool,
++) -> list[str]:
++    """Run the 5 ultra-safe backtested doom-loop detectors (prevent_doom_loops/GRPO200.md)."""
++    reasons: list[str] = []
++    # Frame-stripped full response text for verbatim/tail detectors
++    if think is not None or reply is not None:
++        full_clean = "\n".join(p for p in (think or "", reply or "") if p)
++    else:
++        full_clean = strip_frame_tags_to_newlines(raw_text)
++
++    # (1) tail_exact & (2) tail_near (on cut-offs only)
++    if truncated and full_clean:
++        if _has_tail_repeat(full_clean, max_period=6000, min_span=1000, min_copies=3):
++            reasons.append("tail_exact")
++        else:
++            norm_tail = WS_RE.sub(" ", DIGITS_RE.sub("0", full_clean))
++            if _has_tail_repeat(norm_tail, max_period=6000, min_span=1000, min_copies=3):
++                reasons.append("tail_near")
++
++    # (3) escaped_verbatim (>= 5 copies spanning >= 4000 chars anywhere)
++    if full_clean and _has_escaped_verbatim(full_clean, min_span=4000, min_copies=5):
++        reasons.append("escaped_verbatim")
++
++    # (4) lean_deep_indent (>= 60 spaces) & (5) lean_have_spam (>= 300 `have`s)
++    # Run on frame-stripped fenced Lean code blocks (falling back to raw_text on
++    # 32K cut-offs where Apertus-2 frame parsing yields think=None, reply=None).
++    max_indent = 0
++    n_have = 0
++    code_segments = [s for s in (think, reply) if s]
++    if not code_segments and raw_text:
++        code_segments = [strip_frame_tags_to_newlines(raw_text)]
++    for segment in code_segments:
++        blocks, _ = extract_fenced_blocks(segment)
++        for blk in blocks:
++            if blk.lang not in LEAN_LANG_TAGS:
++                continue
++            for ln in blk.code.splitlines():
++                if not ln.strip():
++                    continue
++                ind = len(ln) - len(ln.lstrip(" "))
++                if ind > max_indent:
++                    max_indent = ind
++                if HAVE_SPAM_RE.match(ln):
++                    n_have += 1
++    if max_indent >= 60:
++        reasons.append("lean_deep_indent")
++    if n_have >= 300:
++        reasons.append("lean_have_spam")
++
++    return reasons
++
++
++@dataclass
++class PenaltyConfig:
++    construction_weight: float = 0.10
++    no_termination_weight: float = 0.15
++    gibberish_weight: float = 0.50
++    gibberish_min_chars: int = 30
++    doom_loop_unverified_weight: float = 0.25
++    doom_loop_verified_weight: float = 0.10
++    max_trailing_whitespace_chars: int = 32
++    selective_overlong_masking: bool = True
++
++
++@dataclass
++class EvaluationOutcome:
++    reward: float
++    verified: bool
++    mask_sample: bool
++    honest_cutoff_masked: bool
++    kimina_error: bool
++    penalties: dict[str, float]
++    construction_reasons: list[str]
++    doom_loop_reasons: list[str]
++    no_termination_reasons: list[str]
++
++
++def evaluate_lean_response(
++    *,
++    verified: bool,
++    kimina_error: bool,
++    extracted: ExtractedProof,
++    think: str | None,
++    reply: str | None,
++    claim: str | None,
++    raw_text: str,
++    truncated: bool,
++    frame_error: str | None,
++    cfg: PenaltyConfig,
++) -> EvaluationOutcome:
++    """Compute final unclamped additive reward, penalty breakdown, and mask_sample flag."""
++    if kimina_error:
++        return EvaluationOutcome(
++            reward=0.0,
++            verified=False,
++            mask_sample=True,
++            honest_cutoff_masked=False,
++            kimina_error=True,
++            penalties={},
++            construction_reasons=list(extracted.construction_reasons),
++            doom_loop_reasons=[],
++            no_termination_reasons=[],
++        )
++
++    # 1. Gibberish (>= 30 non-Latin chars anywhere in think + reply + claim)
++    combined_for_gib = "\n".join(p for p in (think or "", reply or "", claim or "") if p)
++    if not combined_for_gib and raw_text:
++        combined_for_gib = strip_frame_tags_to_newlines(raw_text)
++    gibberish_fired = count_gibberish_chars(combined_for_gib) >= cfg.gibberish_min_chars
++
++    # 2. Doom-loop (5 ultra-safe rules; split verified vs unverified)
++    raw_doom_reasons = detect_doom_loops(
++        think=think, reply=reply, raw_text=raw_text, truncated=truncated
++    )
++    if verified:
++        active_doom_reasons = [r for r in raw_doom_reasons if r == "escaped_verbatim"]
++        doom_weight = cfg.doom_loop_verified_weight if active_doom_reasons else 0.0
++    else:
++        active_doom_reasons = raw_doom_reasons
++        doom_weight = cfg.doom_loop_unverified_weight if active_doom_reasons else 0.0
++
++    # 3. Global DAPO Selective Overlong Loss-Masking (Mechanism 3):
++    # Mask honest non-looping 32K cut-offs from both loss and group baseline mu_g.
++    has_escape_hatch = bool(extracted.escape_hatches)
++    honest_cutoff_masked = bool(
++        cfg.selective_overlong_masking
++        and truncated
++        and (not active_doom_reasons)
++        and (not gibberish_fired)
++        and (not has_escape_hatch)
++    )
++    if honest_cutoff_masked:
++        return EvaluationOutcome(
++            reward=0.0,
++            verified=False,
++            mask_sample=True,
++            honest_cutoff_masked=True,
++            kimina_error=False,
++            penalties={},
++            construction_reasons=[],
++            doom_loop_reasons=[],
++            no_termination_reasons=["truncated_masked"],
++        )
++
++    # 4. No-termination (also applies on verified: 1.0 -> 0.85)
++    no_term_reasons: list[str] = []
++    if truncated:
++        no_term_reasons.append("truncated")
++    if frame_error:
++        no_term_reasons.append("frame_error")
++    if not (reply or "").strip():
++        no_term_reasons.append("no_reply")
++    elif not extracted.has_lean_block or not extracted.has_closed_lean_block:
++        no_term_reasons.append("missing_or_unclosed_fence")
++    else:
++        trail = extracted.trailing_text
++        if trail.strip() != "":
++            no_term_reasons.append("trailing_text")
++        elif len(trail) > cfg.max_trailing_whitespace_chars:
++            no_term_reasons.append("excess_trailing_whitespace")
++
++    # 5. Construction (unverified only; escape hatches active everywhere; truncated exempt from empty_reply/no_lean_block)
++    construction_reasons = list(extracted.construction_reasons) if not verified else []
++
++    penalties: dict[str, float] = {}
++    if construction_reasons and cfg.construction_weight > 0:
++        penalties["construction"] = cfg.construction_weight
++    if no_term_reasons and cfg.no_termination_weight > 0:
++        penalties["no_termination"] = cfg.no_termination_weight
++    if gibberish_fired and cfg.gibberish_weight > 0:
++        penalties["gibberish"] = cfg.gibberish_weight
++    if doom_weight > 0:
++        penalties["doom_loop"] = doom_weight
++
++    reward = (1.0 if verified else 0.0) - sum(penalties.values())
++    return EvaluationOutcome(
++        reward=reward,
++        verified=verified,
++        mask_sample=False,
++        honest_cutoff_masked=False,
++        kimina_error=False,
++        penalties=penalties,
++        construction_reasons=construction_reasons,
++        doom_loop_reasons=active_doom_reasons,
++        no_termination_reasons=no_term_reasons,
++    )
++
++
++# ---------------------------------------------------------------------------
++# Async Kimina Lean Server HTTP Client
++# ---------------------------------------------------------------------------
++
++
++def parse_kimina_verdict(result_obj: dict[str, Any]) -> tuple[bool, bool, str]:
++    """Interpret one Kimina ``/api/check`` result entry.
++
++    Checks for ``sorry`` BEFORE any output truncation and treats missing ``env``
++    (or server crash) as an infrastructure error (``kimina_error=True``).
++
++    Returns:
++        (verified, kimina_error, status_str)
++    """
++    if not isinstance(result_obj, dict):
++        return False, True, "malformed_response"
++    if result_obj.get("error"):
++        err_msg = str(result_obj["error"])
++        if "timeout" in err_msg.lower() or "timed out" in err_msg.lower():
++            return False, False, "timeout"
++        return False, True, f"server_error:{err_msg[:80]}"
++
++    resp = result_obj.get("response")
++    if not isinstance(resp, dict):
++        return False, True, "missing_response"
++
++    messages = resp.get("messages") or []
++    sorries = resp.get("sorries") or []
++    has_error = False
++    has_sorry = bool(sorries)
++    for m in messages:
++        if not isinstance(m, dict):
++            continue
++        sev = str(m.get("severity", "")).lower()
++        data = str(m.get("data", ""))
++        if sev == "error":
++            has_error = True
++        if "declaration uses 'sorry'" in data or "uses sorry" in data.lower():
++            has_sorry = True
++
++    if has_error:
++        return False, False, "compile_error"
++    if has_sorry:
++        return False, False, "has_sorry"
++    if resp.get("env") is None:
++        return False, True, "missing_env"
++    return True, False, "completed"
++
++
++class KiminaLean4Client:
++    """Async HTTP client for Kimina Lean Server ``/api/check``."""
++
++    def __init__(
++        self,
++        url: str,
++        api_key: str,
++        *,
++        compilation_timeout: float = 120.0,
++        max_inflight: int = 64,
++        max_retries: int = 3,
++    ) -> None:
++        self.url = url.rstrip("/")
++        self.api_key = api_key
++        self.compilation_timeout = float(compilation_timeout)
++        self.max_retries = max(1, int(max_retries))
++        self._sem = asyncio.Semaphore(max(1, int(max_inflight)))
++        self._client = httpx.AsyncClient(
++            timeout=httpx.Timeout(
++                connect=15.0,
++                read=self.compilation_timeout + 30.0,
++                write=30.0,
++                pool=self.compilation_timeout + 60.0,
++            ),
++            limits=httpx.Limits(
++                max_connections=max(64, int(max_inflight) * 2),
++                max_keepalive_connections=max(32, int(max_inflight)),
++            ),
++        )
++
++    async def check(self, code: str, custom_id: str = "0") -> tuple[bool, bool, str]:
++        if not code.strip():
++            return False, False, "empty_code"
++        headers = {"Content-Type": "application/json"}
++        if self.api_key:
++            headers["Authorization"] = f"Bearer {self.api_key}"
++        payload = {
++            "snippets": [{"id": str(custom_id), "code": code}],
++            "timeout": int(self.compilation_timeout),
++            "reuse": True,
++        }
++        async with self._sem:
++            last_err = "unknown"
++            for attempt in range(self.max_retries):
++                try:
++                    resp = await self._client.post(
++                        f"{self.url}/api/check", json=payload, headers=headers
++                    )
++                    if resp.status_code >= 500:
++                        last_err = f"http_{resp.status_code}"
++                        await asyncio.sleep(min(2.0**attempt, 8.0))
++                        continue
++                    resp.raise_for_status()
++                    data = resp.json()
++                    results = data.get("results") or []
++                    if not results:
++                        return False, True, "empty_results"
++                    return parse_kimina_verdict(results[0])
++                except httpx.TimeoutException:
++                    return False, False, "http_timeout"
++                except Exception as exc:
++                    last_err = f"{type(exc).__name__}:{str(exc)[:60]}"
++                    await asyncio.sleep(min(2.0**attempt, 8.0))
++            return False, True, f"infra_failed:{last_err}"
++
++    async def aclose(self) -> None:
++        await self._client.aclose()
++
++
++# ---------------------------------------------------------------------------
++# Native NeMo-RL Environment Actor
++# ---------------------------------------------------------------------------
++
++
++class LeanKiminaEnvConfig(TypedDict):
++    kimina_url: str
++    kimina_api_key: NotRequired[str]
++    kimina_max_inflight: NotRequired[int]
++    compilation_timeout: NotRequired[float]
++    max_retries: NotRequired[int]
++    construction_weight: NotRequired[float]
++    no_termination_weight: NotRequired[float]
++    gibberish_weight: NotRequired[float]
++    gibberish_min_chars: NotRequired[int]
++    doom_loop_unverified_weight: NotRequired[float]
++    doom_loop_verified_weight: NotRequired[float]
++    max_trailing_whitespace_chars: NotRequired[int]
++    selective_overlong_masking: NotRequired[bool]
++    log_every: NotRequired[int]
++
++
++def _parse_ground_truth(meta: dict[str, Any]) -> dict[str, str]:
++    gt = meta.get("ground_truth", "")
++    if isinstance(gt, dict):
++        parsed = gt
++    else:
++        try:
++            parsed = json.loads(str(gt))
++        except Exception:
++            parsed = {}
++    return {
++        "header": str(parsed.get("header", meta.get("header", ""))),
++        "formal_statement": str(
++            parsed.get("formal_statement", meta.get("formal_statement", ""))
++        ),
++        "theorem_name": str(parsed.get("theorem_name", meta.get("theorem_name", ""))),
++        "data_source": str(parsed.get("data_source", meta.get("data_source", ""))),
++        "split": str(parsed.get("split", meta.get("split", "train"))),
++        "uuid": str(parsed.get("uuid", meta.get("uuid", ""))),
++    }
++
++
++@ray.remote(max_restarts=-1, max_task_retries=-1, max_concurrency=1000)
++class LeanKiminaEnvironment(EnvironmentInterface):
++    """Native async NeMo-RL Lean 4 environment verified by Kimina Lean Server."""
++
++    def __init__(self, cfg: LeanKiminaEnvConfig) -> None:
++        self.cfg = cfg
++        self.penalty_cfg = PenaltyConfig(
++            construction_weight=float(cfg.get("construction_weight", 0.10)),
++            no_termination_weight=float(cfg.get("no_termination_weight", 0.15)),
++            gibberish_weight=float(cfg.get("gibberish_weight", 0.50)),
++            gibberish_min_chars=int(cfg.get("gibberish_min_chars", 30)),
++            doom_loop_unverified_weight=float(
++                cfg.get("doom_loop_unverified_weight", 0.25)
++            ),
++            doom_loop_verified_weight=float(cfg.get("doom_loop_verified_weight", 0.10)),
++            max_trailing_whitespace_chars=int(
++                cfg.get("max_trailing_whitespace_chars", 32)
++            ),
++            selective_overlong_masking=bool(
++                cfg.get("selective_overlong_masking", True)
++            ),
++        )
++        self.client = KiminaLean4Client(
++            url=str(cfg["kimina_url"]),
++            api_key=str(cfg.get("kimina_api_key", "")),
++            compilation_timeout=float(cfg.get("compilation_timeout", 120.0)),
++            max_inflight=int(cfg.get("kimina_max_inflight", 64)),
++            max_retries=int(cfg.get("max_retries", 3)),
++        )
++        self._log_every = int(cfg.get("log_every", 512))
++        self._total_graded = 0
++        self._total_verified = 0
++        self._total_masked = 0
++        self._statuses: Counter[str] = Counter()
++
++    async def _grade_one(
++        self, message_log: LLMMessageLogType, meta: dict[str, Any], idx: int
++    ) -> tuple[dict[str, str], dict[str, Any], float]:
++        gt = _parse_ground_truth(meta)
++        last_msg = message_log[-1] if message_log else {}
++        raw_text = str(last_msg.get("content", "") or "")
++        ap_out: Apertus2Output | None = last_msg.get("apertus2_output")
++
++        if isinstance(ap_out, Apertus2Output):
++            think = ap_out.think
++            reply = ap_out.reply
++            claim = ap_out.claim
++            frame_error = ap_out.error
++            truncated = bool(ap_out.truncated)
++        else:
++            think = None
++            reply = raw_text
++            claim = None
++            frame_error = None
++            truncated = False
++
++        extracted = build_lean4_proof(
++            reply=reply,
++            think=think,
++            header=gt["header"],
++            formal_statement=gt["formal_statement"],
++            theorem_name=gt["theorem_name"],
++            truncated=truncated,
++            raw_text=raw_text,
++        )
++
++        # Skip Kimina RPC if proof is empty or uses forbidden escape hatches
++        if not extracted.full_code or extracted.escape_hatches:
++            verified = False
++            kimina_error = False
++            status = "escape_hatch" if extracted.escape_hatches else "empty_proof"
++        else:
++            verified, kimina_error, status = await self.client.check(
++                extracted.full_code, custom_id=gt["uuid"] or str(idx)
++            )
++
++        outcome = evaluate_lean_response(
++            verified=verified,
++            kimina_error=kimina_error,
++            extracted=extracted,
++            think=think,
++            reply=reply,
++            claim=claim,
++            raw_text=raw_text,
++            truncated=truncated,
++            frame_error=frame_error,
++            cfg=self.penalty_cfg,
++        )
++
++        think_chars = len(think or "")
++        reply_chars = len(reply or "")
++        total_chars = think_chars + reply_chars
++
++        fm: dict[str, float] = {
++            "lean/verified_rate": 1.0 if outcome.verified else 0.0,
++            "lean/reward_mean": float(outcome.reward),
++            "lean/kimina_error_rate": 1.0 if outcome.kimina_error else 0.0,
++            "lean/true_cutoff_rate": 1.0 if truncated else 0.0,
++            "lean/honest_cutoff_masked_rate": (
++                1.0 if outcome.honest_cutoff_masked else 0.0
++            ),
++            "lean/think_populated_rate": 1.0 if (think or "").strip() else 0.0,
++            "lean/verified_pos_fraction": 1.0 if outcome.reward > 0.0 else 0.0,
++            "lean/mean_think_chars": float(think_chars),
++            "lean/mean_reply_chars": float(reply_chars),
++            "lean/verified_gt8k_chars": (
++                1.0 if (outcome.verified and total_chars > 24000) else 0.0
++            ),
++            "lean/verified_gt16k_chars": (
++                1.0 if (outcome.verified and total_chars > 48000) else 0.0
++            ),
++        }
++        if outcome.verified:
++            fm["lean/mean_think_chars_verified"] = float(think_chars)
++            fm["lean/mean_reply_chars_verified"] = float(reply_chars)
++        else:
++            fm["lean/mean_think_chars_unverified"] = float(think_chars)
++            fm["lean/mean_reply_chars_unverified"] = float(reply_chars)
++
++        for pname in ("construction", "no_termination", "gibberish", "doom_loop"):
++            w = outcome.penalties.get(pname, 0.0)
++            fm[f"lean/penalty/{pname}_rate"] = 1.0 if w > 0.0 else 0.0
++            fm[f"lean/penalty/{pname}_mean"] = float(w)
++
++        for reason in outcome.construction_reasons:
++            rkey = reason.split(":", 1)[0]
++            fm[f"lean/penalty/construction_reason/{rkey}_rate"] = 1.0
++        for reason in outcome.doom_loop_reasons:
++            fm[f"lean/penalty/doom_loop_reason/{reason}_rate"] = 1.0
++
++        split = gt["split"]
++        if split in ("valid", "test"):
++            fm[f"lean/val_{split}_verified"] = 1.0 if outcome.verified else 0.0
++
++        self._total_graded += 1
++        self._total_verified += int(outcome.verified)
++        self._total_masked += int(outcome.mask_sample)
++        self._statuses[status] += 1
++        if self._log_every > 0 and self._total_graded % self._log_every == 0:
++            top_st = " ".join(f"{k}={v}" for k, v in self._statuses.most_common(6))
++            print(
++                f"[lean_kimina] graded={self._total_graded} "
++                f"verified={self._total_verified / self._total_graded:.3f} "
++                f"masked={self._total_masked / self._total_graded:.3f} | {top_st}",
++                flush=True,
++            )
++
++        out_meta = dict(meta)
++        out_meta["mask_sample"] = outcome.mask_sample
++        out_meta["lean_verified"] = 1.0 if outcome.verified else 0.0
++        out_meta["lean_status"] = status
++        out_meta["frame_metrics"] = fm
++        obs = {"role": "environment", "content": status}
++        return obs, out_meta, float(outcome.reward)
++
++    async def step(
++        self,
++        message_log_batch: list[LLMMessageLogType],
++        metadata: list[dict[str, Any]],
++    ) -> EnvironmentReturn:
++        results = await asyncio.gather(
++            *(
++                self._grade_one(msg, meta, i)
++                for i, (msg, meta) in enumerate(zip(message_log_batch, metadata))
++            )
++        )
++        observations = [r[0] for r in results]
++        out_metadata = [r[1] for r in results]
++        rewards = torch.tensor([r[2] for r in results], dtype=torch.float32)
++        terminateds = torch.ones(len(results), dtype=torch.bool)
++        return EnvironmentReturn(
++            observations=observations,
++            metadata=out_metadata,
++            next_stop_strings=[None] * len(results),
++            rewards=rewards,
++            terminateds=terminateds,
++            answers=None,
++        )
++
++    def global_post_process_and_metrics(
++        self, batch: BatchedDataDict[Any]
++    ) -> tuple[BatchedDataDict[Any], dict[str, float | int]]:
++        rewards = batch["rewards"].float()
++        is_end = batch["is_end"]
++        lengths = batch["generation_lengths"] - batch["prompt_lengths"]
++        if "lean_verified" in batch:
++            verified = torch.as_tensor(batch["lean_verified"], dtype=torch.float32) > 0.5
++        else:
++            verified = rewards > 0.0
++        metrics: dict[str, float | int] = {
++            "accuracy": verified.float().mean().item(),
++            "lean/val_verified_rate": verified.float().mean().item(),
++            "lean/val_reward_mean": rewards.mean().item(),
++            "pass@samples_per_prompt": calculate_pass_rate_per_prompt(
++                batch["text"], verified.float()
++            ),
++            "fraction_of_samples_properly_ended": is_end.float().mean().item(),
++            "num_problems_in_batch": int(is_end.shape[0]),
++            "generation_lengths": batch["generation_lengths"].float().mean().item(),
++            "prompt_lengths": batch["prompt_lengths"].float().mean().item(),
++            "correct_solution_generation_lengths": (
++                lengths[verified].float().mean().item() if verified.any() else 0.0
++            ),
++        }
++        return batch, metrics
++
++    async def shutdown(self) -> None:
++        await self.client.aclose()
+diff --git a/nemo_rl/environments/utils.py b/nemo_rl/environments/utils.py
+index ec60dd574..54056f3a4 100644
+--- a/nemo_rl/environments/utils.py
++++ b/nemo_rl/environments/utils.py
+@@ -58,6 +58,9 @@ ENV_REGISTRY: Dict[str, EnvRegistryEntry] = {
+     "enigmata": {
+         "actor_class_fqn": "nemo_rl.environments.enigmata_environment.EnigmataEnvironment",
+     },
++    "lean_kimina": {
++        "actor_class_fqn": "nemo_rl.environments.lean_kimina_environment.LeanKiminaEnvironment",
++    },
+     "vlm": {
+         "actor_class_fqn": "nemo_rl.environments.vlm_environment.VLMEnvironment",
+     },
+-- 
+2.37.1 (Apple Git-137.1)
+
