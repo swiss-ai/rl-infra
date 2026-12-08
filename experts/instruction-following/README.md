@@ -14,16 +14,28 @@ The recipes use `context_parallel.preserve_recipe: true`. Their explicit packing
 
 Generated episodes live in personal Store under `/capstor/store/cscs/swissai/infra01/users/$USER/datasets/ifgym/outputs/`. They must be wrapped for `NemoGymDataset` before a standard expert launch. The curriculum wrapper performs this conversion in its existing workflow.
 
+To regenerate RL episodes, point the expert wrapper at a readable input root containing `source-datasets/*/eligible_seed_tasks.jsonl` and `related-chains/chains.jsonl`. The verified current personal Store input pool is group-readable to `infra01`; it has not been established as identical to older shared pools. Set `INPUT_ROOT` to the intended pool and run from the `rl-infra` checkout:
+
+```bash
+INPUT_ROOT=/path/to/verified/ifgym/inputs
+python3.11 experts/instruction-following/scripts/generate_dataset.py \
+  --inputs-root "$INPUT_ROOT" --train-total 3000 --profile mixed \
+  --non-verifiable-ratio 0.3 --dry-run
+```
+
+The wrapper uses the parent IF-Gym checkout and its configs. Set `IFGYM_ROOT` or `--ifgym-root` if it is not the parent directory. `IFGYM_PYTHON` selects a Python with the parent project's dependencies and is also the default job Python; `--python-bin` can select another job Python. The work root defaults to `/iopsstor/scratch/cscs/$USER/datasets/ifgym`; `--work-root` may select another CSCS scratch path. The parent frontend supports size, seed, profiles and common or per-type overrides. Pass `--submit` to submit a job. New resolved configs and separate single, random and correlated outputs remain on scratch. Use `prepare_datasets.py` afterward to wrap the generated episodes for Nemo Gym. The existing wrapped personal Store files are not group-readable.
+
 For standard expert tasks, prepare the full dataset in a compute allocation:
 
 ```bash
-export RL_DATA_DIR=/capstor/store/cscs/swissai/infra01/users/$USER/datasets
+export RL_DATA_DIR="$SCRATCH/datasets"
+export RAW_DATA_ROOT="/capstor/store/cscs/swissai/infra01/users/$USER/datasets/ifgym/outputs/rl-v1"
 python3.11 experts/instruction-following/scripts/prepare_datasets.py \
-  --generated-root "$RL_DATA_DIR/ifgym/outputs/rl-v1" \
+  --generated-root "$RAW_DATA_ROOT" \
   --output-root "$RL_DATA_DIR/ifgym/nemo-gym/rl-v1"
 ```
 
-The expert reads wrapped `single/train.jsonl` and `single/validation.jsonl`. Override `data.train.data_path` and `data.validation.data_path` to select another prepared phase. Missing files fail preflight. Direct Clariden expert launches default `RL_DATA_DIR` to the personal datasets directory above.
+The expert reads wrapped `single/train.jsonl` and `single/validation.jsonl`. Override `data.train.data_path` and `data.validation.data_path` to select another prepared phase. Missing files fail preflight. Direct Clariden expert launches default `RL_DATA_DIR` to `$SCRATCH/datasets`; durable raw datasets remain in personal Store.
 
 ## Launch
 
@@ -39,7 +51,7 @@ The ordered single → multi curriculum needs checkpoint handoffs, dataset conve
 
 ```bash
 bash experts/instruction-following/scripts/runtime/launch-clariden.sh \
-  --model apertus8b --dataset-root "$RL_DATA_DIR/ifgym/outputs/rl-v1"
+  --model apertus8b --dataset-root "$RAW_DATA_ROOT"
 bash experts/instruction-following/scripts/runtime/launch-kisti.sh \
   --model chonk-v2 --dataset-root /appsdata/$USER/datasets/ifgym/outputs/rl-v1 \
   --rollout-save-interval 20 --setup-inode-budget "$AUDITED_INODE_BUDGET"
@@ -74,3 +86,12 @@ The bounded Chonk test uses `SIZE=8+3` for 11 nodes, 8 trainers and 3 vLLM repli
 Custom documentation and the migration trail live in `archive/docs/`, captured config values in `archive/equivalence/` and model recipes in `archive/recipes/`. Shared NeMo/Gym patches retain their original shared backend location.
 
 Future IF launches, including DEBUG, save console logs and raw Gym rollout JSONL on iopsstor scratch. The expert container sets `WANDB_CONSOLE=wrap`, a supported W&B SDK mode, so stdout/stderr after W&B initialization also appear in its run logs. Earlier runs initialized with console capture off retain their complete driver/Slurm logs on scratch; those files can be uploaded after completion. Standard DEBUG tasks do not automatically archive to Store.
+
+After submitting a standard run, queue its archive separately:
+
+```bash
+bash experts/instruction-following/scripts/archive-run.sh "$OUT" --after-job "$JOB_ID" --dry-run
+bash experts/instruction-following/scripts/archive-run.sh "$OUT" --after-job "$JOB_ID"
+```
+
+The `xfer` job waits for training to end, including a failed training job, then copies the run into `/capstor/store/cscs/swissai/infra01/users/$USER/ifgym/runs/` and verifies file contents with checksums. It preserves the scratch copy. For a run whose checkpoints are outside `$OUT`, add `--checkpoints "$CHECKPOINT_DIR"`; those files are archived under `checkpoints/`. `ARCHIVE_COMPLETE.txt` records verification and whether a requested checkpoint directory existed. Transfer logs stay under `/iopsstor/scratch/cscs/$USER/ifgym/transfer-logs/`.

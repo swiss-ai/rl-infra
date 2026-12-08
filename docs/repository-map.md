@@ -180,6 +180,7 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `experts/instruction-following/dev/apertus8b.yaml`, `dev/chonk-9n.yaml` | run | Variants of `../base.yaml`; select the original model recipes and only change task settings that differ |
 | `experts/instruction-following/archive/` | history | Historical task/config values and command notes, with path-only relocation of recipe/frame references |
 | `experts/instruction-following/scripts/configs/non-verifiable.yaml` | run | Native IF-Gym judge configuration without the API key; materialized into a private runtime overlay |
+| `experts/instruction-following/scripts/generate_dataset.py` | setup | Delegate RL episode generation to the parent IF-Gym checkout using explicit inputs and scratch outputs |
 | `experts/instruction-following/scripts/prepare_datasets.py` | setup | Wrap generated episode JSONL through Gym's dataset adapter for standard expert tasks |
 | `experts/instruction-following/scripts/stage_ifgym.py` | setup | Copy the owned IF resource server, agent and checker package into a prepared Gym checkout |
 | `experts/instruction-following/scripts/verify-clariden.py` | check | Compute-node import, dataset conversion, tokenizer and CUDA verification |
@@ -207,3 +208,4 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `experts/instruction-following/scripts/setup/check-prepared.sh`, `check-runtime.sh`, `stage-gym.sh` | setup | Expert validation and staging callbacks selected through launch defaults |
 | `experts/instruction-following/scripts/setup/stage-model.py`, `chonk-training.sbatch` | setup/run | Provenanced loading-code overlay and read-only shard links inside the training allocation |
 | `experts/instruction-following/scripts/check_rollouts.py`, `scripts/tests/test_rollout_check.py` | check | Saved rollout regime counts and per-turn rewards/message alignment against the selected dataset |
+| `experts/instruction-following/scripts/archive-run.sh` | stage-out | Queue a checksum-verified run and optional checkpoint archive on xfer after training ends, including failed/DEBUG runs |
