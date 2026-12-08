@@ -1,0 +1,85 @@
+# Chonk (Apertus 2 KDA MoE, about 120B: 42 layers, hidden 3584, 256 experts top-8 with latent size 1792, first 3 layers
+# dense; KDA:softmax 3:1, last layer softmax, no RoPE), the long-context base checkpoint at iteration 3,576, fine-tuned
+# with the Apertus SFT trainer. Flags, learning rates and layout are those of the chonk-sft runs (swiss-ai/pretrain
+# apertus-2/sft/sft-chonk.sh, branch ap2-sft, 6bd00f2), including the KDA gate bias of the checkpoint, the DeepEP flex
+# dispatcher and the expert offloading with in-place FP8 expert weights: the pretraining checkpoint stores the routed
+# experts in that layout (weight1/weight2) and does not load without these flags. Left out: that launcher's FP8
+# dispatch and CUDA graphs. Layout: PP4 (its virtual-stage layout) x EP16 on 16 nodes, the smallest one EP16 x PP4
+# allows; the chonk-sft runs used 64 nodes. 8,192 tokens per rank is that launcher's measured memory ceiling on GH200:
+# a longer seq_len needs cp = seq_len / 8192 (and that many times the nodes).
+backend: megatron-sft
+base_checkpoint: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/megatron/chonk/pretraining/long_context
+base_iteration: 3576
+nodes: 16
+job_time: "12:00:00"
+seq_len: 8192
+mbs: 1
+gbs: 256
+parallel: {tp: 1, pp: 4, ep: 16, cp: 1}
+epochs: 1
+lr:
+  lr: 6.16e-4
+  matrix: 3.08e-3
+  gains: 6.16e-4
+  min: 6.16e-5
+  warmup_fraction: 0.03
+qb_ema: 0.9
+save_interval: 250
+kda_env: KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1
+model_args:
+  - --num-layers 42
+  - --hidden-size 3584
+  - --ffn-hidden-size 8960
+  - --num-attention-heads 28
+  - --group-query-attention
+  - --num-query-groups 7
+  - --position-embedding-type rope
+  - --rotary-base 10000
+  - --make-vocab-size-divisible-by 128
+  - --normalization RMSNorm
+  - --qk-layernorm
+  - --untie-embeddings-and-output-weights
+  - --attention-backend auto
+  - --scale-embeddings-by-sqrt-hidden
+  - --residual-output-scaling
+  - --experimental-attention-variant kda
+  - --linear-attention-safe-output-gate
+  - --attention-output-gate
+  - --kda-legacy-gate-out-proj-bias
+  - "--linear-attention-freq ([1,1,1,0]*10+[1,0])"
+  - --no-rope-freq 1
+  - --linear-conv-kernel-dim 4
+  - --linear-key-head-dim 128
+  - --linear-value-head-dim 128
+  - --linear-num-key-heads 28
+  - --linear-num-value-heads 28
+  - --sssglu
+  - --sandwich-norm
+  - --enable-experimental
+  - --init-method-std 0.0167038
+  - --num-experts 256
+  - --moe-router-topk 8
+  - --moe-ffn-hidden-size 1920
+  - --moe-shared-expert-intermediate-size 1920
+  - --moe-latent-size 1792
+  - "--moe-layer-freq ([0]*3+[1]*39)"
+  - --expert-tensor-parallel-size 1
+  - "--pipeline-model-parallel-layout Ettt|(tttttt|)*2,(ttttt|)*2,(tttttt|)*2,tttttL"
+  - --moe-router-score-function sigmoid
+  - --moe-router-topk-scaling-factor 2.5
+  - --moe-router-dtype fp32
+  - --moe-router-load-balancing-type quantile_balancing
+  - --moe-aux-loss-coeff 1e-3
+  - --moe-grouped-gemm
+  - --moe-permute-fusion
+  - --moe-token-dispatcher-type flex
+  - --moe-flex-dispatcher-backend deepep
+  - --moe-use-offloading-experts
+  - --moe-offloading-num-chunks 8
+  - --moe-offloading-num-stages 2
+  - --moe-use-inplace-fp8-param
+  - --moe-use-extra-fp8-param-storage
+  - --moe-offloading-mode coarse-grained
+  - --moe-offload-activations moe_input moe_fc1_output
+  - --moe-per-layer-logging
+  - --recompute-modules layernorm linear_attn qkv shared_experts

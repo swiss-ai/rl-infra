@@ -1,0 +1,11 @@
+# SFT of Chonk (recipes/sft/chonk.yaml) on a rendered Apertus 2 data folder. data.root: the render's train folder
+# (sft-data-apertus2 `render apertus2`, <render>/train with tokens*.bin/.idx), rendered with --max-tokens at most the
+# recipe's seq_len (8,192); the trainer keeps only the first seq_len tokens of a longer conversation.
+#   DEBUG=1 bash run.sh experts/stem/sft/chonk.yaml          debug check
+#   bash run.sh experts/stem/sft/chonk.yaml                  full run
+recipe: recipes/sft/chonk.yaml
+wandb_project: stem-sft
+data:
+  root: ???
+  glob: tokens
+  loss_mask: auto

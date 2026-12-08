@@ -17,9 +17,31 @@ Ask the maintainers before changing:
 - `recipes/`: the training setup (model, optimizer, algorithm, batch, node layout), shared by every expert. A
   setting only your expert needs goes into its task file as an override.
 - `experts/main.yaml`: the settings every expert shares.
-- `run.sh`, `backends/nemo-rl/` (except new patches, below) and `sites/`.
+- `run.sh`, `backends/` (except new NeMo-RL patches, below) and `sites/`.
 - Files in `shared/` and in other experts' folders. A new piece only your expert uses belongs in
   `experts/<expert>/`; it goes into `shared/` once a second expert takes it in.
+
+## Structure and readability
+
+Many people and agents read and change this repository: keep it modular and easy to follow.
+
+- One file, one purpose. Every file starts with a comment (scripts, yaml, templates) or a docstring (Python) that
+  says what it is, what calls it and how to run it, and has a line in `docs/repository-map.md`; both change with the
+  file.
+- Files go where their kind lives: settings in yaml (`recipes/`, `experts/`), code in scripts, other pieces (chat
+  templates, frames, prompts) in their own folder under `shared/` or the expert's folder. No data or run outputs in
+  git.
+- A backend is a folder under `backends/` with `launch.sh` (what `run.sh` calls) and `README.md` at the top and one
+  folder per stage of a launch, as in `backends/nemo-rl/`: `env/` (stack, container), `setup/` (sources, models,
+  data), `config/` (configuration and checks before submission), `job/` (what runs in the allocation),
+  `diagnostics/` (tests by hand), `patches/`. Its README has a table of the folders.
+- Extend before adding: a new key or flag in the existing launcher, recipe or script, not a second copy of it.
+- A setting has one home: a task does not repeat what its recipe sets unless it changes it, and a script reads a value
+  from the config or the environment instead of hard-coding it.
+- Scripts stop early with a message that says what to change (`set -euo pipefail`, checks before submission) and
+  show what they would do with `DRY_RUN=1`.
+- Names say what a file is (`recipes/sft/minichonk.yaml`); a rename updates every reference in the same commit.
+- A commit does one thing, and its message says what changed and why.
 
 ## Code changes go in as patches
 

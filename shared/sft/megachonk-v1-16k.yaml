@@ -1,0 +1,13 @@
+# The MegaChonk SFT v1 run (recipes/sft/megachonk.yaml): one epoch over the rebalanced chonk-sft-v0.3 mix at 16K
+# (15.8B tokens after the 16K filter), 1,890 steps of 512 x 16,384 tokens on 64 nodes, about 51 s per step (~27 h:
+# AUTO_REQUEUE=1 TOTAL_ITERS=1890 chains 12 h jobs).
+#   DEBUG=1 DEBUG_PARTITION=highprio DEBUG_MAX_NODES=64 DEBUG_JOB_TIME=01:00:00 SBATCH_EXTRA=--qos=highprio2 \
+#       bash run.sh shared/sft/megachonk-v1-16k.yaml                                         debug check
+#   AUTO_REQUEUE=1 TOTAL_ITERS=1890 PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#       bash run.sh shared/sft/megachonk-v1-16k.yaml                                         full run
+recipe: recipes/sft/megachonk.yaml
+wandb_project: ap2-sft-ablations
+data:
+  root: /capstor/store/cscs/swissai/infra01/datasets_tokenized/megachonk-sft-v1-16k
+  glob: tokens
+  loss_mask: auto

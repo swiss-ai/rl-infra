@@ -1,0 +1,8 @@
+# STEM SFT of Apertus 1.5 8B base (recipes/sft/apertus15-8b.yaml): one epoch over a JSONL file of conversations,
+# {"messages": [{"role": "user", ...}, {"role": "assistant", "content": "<think>{reasoning}</think>{reply}"}]},
+# at most 16,384 tokens each in the v1.5 thinking format. SFT_DATA=<file> replaces sft_data for one launch.
+#   DEBUG=1 SFT_DATA=<file> bash run.sh experts/stem/sft/apertus15-8b.yaml     debug check
+#   SFT_DATA=<file> RUN=<name> bash run.sh experts/stem/sft/apertus15-8b.yaml  full run
+recipe: recipes/sft/apertus15-8b.yaml
+wandb_project: stem-sft
+sft_data: ???

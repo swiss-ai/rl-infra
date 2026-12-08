@@ -1,0 +1,12 @@
+# SFT of MegaChonk (recipes/sft/megachonk.yaml) on a rendered Apertus 2 data folder. data.root: the render's train
+# folder (sft-data-apertus2 `render apertus2`, <render>/train with tokens*.bin/.idx), rendered with --max-tokens at most
+# the recipe's seq_len (16,384); the trainer keeps only the first seq_len tokens of a longer conversation.
+#   DEBUG=1 DEBUG_PARTITION=highprio DEBUG_MAX_NODES=64 SBATCH_EXTRA=--qos=highprio2 \
+#       bash run.sh experts/stem/sft/megachonk.yaml                                  debug check
+#   bash run.sh experts/stem/sft/megachonk.yaml                                      full run
+recipe: recipes/sft/megachonk.yaml
+wandb_project: stem-sft
+data:
+  root: ???
+  glob: tokens
+  loss_mask: auto
