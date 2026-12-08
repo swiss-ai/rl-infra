@@ -1,0 +1,73 @@
+From b741bbfb7c63f10409562191a6d62ae08b522cb9 Mon Sep 17 00:00:00 2001
+From: RamonKaspar <ramonkaspar@gmail.com>
+Date: Tue, 8 Dec 2026 12:30:13 +0100
+Subject: [PATCH] env: deduplicate parallel venv setup for shared server
+ directories
+
+When multiple configured servers share a component directory (such as policy_model and judge_model on vllm_model, or multiple gyms on simple_agent, gymnasium_agent, or tool_simulation_agent), RunHelper.start() previously spawned concurrent uv pip installs into the exact same .venv, racing on dist-info metadata files. Build each distinct venv once in parallel before launching server processes, and remove partial venvs on install failure so skip_venv_if_present never reuses a broken environment.
+---
+ nemo_gym/cli/env.py | 41 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/nemo_gym/cli/env.py b/nemo_gym/cli/env.py
+index e4ca8a4e..f6fb5a47 100644
+--- a/nemo_gym/cli/env.py
++++ b/nemo_gym/cli/env.py
+@@ -405,6 +405,7 @@ class RunHelper:  # pragma: no cover
+         start_time = time()
+ 
+         # TODO there is a better way to resolve this that uses nemo_gym/global_config.py::ServerInstanceConfig
++        server_entries = []
+         for top_level_path in top_level_paths:
+             server_config_dict = global_config_dict[top_level_path]
+             if not isinstance(server_config_dict, DictConfig):
+@@ -428,8 +429,46 @@ class RunHelper:  # pragma: no cover
+ 
+             # Resolve cwd-first (a local server), else the install location for built-ins.
+             dir_path = _resolve_server_dir(Path(first_key, second_key))
++            server_entries.append((top_level_path, first_key, second_key, entrypoint_fpath, dir_path, server_config_dict))
++
++        # When several servers share one component directory (for example policy_model and judge_model on
++        # vllm_model, or several gyms on simple_agent / gymnasium_agent), build each unique venv once before
++        # launching servers in parallel so concurrent uv pip installs cannot corrupt the same .venv.
++        if not global_config_dict[DRY_RUN_KEY_NAME]:
++            unique_setups: Dict[Path, Tuple[str, Path, str]] = {}
++            for top_level_path, _, _, _, dir_path, _ in server_entries:
++                venv_path = get_venv_path(dir_path, global_config_dict)
++                if venv_path in unique_setups:
++                    continue
++                setup_cmd = setup_env_command(dir_path, global_config_dict, top_level_path)
++                if "uv venv" in setup_cmd:
++                    unique_setups[venv_path] = (top_level_path, dir_path, setup_cmd)
++
++            if unique_setups:
++                setup_procs = [
++                    (venv_path, prefix, run_command(setup_cmd, dir_path, server_name=prefix))
++                    for venv_path, (prefix, dir_path, setup_cmd) in unique_setups.items()
++                ]
++                failures = []
++                for venv_path, prefix, proc in setup_procs:
++                    rc = proc.wait()
++                    if rc != 0:
++                        rmtree(venv_path, ignore_errors=True)
++                        failures.append((prefix, rc))
++                if failures:
++                    raise RuntimeError(
++                        "Failed to set up server virtual environment(s): "
++                        + ", ".join(f"`{name}` exited with {code}" for name, code in failures)
++                    )
++
++        for top_level_path, first_key, second_key, entrypoint_fpath, dir_path, server_config_dict in server_entries:
++            if global_config_dict[DRY_RUN_KEY_NAME]:
++                env_cmd = setup_env_command(dir_path, global_config_dict, top_level_path)
++            else:
++                venv_activate = get_venv_path(dir_path, global_config_dict) / "bin/activate"
++                env_cmd = f"cd {dir_path} && source {venv_activate}"
+ 
+-            command = f"""{setup_env_command(dir_path, global_config_dict, top_level_path)} \\
++            command = f"""{env_cmd} \\
+     && {NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME}={escaped_config_dict_yaml_str} \\
+     {NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME}={shlex.quote(top_level_path)} \\
+     python {str(entrypoint_fpath)}"""
+-- 
+2.43.0
