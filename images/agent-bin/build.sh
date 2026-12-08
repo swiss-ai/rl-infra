@@ -78,7 +78,13 @@ spec() {
                  ASSET=; UNPACK=none; BIN=
                  LICENSE_FILE=; LICENSE_GREP=; LICENSES='MIT; placeholder'
                  CHECK= ;;
-        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex, claude-code, openhands)" >&2; exit 1 ;;
+        # a placeholder: the binary (agy) is unresolved (google-antigravity/antigravity-cli, proprietary);
+        # only a README
+        antigravity) VERSION=placeholder; REPO=google-antigravity/antigravity-cli
+                 ASSET=; UNPACK=none; BIN=
+                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (Google); placeholder'
+                 CHECK= ;;
+        *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex, claude-code, openhands, antigravity)" >&2; exit 1 ;;
     esac
     SUM="${SHA256[$1:${VERSION}]:-}"
     # the placeholders (codex, claude-code) carry no binary and no pin; hermes' bundle digest varies across build hosts
@@ -190,6 +196,6 @@ build_one() {
     fi
 }
 
-(( $# )) || set -- chisel opencode pi hermes copilot codex claude-code openhands
+(( $# )) || set -- chisel opencode pi hermes copilot codex claude-code openhands antigravity
 for n in "$@"; do spec "${n}"; done   # fail early on an unknown name or a missing pin
 for n in "$@"; do build_one "${n}"; done
