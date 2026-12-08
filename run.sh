@@ -39,23 +39,38 @@ TASK_SCRIPT="$(yq r "${TASK}" script)"
 if [[ -n "${TASK_SCRIPT}" ]]; then
     export SCRIPT="${TASK_SCRIPT}" PYDEPS_GYM=1 PYDEPS="${SCRATCH}/nemo-rl-apertus2/pydeps-gym"
 fi
-# A recipe on an SFT checkpoint names its export. apertus-common goes in an overlay of its own, for
-# the same reason, and the export is staged next to the base model.
+# Native Apertus 2 conversations need apertus-common even when the model is already staged.
+# Keep their overlay separate from jobs that use the plain Gym runtime.
 SFT_EXPORT="$(yq r "${RECIPE}" sft_export)"
-if [[ -n "${SFT_EXPORT}" ]]; then
+OUTPUT_FORMAT="$(yq r "${RECIPE}" policy.generation.output_format)"
+if [[ -n "${SFT_EXPORT}" || "${OUTPUT_FORMAT}" == apertus2 ]]; then
     source "${PIN_FILE}"
     export PYDEPS_APERTUS2="${SCRATCH}/nemo-rl-apertus2/apertus-common-${APERTUS_COMMON_COMMIT:0:9}"
     export PYDEPS="${PYDEPS}-apertus2"
+fi
+if [[ -n "${SFT_EXPORT}" ]]; then
     export SRC="${SCRATCH}/${SFT_EXPORT}" DST="${SCRATCH}/models/$(basename "${SFT_EXPORT}")"
     export CHONK_MODEL_STAGE=copy STAGE_SHARDS=link
 fi
 
-LOG="${OUT}/setup.log"
+LOG="${OUT}/setup-${RUN}.log"
 echo "== setup (log: ${LOG})"
+if [[ "${SITE}" == hangang && "${IFGYM_RUNTIME_READY:-0}" == 1 ]]; then
+    # Read-only verification replaces repeated source setup/staging on login.
+    # Missing/stale components fail closed; the launcher prepares fresh trees
+    # in a CPU allocation and never modifies an active shared runtime here.
+    "${IFGYM_RUNTIME_PYTHON:?runtime verifier interpreter missing}" \
+        "${ROOT}/experiments/ifgym/kisti_runtime.py" verify \
+        --checkout "$NEMO_RL_DIR" --projects "$PROJECTS_DIR" --scratch "$SCRATCH" \
+        --repo "${IFGYM_ROOT}" > "$LOG" 2>&1 || {
+            cat "$LOG"; echo "ERROR: runtime validation failed; no training submitted" >&2; exit 1;
+        }
+else
 { SKIP_VLLM_IMAGE=1 bash "${APERTUS2_DIR}/setup.sh" \
     && { [[ "$(basename "${TASK}")" == ifgym.yaml ]] || bash "${ROOT}/experiments/grpo-chonk/stage_model.sh"; } \
     && { [[ -z "${TASK_SCRIPT}" ]] || bash "${APERTUS2_DIR}/setup-gym.sh"; }; } \
     > "${LOG}" 2>&1 || { tail -n 20 "${LOG}"; echo "ERROR: setup failed, see ${LOG}" >&2; exit 1; }
+fi
 
 # The task is merged over the recipe, so it can also override any recipe setting. Its copy drops
 # its own defaults, which would otherwise merge the recipe that RECIPE replaced over this one, and
@@ -68,6 +83,9 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
 fi
 submitted="$(bash "${APERTUS2_DIR}/launch.sh" "${CFG}" "${NODES}" "${RUN}" "$@" | tee /dev/stderr | grep -oE 'Submitted batch job [0-9]+')"
 jobid="${submitted##* }"
+if [[ -n "${JOB_ID_FILE:-}" ]]; then
+    printf '%s\n' "${jobid}" > "${JOB_ID_FILE}"
+fi
 echo
 echo "Run ${RUN} is job ${jobid}."
 echo "  training log:   ${OUT}/slurm/${jobid}-logs/ray-driver.log"

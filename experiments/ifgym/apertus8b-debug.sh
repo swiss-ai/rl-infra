@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# PARTITION=debug: use Clariden's debug partition.
-# JOB_TIME=01:30:00: request 90 minutes on one node.
-# apertus8b: select the one-node Apertus 8B experiment.
-# checkpointing.save_period=1: save after every completed GRPO step.
-# checkpointing.keep_top_k=1: retain one periodic checkpoint.
-# checkpointing.metric_name=null: choose that checkpoint by recency, not validation score.
-# policy.dtensor_cfg.env_vars.CUDA_LAUNCH_BLOCKING: report trainer CUDA errors synchronously (slower).
-# checkpointing.checkpoint_must_save_by: save and stop around 80 minutes.
-PARTITION=debug JOB_TIME=01:30:00 \
-  bash "$(dirname "${BASH_SOURCE[0]}")/run.sh" apertus8b \
-  checkpointing.save_period=1 \
-  checkpointing.keep_top_k=1 \
-  checkpointing.metric_name=null \
-  '++policy.dtensor_cfg.env_vars.CUDA_LAUNCH_BLOCKING=\"1\"' \
-  checkpointing.checkpoint_must_save_by=00:01:20:00
+# Default curriculum: all single-turn full-data examples, then mixed random/correlated.
+# Set IFGYM_RESUME=1 with the existing RUN_ID to append phases after a completed run.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PY="${PY:-/users/emma_anastassova/miniconda3/envs/ifgym/bin/python}"
+DATASET="${IFGYM_DATASET:-full}"
+PHASES_CSV="${IFGYM_PHASES:-single,multi}"
+RUN_ID="${RUN_ID:-apertus8b-debug-$(date +%Y%m%d-%H%M%S)}"
+IFS=, read -r -a PHASES <<< "${PHASES_CSV}"
+ARGS=(--model apertus8b --mode debug --dataset "${DATASET}" --phases "${PHASES[@]}" --run-id "${RUN_ID}")
+if [[ "${IFGYM_RESUME:-0}" == 1 ]]; then
+  ARGS+=(--resume)
+fi
+ARGS+=("$@")
+
+exec "${PY}" "${SCRIPT_DIR}/workflow.py" "${ARGS[@]}"

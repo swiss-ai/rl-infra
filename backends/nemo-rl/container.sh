@@ -10,6 +10,11 @@
 # Renders CONTAINER_SPEC to stdout: @@VAR@@ placeholders from the environment, and the
 # @@SITE_MOUNTS@@ line as one mount per line (the profile's SITE_MOUNTS).
 container_render() {
+    local uv_link_mode="${IFGYM_UV_LINK_MODE:-copy}"
+    case "${uv_link_mode}" in
+        copy|hardlink) ;;
+        *) echo "ERROR: unsupported IFGYM_UV_LINK_MODE '${uv_link_mode}' (copy or hardlink)" >&2; return 1 ;;
+    esac
     awk -v mounts="${SITE_MOUNTS[*]-}" '
         /^[[:space:]]*@@SITE_MOUNTS@@[[:space:]]*$/ {
             n = split(mounts, m, " ")
@@ -21,13 +26,15 @@ container_render() {
         -e "s|@@IMAGE_WORK@@|${IMAGE_WORK}|g" \
         -e "s|@@NEMO_RL_DIR@@|${NEMO_RL_DIR}|g" \
         -e "s|@@SCRATCH@@|${SCRATCH}|g" \
+        -e "s|@@VLLM_CACHE_ROOT@@|${VLLM_CACHE_ROOT:-${SCRATCH}/vllm_cache}|g" \
         -e "s|@@PYDEPS@@|${PYDEPS:-}|g" \
         -e "s|@@PYDEPS_APERTUS2@@|${PYDEPS_APERTUS2:-}|g" \
         -e "s|@@PYDEPS_GYM@@|${PYDEPS_GYM:-}|g" \
         -e "s|@@MEGATRON_DIR@@|${MEGATRON_DIR:-}|g" \
         -e "s|@@BRIDGE_DIR@@|${BRIDGE_DIR:-}|g" \
         -e "s|@@VLLM_RUNNER@@|${VLLM_RUNNER:-}|g" \
-        -e "s|@@VLLM_APERTUS2@@|${VLLM_APERTUS2:-}|g"
+        -e "s|@@VLLM_APERTUS2@@|${VLLM_APERTUS2:-}|g" \
+        -e "s|@@UV_LINK_MODE@@|${uv_link_mode}|g"
 }
 
 # edf: installs the rendered spec as ~/.edf/<EDF_NAME>.toml (the old one is backed up if it differs).
@@ -49,17 +56,102 @@ container_install_edf() {
     fi
 }
 
-# SITE_PRELOAD: C sources (relative to the repository) built here into shared libraries in
-# ${OUT}/preload, rebuilt when the source is newer, and added to SITE_ENV as LD_PRELOAD.
+# Build a compiler- and image-specific HANGANG preload once in the user's scratch cache.
+# The cache is append-only: changed inputs create a new name and existing artifacts are never
+# overwritten. The single lock keeps concurrent launchers from compiling the same artifact twice.
+container_hangang_preload_cache_root() {
+    local user_scratch scratch_root resolved_user_scratch resolved_scratch cache_root resolved_cache
+    [[ -n "${USER:-}" ]] || { echo "ERROR: USER is required for the HANGANG preload cache." >&2; return 1; }
+    user_scratch="$(realpath -m -- "/scratch/${USER}")" || return 1
+    scratch_root="${SCRATCH:-/scratch/${USER}}"
+    resolved_scratch="$(realpath -m -- "${scratch_root}")" || return 1
+    case "${resolved_scratch}" in
+        "${user_scratch}"|"${user_scratch}"/*) ;;
+        *) echo "ERROR: HANGANG preload cache must be under ${user_scratch}: ${resolved_scratch}" >&2; return 1 ;;
+    esac
+    cache_root="${resolved_scratch}/ifgym/runtime-cache/preload"
+    resolved_cache="$(realpath -m -- "${cache_root}")" || return 1
+    case "${resolved_cache}" in
+        "${user_scratch}"/*) printf '%s\n' "${resolved_cache}" ;;
+        *) echo "ERROR: HANGANG preload cache resolves outside ${user_scratch}: ${resolved_cache}" >&2; return 1 ;;
+    esac
+}
+
+# Usage: container_cached_preload SOURCE CACHE_ROOT COMPILER IMAGE_IDENTITY
+# Returns the published shared-object path on stdout. CACHE_ROOT is validated by the caller.
+container_cached_preload() {
+    local source="$1" cache_root="$2" compiler="$3" image_identity="$4"
+    local gcc_path gcc_version target source_sha flags key lib lock_file temporary
+    local -a compile_flags=(-O2 -Wall -shared -fPIC)
+    [[ -f "${source}" ]] || { echo "ERROR: preload source is missing: ${source}" >&2; return 1; }
+    gcc_path="$(command -v -- "${compiler}")" || {
+        echo "ERROR: preload compiler is unavailable: ${compiler}" >&2; return 1;
+    }
+    gcc_path="$(realpath -e -- "${gcc_path}")" || return 1
+    gcc_version="$("${gcc_path}" -dumpfullversion -dumpversion)" || return 1
+    target="$("${gcc_path}" -dumpmachine)" || return 1
+    source_sha="$(sha256sum -- "${source}")" || return 1
+    source_sha="${source_sha%% *}"
+    flags="${compile_flags[*]}"
+    key="$(printf '%s\n' "${source_sha}" "${gcc_path}" "${gcc_version}" \
+        "${target}" "${flags}" "${image_identity}" | sha256sum)" || return 1
+    key="${key%% *}"
+    lib="${cache_root}/lib$(basename "${source}" .c)-${key}.so"
+    lock_file="${cache_root}/.build.lock"
+    mkdir -p -- "${cache_root}" || return 1
+    (
+        local lock_fd
+        exec {lock_fd}>>"${lock_file}" || exit 1
+        if ! flock -x -w 120 "${lock_fd}"; then
+            echo "ERROR: timed out waiting for HANGANG preload cache lock: ${lock_file}" >&2
+            exit 1
+        fi
+        if [[ -e "${lib}" || -L "${lib}" ]]; then
+            if [[ ! -f "${lib}" || -L "${lib}" || ! -s "${lib}" ]]; then
+                echo "ERROR: invalid existing HANGANG preload cache artifact; preserving it: ${lib}" >&2
+                exit 1
+            fi
+        else
+            temporary="${cache_root}/.$(basename "${lib}").partial.$$.${RANDOM}"
+            if ! "${gcc_path}" "${compile_flags[@]}" -o "${temporary}" "${source}"; then
+                echo "ERROR: cannot build HANGANG preload source: ${source}" >&2
+                exit 1
+            fi
+            if [[ ! -s "${temporary}" ]]; then
+                echo "ERROR: compiler produced an empty HANGANG preload: ${temporary}" >&2
+                exit 1
+            fi
+            mv -- "${temporary}" "${lib}" || exit 1
+        fi
+        printf '%s\n' "${lib}"
+    )
+}
+
+# SITE_PRELOAD: C sources (relative to the repository) are built as shared libraries and added
+# to SITE_ENV as LD_PRELOAD. Non-HANGANG sites retain their per-run build behavior.
 container_build_preload() {
-    local src lib libs=()
+    local src lib image_path image_identity cache_root
+    local -a libs=()
     for src in "${SITE_PRELOAD[@]+"${SITE_PRELOAD[@]}"}"; do
-        lib="${OUT}/preload/lib$(basename "${src}" .c).so"
-        if [[ ! "${lib}" -nt "${_RL_INFRA_ROOT}/${src}" ]]; then
-            mkdir -p "${OUT}/preload"
-            # Build beside it and rename, so a running job never maps a half-written library.
-            gcc -O2 -Wall -shared -fPIC -o "${lib}.$$" "${_RL_INFRA_ROOT}/${src}" \
-                && mv -f "${lib}.$$" "${lib}" || { echo "ERROR: cannot build ${src}" >&2; return 1; }
+        if [[ "${SITE:-}" == hangang ]]; then
+            cache_root="$(container_hangang_preload_cache_root)" || return 1
+            image_path="${IMAGE_WORK:-${APERTUS2_IMAGE_WORK:-}}"
+            image_identity="unavailable"
+            if [[ -n "${image_path}" && -e "${image_path}" ]]; then
+                image_identity="${image_path}|$(stat -Lc '%d:%i:%s:%y' -- "${image_path}")" || return 1
+            elif [[ -n "${image_path}" ]]; then
+                image_identity="${image_path}|missing"
+            fi
+            lib="$(container_cached_preload "${_RL_INFRA_ROOT}/${src}" \
+                "${cache_root}" "${PRELOAD_CC:-gcc}" "${image_identity}")" || return 1
+        else
+            lib="${OUT}/preload/lib$(basename "${src}" .c).so"
+            if [[ ! "${lib}" -nt "${_RL_INFRA_ROOT}/${src}" ]]; then
+                mkdir -p "${OUT}/preload"
+                # Build beside it and rename, so a running job never maps a half-written library.
+                gcc -O2 -Wall -shared -fPIC -o "${lib}.$$" "${_RL_INFRA_ROOT}/${src}" \
+                    && mv -f "${lib}.$$" "${lib}" || { echo "ERROR: cannot build ${src}" >&2; return 1; }
+            fi
         fi
         libs+=("${lib}")
     done

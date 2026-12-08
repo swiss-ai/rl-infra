@@ -155,7 +155,9 @@ fi
 if [[ "${packing}" == true ]]; then
   for t in "${mb_tokens}" "${lp_tokens}"; do
     if isnum "$t" && isnum "${maxlen}"; then
-      (( t >= maxlen )) || err "packing budget ${t} tokens < max_total_sequence_length ${maxlen}"
+      if (( t < maxlen )); then
+        err "packing budget ${t} tokens < max_total_sequence_length ${maxlen}"
+      fi
     else
       warn "packing budget '${t}' is not a number; check it resolves to >= ${maxlen}"
     fi

@@ -33,6 +33,10 @@ JOB_TIME="${JOB_TIME:-02:00:00}"
 # No reservation by default; USE_RESERVATION=<name> to use one.
 RESERVATION="${USE_RESERVATION:-}"
 
+nemo_rl_checkpoint_dir() {
+    printf '%s\n' "${IFGYM_CHECKPOINT_DIR:-${OUT}/results/${RUN}}"
+}
+
 # The driver runs inside the container (cwd /opt/nemo-rl), so the config must be an
 # absolute path it can see: the site's filesystems are mounted at the same paths, the
 # NeMo-RL clone at /opt/nemo-rl.
@@ -94,7 +98,8 @@ if [[ "${CONTAINER_RUNTIME}" == pyxis ]] && ! grep -q PYXIS_EXTRA_ARGS "${NEMO_R
     echo "ERROR: ${NEMO_RL_DIR}/ray.sub lacks PYXIS_EXTRA_ARGS (git am backends/nemo-rl/patches/0002-*.patch)" >&2; exit 1
 fi
 
-mkdir -p "${OUT}/slurm" "${OUT}/results" "${OUT}/logs"
+CHECKPOINT_DIR="$(nemo_rl_checkpoint_dir)"
+mkdir -p "${OUT}/slurm" "${OUT}/logs" "$(dirname -- "${CHECKPOINT_DIR}")"
 
 SBATCH_FLAGS=(--nodes="${NODES}" --account="${ACCOUNT}" --partition="${PARTITION}"
               --time="${JOB_TIME}" --job-name="nrl-${RUN}" --output="${OUT}/slurm/%j-${RUN}.out")
@@ -132,8 +137,10 @@ fi
 COMMAND="cd /opt/nemo-rl && ${IFGYM_NLTK_ENV} RAY_DEDUP_LOGS=${RAY_DEDUP_LOGS:-0} DRIVER_RETRIES=${DRIVER_RETRIES:-2} bash ${HERE}/driver_retry.sh \
 ${DRIVER_PYTHON:-/opt/nemo_rl_venv/bin/python} ${SCRIPT} --config ${CONFIG} \
 cluster.num_nodes=${NODES} cluster.gpus_per_node=${GPUS_PER_NODE} \
-checkpointing.checkpoint_dir=${OUT}/results/${RUN} \
+checkpointing.checkpoint_dir=${CHECKPOINT_DIR} \
 logger.log_dir=${OUT}/logs/${RUN} ${WANDB_ARGS} $*"
+
+echo "Checkpoint directory: ${CHECKPOINT_DIR}"
 
 # Container: EDF names the installed ~/.edf file; pyxis gets CONTAINER, MOUNTS and
 # PYXIS_EXTRA_ARGS, with the spec's environment exported here (sbatch passes it on).

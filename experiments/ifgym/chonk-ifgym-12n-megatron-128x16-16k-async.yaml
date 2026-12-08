@@ -5,8 +5,9 @@ cluster:
   gpus_per_node: 4
 
 grpo:
-  max_num_epochs: 1
-  max_num_steps: 58
+  max_num_epochs: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_EPOCHS,1}}
+  # IFGYM_SMOKE_MAX_STEPS caps a smoke run (unset: the workflow's phase limit applies).
+  max_num_steps: ${oc.decode:${oc.env:IFGYM_SMOKE_MAX_STEPS,${oc.env:IFGYM_PHASE_MAX_STEPS,58}}}
   num_prompts_per_step: 128
   num_generations_per_prompt: 16
   max_rollout_turns: 1
@@ -22,7 +23,7 @@ grpo:
     enabled: true
     max_trajectory_age_steps: 1
     in_flight_weight_updates: true
-  val_period: 20
+  val_period: 10
   val_at_start: true
   val_at_end: true
   max_val_samples: null
@@ -40,8 +41,13 @@ loss_fn:
 
 checkpointing:
   enabled: true
-  save_period: 20
-  keep_top_k: 1
+  # Recovery cadence: one checkpoint every 100 steps.
+  save_period: 100
+  keep_top_k: 0
+  ft_save_period: 100
+  ft_keep_latest_k: 2
+  save_optimizer: true
+  metric_name: null
   checkpoint_must_save_by: "00:04:40:00"
 
 policy:
@@ -51,6 +57,9 @@ policy:
   max_total_sequence_length: 16384
   logprob_chunk_size: 512
   generation:
+    # Match rl-infra/envs/code-gen-sft.yaml: typed Apertus 2 Gym conversations.
+    output_format: apertus2
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/envs/apertus2-system.json
     max_new_tokens: 2048
     temperature: 1.0
     top_p: 1.0
@@ -59,11 +68,21 @@ policy:
     val_top_p: ${.top_p}
     val_top_k: ${.top_k}
     stop_strings: null
-    stop_token_ids: []
+    stop_token_ids: [12]
     vllm_cfg:
       skip_tokenizer_init: false
+      # The chonk export's tokenizer has no chat template, and the HTTP server Gym calls does not
+      # use policy.tokenizer.chat_template on its own (job 1285693 hung at validation step 0 on
+      # ChatTemplateResolutionError).
+      http_server_serving_chat_kwargs:
+        chat_template: ${policy.tokenizer.chat_template}
+    vllm_kwargs:
+      compilation_config:
+        mode: 0
   sequence_packing:
     enabled: true
+    # 16384 as in the parent DAPO recipe: at 32768 the last pipeline stage's logits
+    # (32768 x 200064 vocab, bf16 = 12.2 GiB) ran out of memory in backward (job 1290100).
     train_mb_tokens: 16384
     logprob_mb_tokens: 16384
   megatron_cfg:
@@ -75,3 +94,29 @@ policy:
     scheduler:
       lr_warmup_iters: 0
       lr_warmup_init: 0.0
+
+data:
+  max_input_seq_length: null
+  shuffle: false
+  num_workers: 0
+  train:
+    dataset_name: NemoGymDataset
+  validation:
+    dataset_name: NemoGymDataset
+
+logger:
+  wandb_enabled: true
+  wandb:
+    project: if-gym
+    entity: nutemmax-epfl
+    log_nemo_gym_full_result_tables: true
+
+env:
+  nemo_gym:
+    model_endpoint_readiness_timeout_seconds: 1800
+  should_log_nemo_gym_responses: false
+
+ifgym:
+  scheduler:
+    lr_decay_iters: ${oc.decode:${oc.env:IFGYM_SCHEDULER_HORIZON,58}}
+    use_checkpoint_opt_param_scheduler: true

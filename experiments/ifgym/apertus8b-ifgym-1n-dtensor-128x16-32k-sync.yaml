@@ -1,3 +1,4 @@
+# Historical filename: the IFGym Apertus debug runs use 32 prompts per step.
 defaults: /opt/nemo-rl/examples/configs/grpo_math_8B.yaml
 
 cluster:
@@ -5,10 +6,10 @@ cluster:
   gpus_per_node: 4
 
 grpo:
-  max_num_epochs: 1
-  num_prompts_per_step: 128
+  max_num_epochs: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_EPOCHS,1}}
+  num_prompts_per_step: 32
   num_generations_per_prompt: 16
-  max_num_steps: 58
+  max_num_steps: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_STEPS,58}}
   max_rollout_turns: 1
   use_dynamic_sampling: false
   skip_zero_advantage_groups: false
@@ -18,7 +19,7 @@ grpo:
     name: ifgym_per_turn_grpo
     normalize_rewards: true
     use_leave_one_out_baseline: false
-  val_period: 20
+  val_period: 5
   val_at_start: true
   val_at_end: true
   max_val_samples: null
@@ -37,6 +38,8 @@ loss_fn:
 checkpointing:
   enabled: true
   keep_top_k: 1
+  save_optimizer: true
+  metric_name: null
   save_period: 20
   checkpoint_must_save_by: "00:04:40:00"
 
@@ -45,9 +48,19 @@ policy:
   train_global_batch_size: 512
   train_micro_batch_size: 1
   max_grad_norm: 1.0
-  max_total_sequence_length: 16384
+  max_total_sequence_length: 32768
+  sequence_packing:
+    enabled: false
+    train_mb_tokens: 16384
+    logprob_mb_tokens: 16384
+    algorithm: modified_first_fit_decreasing
   dtensor_cfg:
     activation_checkpointing: true
+    automodel_kwargs:
+      attn_implementation: sdpa
+    env_vars:
+      CUDA_LAUNCH_BLOCKING: "1"
+      TORCH_SHOW_CPP_STACKTRACES: "1"
   optimizer:
     kwargs:
       lr: 1.0e-6
@@ -74,3 +87,22 @@ policy:
       resources:
         num_nodes: 1
         gpus_per_node: 4
+
+data:
+  max_input_seq_length: null
+  shuffle: false
+  num_workers: 0
+  train:
+    dataset_name: NemoGymDataset
+  validation:
+    dataset_name: NemoGymDataset
+
+logger:
+  wandb_enabled: true
+  wandb:
+    project: if-gym
+    entity: nutemmax-epfl
+    log_nemo_gym_full_result_tables: true
+
+env:
+  should_log_nemo_gym_responses: false

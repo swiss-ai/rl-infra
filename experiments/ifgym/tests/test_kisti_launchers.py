@@ -1,0 +1,292 @@
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+IFGYM = Path(__file__).resolve().parents[1]
+SCRIPTS = (
+    "kisti-env.sh",
+    "chonk-9n-normal-kisti.sh",
+    "chonk-12n-normal-kisti.sh",
+    "apertus8b-debug-kisti.sh",
+    "apertus8b-debug-3k-kisti.sh",
+    "stage_chonk-kisti.sh",
+    "prepare-kisti.sh",
+)
+
+
+class KistiLauncherTests(unittest.TestCase):
+    def test_scripts_parse_as_bash(self):
+        subprocess.run(["bash", "-n", *(str(IFGYM / name) for name in SCRIPTS)], check=True)
+
+    def test_kisti_defaults_ignore_generic_cscs_paths_and_account(self):
+        env = os.environ.copy()
+        env.update(
+            USER="fixture-user",
+            ACCOUNT="infra01",
+            SCRATCH="/iopsstor/scratch/cscs/fixture-user",
+            PROJECTS_DIR="/cscs/projects/fixture-user",
+            KISTI_SCRATCH="/tmp/kisti-fixture/scratch",
+            KISTI_PROJECTS_DIR="/tmp/kisti-fixture/home01/projects",
+            KISTI_DATASET_ROOT="/tmp/kisti-fixture/datasets",
+            KISTI_RUN_ROOT="/tmp/kisti-fixture/runs",
+            KISTI_ARCHIVE_ROOT="/tmp/kisti-fixture/archive",
+            KISTI_CHONK_SOURCE="/tmp/kisti-fixture/shared-model",
+        )
+        result = subprocess.run(
+            ["bash", "-c", f'source "{IFGYM / "kisti-env.sh"}"; printf "%s\\n" "$SITE|$ACCOUNT|$SCRATCH|$PROJECTS_DIR|$IFGYM_OUTPUT_ROOT|$IFGYM_ARCHIVE_ROOT|$IFGYM_CHONK_MODEL_DIR"'],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(
+            result.stdout.strip(),
+            "hangang|in0138|/tmp/kisti-fixture/scratch|/tmp/kisti-fixture/home01/projects|"
+            "/tmp/kisti-fixture/runs|/tmp/kisti-fixture/archive|/tmp/kisti-fixture/scratch/models/apertus2-chonk-lc-iter3576",
+        )
+
+    def test_python_override_rejects_system_python_36(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake_python = Path(directory) / "python36"
+            fake_python.write_text("#!/bin/sh\necho 'Python 3.6.9'\n")
+            fake_python.chmod(0o755)
+            env = os.environ.copy()
+            env["PY"] = str(fake_python)
+            result = subprocess.run(
+                ["bash", "-c", f'source "{IFGYM / "kisti-env.sh"}"; ifgym_kisti_python'],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires Python 3.11+", result.stderr)
+
+    def test_prepared_checkout_must_match_current_patch_fingerprint(self):
+        infra = IFGYM.parents[1]
+        apertus2 = infra / "backends/nemo-rl/apertus2"
+        patch_files = sorted((infra / "backends/nemo-rl/patches").glob("*.patch"))
+        patch_files += sorted((apertus2 / "patches/nemo-rl").glob("*.patch"))
+        fingerprint = hashlib.sha256(
+            (apertus2 / "pin").read_bytes()
+            + b"".join(path.read_bytes() for path in patch_files)
+        ).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory) / "nemo-rl"
+            (checkout / ".git").mkdir(parents=True)
+            marker = checkout / ".ifgym-patch-stack"
+            marker.write_text(fingerprint + "\n")
+            env = os.environ.copy()
+            env["KISTI_8B_CHECKOUT"] = str(checkout)
+            valid = subprocess.run(
+                [str(IFGYM / "prepare-kisti.sh"), "apertus8b", "--dry-run"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            marker.write_text("stale\n")
+            stale = subprocess.run(
+                [str(IFGYM / "prepare-kisti.sh"), "apertus8b", "--dry-run"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(marker.read_text(), "stale\n")
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("not a valid prepared IFGym checkout", stale.stderr)
+
+    def test_chonk_index_requires_each_readable_nonempty_shard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            model = Path(directory)
+            (model / "config.json").write_text(
+                '{"AutoModelForCausalLM": "modeling_apertus2.Apertus2ForCausalLM"}\n'
+            )
+            (model / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"weight": "missing.safetensors"}}\n'
+            )
+            (model / "MODELING_SOURCE").write_text("hfconverter c2ab4910948b\n")
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'source "{IFGYM / "kisti-env.sh"}"; ifgym_kisti_check_chonk_model "$1" "$2"',
+                    "bash",
+                    str(model),
+                    "/usr/bin/python3.11",
+                ],
+                text=True,
+                capture_output=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing, invalid, or empty shard", result.stderr)
+
+    def test_apertus_launcher_checks_and_exports_configured_model_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset = root / "dataset"
+            for task in ("single", "random", "correlated"):
+                for split in ("train", "val", "test"):
+                    path = dataset / task / split / "data.jsonl"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("fixture\n")
+            model = root / "apertus-model"
+            model.mkdir()
+            (model / "config.json").write_text("{}\n")
+            (model / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"weight": "shard.safetensors"}}\n'
+            )
+            shard = root / "real-shard.safetensors"
+            shard.write_text("fixture shard")
+            (model / "shard.safetensors").symlink_to(shard)
+            image = root / "image.sqsh"
+            image.write_text("fixture image")
+            captured = root / "captured.txt"
+            fake_python = root / "python"
+            fake_python.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = --version ]; then echo 'Python 3.11.0'; exit 0; fi\n"
+                "if [ \"$1\" = -c ]; then exit 0; fi\n"
+                "if [ \"$1\" = - ]; then exec /usr/bin/python3.11 \"$@\"; fi\n"
+                "printf '%s\\n' \"$@\" > \"$KISTI_TEST_CAPTURE\"\n"
+                "printf '%s\\n' \"$IFGYM_APERTUS_MODEL_DIR\" \"$IMAGE_WORK\" \"$IFGYM_IMAGE_WORK\" > \"$KISTI_TEST_ENV_CAPTURE\"\n"
+            )
+            fake_python.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                PY=str(fake_python),
+                KISTI_SCRATCH=str(root / "scratch"),
+                KISTI_DATASET_ROOT=str(dataset),
+                KISTI_RUN_ROOT=str(root / "runs"),
+                KISTI_APERTUS_MODEL_DIR=str(model),
+                KISTI_IMAGE=str(image),
+                KISTI_TEST_CAPTURE=str(captured),
+                KISTI_TEST_ENV_CAPTURE=str(root / "env.txt"),
+                KISTI_CHONK_SOURCE=str(root / "no-shared-chonk"),
+            )
+            subprocess.run(
+                [str(IFGYM / "apertus8b-debug-kisti.sh"), "--dry-run", "--cached-limits"],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            runtime = (root / "env.txt").read_text().splitlines()
+            args = captured.read_text().splitlines()
+        self.assertEqual(runtime, [str(model), str(image), str(image)])
+        self.assertIn("--site", args)
+
+    def test_chonk_stager_uses_kisti_source_when_generic_src_is_set(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "shared-model"
+            model.mkdir()
+            (model / "config.json").write_text(
+                '{"AutoModelForCausalLM": "modeling_apertus2.Apertus2ForCausalLM"}\n'
+            )
+            (model / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"weight": "shard.safetensors"}}\n'
+            )
+            (model / "shard.safetensors").write_text("fixture shard")
+            (model / "MODELING_SOURCE").write_text("hfconverter c2ab4910948b\n")
+            env = os.environ.copy()
+            env.update(
+                PY="/usr/bin/python3.11",
+                KISTI_CHONK_SOURCE=str(model),
+                KISTI_CHONK_MODEL_DIR=f"/scratch/{os.environ.get('USER', 'hanint14')}/staged-fixture",
+                SRC="/cscs/inherited-model",
+            )
+            result = subprocess.run(
+                [str(IFGYM / "stage_chonk-kisti.sh"), "--dry-run"],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        self.assertIn(f"SRC={model} CHONK_MODEL_SRC={model}", result.stdout)
+        self.assertNotIn("/cscs/inherited-model", result.stdout)
+
+    def test_chonk_dry_run_forwards_hangang_runtime_and_path_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset = root / "dataset"
+            for task in ("single", "random", "correlated"):
+                for split in ("train", "val", "test"):
+                    path = dataset / task / split / "data.jsonl"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("fixture\n")
+            model = root / "staged-model"
+            model.mkdir()
+            (model / "config.json").write_text(
+                '{"AutoModelForCausalLM": "modeling_apertus2.Apertus2ForCausalLM"}\n'
+            )
+            (model / "model.safetensors.index.json").write_text(
+                '{"weight_map": {"weight": "model-00001.safetensors"}}\n'
+            )
+            real_shard = root / "real-shard.safetensors"
+            real_shard.write_text("fixture shard")
+            (model / "model-00001.safetensors").symlink_to(real_shard)
+            (model / "MODELING_SOURCE").write_text("hfconverter c2ab4910948b\n")
+            image = root / "image.sqsh"
+            image.write_text("fixture image")
+            capture = root / "args.txt"
+            captured_env = root / "env.txt"
+            fake_python = root / "python"
+            fake_python.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = --version ]; then echo 'Python 3.11.0'; exit 0; fi\n"
+                "if [ \"$1\" = -c ]; then exit 0; fi\n"
+                "if [ \"$1\" = - ]; then exec /usr/bin/python3.11 \"$@\"; fi\n"
+                "printf '%s\\n' \"$@\" > \"$KISTI_TEST_CAPTURE\"\n"
+                "printf '%s\\n' \"$IFGYM_CHONK_MODEL_DIR\" \"$APERTUS2_IMAGE_MASTER\" \"$APERTUS2_IMAGE_WORK\" \"$IMAGE_WORK\" \"$IFGYM_IMAGE_WORK\" \"${NEMO_RL_DIR:-}\" \"${EDF_NAME:-}\" \"${IFGYM_NEMO_RL_DIR:-}\" \"${IFGYM_EDF_NAME:-}\" > \"$KISTI_TEST_ENV_CAPTURE\"\n"
+            )
+            fake_python.chmod(0o755)
+            env = os.environ.copy()
+            env.update(
+                PY=str(fake_python),
+                USER="fixture-user",
+                KISTI_SCRATCH=str(root / "scratch"),
+                KISTI_DATASET_ROOT=str(dataset),
+                KISTI_RUN_ROOT=str(root / "runs"),
+                KISTI_CHONK_SOURCE=str(root / "missing-shared-source"),
+                KISTI_CHONK_MODEL_DIR=str(model),
+                KISTI_IMAGE=str(image),
+                KISTI_TEST_CAPTURE=str(capture),
+                KISTI_TEST_ENV_CAPTURE=str(captured_env),
+                KISTI_ACCOUNT="project-test",
+                KISTI_PARTITION="intTest-test",
+                KISTI_JOB_TIME="11:00:00",
+                IMAGE_WORK="/cscs/images/inherited.sqsh",
+                NEMO_RL_DIR="/cscs/nemo-rl",
+                EDF_NAME="cscs-edf",
+                IFGYM_IMAGE_WORK="/cscs/images/ifgym.sqsh",
+                IFGYM_NEMO_RL_DIR="/cscs/ifgym-nemo-rl",
+                IFGYM_EDF_NAME="cscs-ifgym-edf",
+            )
+            subprocess.run(
+                [str(IFGYM / "chonk-9n-normal-kisti.sh"), "--dry-run", "--cached-limits"],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            args = capture.read_text().splitlines()
+            actual_env = captured_env.read_text().splitlines()
+        self.assertIn("--site", args)
+        self.assertEqual(args[args.index("--site") + 1], "hangang")
+        self.assertEqual(args[args.index("--partition") + 1], "intTest-test")
+        self.assertEqual(args[args.index("--account") + 1], "project-test")
+        self.assertEqual(args[args.index("--job-time") + 1], "11:00:00")
+        self.assertEqual(args[args.index("--dataset-root") + 1], str(dataset))
+        self.assertIn("--dry-run", args)
+        self.assertIn("--cached-limits", args)
+        self.assertEqual(actual_env[0], str(model))
+        self.assertEqual(actual_env[1:5], [str(image)] * 4)
+        self.assertEqual(actual_env[5:], ["", "", "", ""])
+
+
+if __name__ == "__main__":
+    unittest.main()

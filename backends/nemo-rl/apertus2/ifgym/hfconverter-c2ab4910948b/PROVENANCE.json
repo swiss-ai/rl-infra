@@ -1,0 +1,15 @@
+{
+  "repository": "swiss-ai/hfconverter",
+  "ref": "c2ab4910948b",
+  "license": "Apache-2.0",
+  "files": {
+    "configuration_apertus2.py": {
+      "git_blob_sha": "4138011977c1d9b7b67f81fa26314361b27be593",
+      "url": "https://github.com/swiss-ai/hfconverter/blob/c2ab4910948b/configuration_apertus2.py"
+    },
+    "modeling_apertus2.py": {
+      "git_blob_sha": "a071b2e1c24228839ee9fd404e7c4d6ae7ee8c1f",
+      "url": "https://github.com/swiss-ai/hfconverter/blob/c2ab4910948b/modeling_apertus2.py"
+    }
+  }
+}

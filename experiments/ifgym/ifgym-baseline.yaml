@@ -1,6 +1,6 @@
 data:
   max_input_seq_length: null
-  shuffle: true
+  shuffle: false
   num_workers: 0
   use_multiple_dataloader: false
   train:
