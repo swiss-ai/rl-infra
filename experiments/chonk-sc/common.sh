@@ -654,6 +654,18 @@ check_gym_agents() {
             grep -q 'CODEX_HOME = "/installed-agent/codex-home"' "${ca}/codex_nemo_gym.py" 2>/dev/null \
                 && ok "Gym patch 0056: CODEX_HOME outside /logs/agent (/installed-agent/codex-home)" \
                 || bad "Gym patch 0056 missing (CODEX_HOME in custom_agents/codex_nemo_gym.py)" ;;
+        openhands)
+            [[ -f "${ca}/openhands_pod/install-openhands-bundle.sh.j2" ]] && grep -q "class OpenhandsNemoGym" "${ca}/openhands_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0059: OpenhandsNemoGym (uploaded SDK bundle from fetch-openhands.sh, BYOK at policy_model)" \
+                || bad "Gym patch 0059 missing (OpenhandsNemoGym, custom_agents/openhands_pod/install-openhands-bundle.sh.j2)"
+            # capture: the OpenHands malformed-tool-call sentinel recognized in the fingerprint
+            grep -q "_is_openhands_malformed_tool_call" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
+                && ok "Gym patch 0061: the OpenHands malformed-tool-call sentinel recognized (mapped to _UNPARSEABLE_ARGUMENTS)" \
+                || bad "Gym patch 0061 missing (_is_openhands_malformed_tool_call in nemo_gym/token_id_capture/fingerprint.py)"
+            # capture: an optional name on ChatCompletion tool messages allowed and excluded
+            grep -q "optional.*name" "${g}/nemo_gym/openai_utils.py" 2>/dev/null \
+                && ok "Gym patch 0060: an optional name on ChatCompletion tool messages allowed and excluded" \
+                || bad "Gym patch 0060 missing (the optional-name handling in nemo_gym/openai_utils.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"
