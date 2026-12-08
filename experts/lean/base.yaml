@@ -144,7 +144,7 @@ env:
   lean_kimina:
     # kimina_url, kimina_api_key, and kimina_max_inflight are injected at launch by run_native_v436.sh.
     kimina_url: ???
-    kimina_api_key: ""
+    kimina_api_key: ???
     kimina_max_inflight: 64
     compilation_timeout: 120.0
     max_retries: 3
