@@ -1,3 +1,8 @@
+# Container of the megatron-sft backend (CSCS Container Engine EDF): env/stack.env names it as SFT_EDF and
+# job/train.sbatch runs the trainer in it (srun --environment). A copy of swiss-ai/pretrain
+# apertus-2/pretraining/containers/alps-pytorch2512-a139.toml (branch ap2-sft), the container of the chonk-sft launcher:
+# the PyTorch 25.12 image (Transformer Engine 2.12, grouped GEMM, emerging_optimizers, DeepGEMM, FLA 0.5.2, UCCL), the
+# capstor, iopsstor and ritom mounts and NCCL settings for Slingshot; the commented-out lines are that file's.
 image = "/capstor/store/cscs/swissai/infra01/users/gfu/img/pytorch2512_alps6_te212_groupgemm0518_emrgopt_deepgemm_fla52_cconv17_uccl_fix.sqsh"
 
 mounts = [
