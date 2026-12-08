@@ -34,7 +34,7 @@ def main():
         reference = "Die Katze schläft auf dem Sofa neben dem Fenster."
         messages = [[{"role": "assistant", "content": text}]
                     for text in (reference, source)]
-        info = {"source_lang": "es", "target_lang": "de", "source": source,
+        info = {"source_lang": "spa_Latn", "target_lang": "deu_Latn", "source": source,
                 "reference": reference}
         result = ray.get(environment.step.remote(messages, [info.copy(), info.copy()]),
                          timeout=args.timeout)

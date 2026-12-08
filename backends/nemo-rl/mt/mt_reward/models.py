@@ -5,9 +5,11 @@ checkout; no upstream code is copied into this repository.
 """
 
 import importlib.util
+import logging
 from pathlib import Path
 import sys
 
+from .languages import configured_languages, detector_labels, language_rows
 from .scoring import alignment_f1
 from .metricx import MetricXReward
 
@@ -29,16 +31,9 @@ class WalarComponents:
         self.max_length = int(config.get("max_length", 1536))
         if self.max_length < 3:
             raise ValueError("max_length must be at least 3")
-        self.languages = config["languages"]
-        if not self.languages or any(not isinstance(v, str) or "_" not in v
-                                     for v in self.languages.values()):
-            raise ValueError("languages must map dataset codes to GlotLID labels, e.g. en: eng_Latn")
         self.lid = fasttext.load_model(config["glotlid_model"])
-        labels = ["__label__" + label for label in set(self.languages.values())]
-        # Do not silently ignore a misspelled or unavailable language label.
-        missing = set(labels) - set(self.lid.get_labels())
-        if missing:
-            raise ValueError(f"Language labels absent from detector: {sorted(missing)}")
+        self.available_labels = {label.removeprefix("__label__") for label in self.lid.get_labels()}
+        self.languages = configured_languages(config, self.available_labels)
         self.cometkiwi_scorer = None
         if config.get("cometkiwi_weight", 0):
             from .cometkiwi import CometKiwiReward
@@ -48,14 +43,16 @@ class WalarComponents:
 
     def label(self, language):
         if language not in self.languages:
-            raise ValueError(f"Unsupported dataset language code: {language}")
+            return language_rows(language)[0]["entity_group"]
         return self.languages[language]
 
     def language_matches(self, text, language):
         # The batch API avoids fastText 0.9.3's single-string NumPy-2
         # copy=False conversion while preserving the same top-label result.
         label = self.lid.predict([text.replace("\n", " ").strip()])[0][0][0]
-        return label.removeprefix("__label__") == self.label(language)
+        expected = {self.label(language)} if language in self.languages else detector_labels(
+            language, self.available_labels)
+        return label.removeprefix("__label__") in expected
 
     def cometkiwi(self, source, hypothesis):
         if self.cometkiwi_scorer is None:
@@ -76,7 +73,7 @@ class ReferenceAlignment:
         from ctfalign import WordAligner
 
         self.device = config.get("device", "cuda:0")
-        self.languages = config["languages"]
+        self.languages = configured_languages(config)
         alignment_model = config.get("alignment_model", "BidirLM/BidirLM-1B-Embedding")
         is_bidirlm = alignment_model == "BidirLM/BidirLM-1B-Embedding"
         revision = config.get("alignment_revision", "transformers-v4" if is_bidirlm else None)
@@ -106,6 +103,7 @@ class ReferenceAlignment:
                 alignment_model, fix_mistral_regex=False)
             encoder.model = BidirLMHiddenStates(encoder.model, encoder.layer)
         self.han = None
+        self.chinese_tokenizer = config.get("chinese_tokenizer")
         if any(label.startswith("cmn_") for label in self.languages.values()):
             import hanlp
             # Explicit path avoids an implicit tokenizer change for Chinese.
@@ -113,11 +111,16 @@ class ReferenceAlignment:
 
     def label(self, language):
         if language not in self.languages:
-            raise ValueError(f"Unsupported dataset language code: {language}")
+            return language_rows(language)[0]["entity_group"]
         return self.languages[language]
 
     def words(self, text, language):
         if self.label(language).startswith("cmn_"):
+            if self.han is None:
+                import hanlp
+                if not self.chinese_tokenizer:
+                    raise ValueError("chinese_tokenizer is required for Mandarin word alignment")
+                self.han = hanlp.load(self.chinese_tokenizer, devices=[])
             excluded = {",", '"', ".", "—", "(", ")", "/", "\\", "'", "：", "“", "”", "，", "。"}
             return [w for w in self.han(text) if w not in excluded]
         return text.split()
@@ -128,9 +131,17 @@ class ReferenceAlignment:
     def details(self, reference, hypothesis, reference_lang, target_lang):
         reference_words = self.words(reference, reference_lang)
         target_words = self.words(hypothesis, target_lang)
-        # CTFAlign returns indices into these whitespace-delimited word lists.
-        pairs = self.aligner.align(" ".join(reference_words), " ".join(target_words)) \
-            if reference_words and target_words else []
+        pairs = []
+        if reference_words and target_words:
+            aligned_pairs, reference_words, target_words = self.aligner.align_with_units(
+                " ".join(reference_words), " ".join(target_words))
+            pairs = [(i, j) for i, j in aligned_pairs
+                     if 0 <= i < len(reference_words) and 0 <= j < len(target_words)]
+            if len(pairs) != len(aligned_pairs):
+                logging.getLogger(__name__).warning(
+                    "CTFAlign returned %d out-of-range pairs for %s to %s (%d and %d words)",
+                    len(aligned_pairs) - len(pairs), reference_lang, target_lang,
+                    len(reference_words), len(target_words))
         score = alignment_f1(
             pairs, range(len(reference_words)), range(len(target_words)),
             len(reference_words), len(target_words))

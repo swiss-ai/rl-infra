@@ -8,9 +8,9 @@
   "alignment_layer": 15,
   "alignment_trust_remote_code": true,
   "languages": {
-    "en": "eng_Latn",
-    "de": "deu_Latn",
-    "fr": "fra_Latn"
+    "eng_Latn": "eng_Latn",
+    "deu_Latn": "deu_Latn",
+    "fra_Latn": "fra_Latn"
   },
   "max_length": 1536,
   "alignment_weight": 20,

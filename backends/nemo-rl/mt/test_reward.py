@@ -21,7 +21,7 @@ from mt_reward.worker_core import RewardWorker
 
 class RewardTests(unittest.TestCase):
     def setUp(self):
-        self.example = Example("en", "de", "Hello world.", "Hallo Welt.", "Hallo Welt.")
+        self.example = Example("eng_Latn", "deu_Latn", "Hello world.", "Hallo Welt.", "Hallo Welt.")
         self.components = Mock()
         self.components.language_matches.return_value = True
         self.components.metricx.return_value = -5
@@ -33,7 +33,7 @@ class RewardTests(unittest.TestCase):
         self.assertAlmostEqual(score.chrf_pp, 100)
         self.assertAlmostEqual(score.reward, -5 + 20 * 0.5 + 20)
         self.components.metricx.assert_called_once_with("Hello world.", "Hallo Welt.", "Hallo Welt.")
-        self.components.alignment.assert_called_once_with("Hallo Welt.", "Hallo Welt.", "de", "de")
+        self.components.alignment.assert_called_once_with("Hallo Welt.", "Hallo Welt.", "deu_Latn", "deu_Latn")
 
     def test_chrf_is_sentence_level_plus_plus_on_full_output(self):
         example = replace(self.example, hypothesis="Hallo schöne Welt.")
@@ -62,7 +62,7 @@ class RewardTests(unittest.TestCase):
         example = replace(self.example, hypothesis="Hallo Welt. This is extra English text.")
         self.reward.score(example)
         self.components.alignment.assert_called_once_with(
-            example.reference, example.hypothesis, "de", "de")
+            example.reference, example.hypothesis, "deu_Latn", "deu_Latn")
 
     def test_zero_chrf_weight_keeps_metricx_and_alignment(self):
         score = TranslationReward(self.components, chrf_weight=0).score(self.example)
@@ -79,7 +79,7 @@ class RewardTests(unittest.TestCase):
         hub.snapshot_download.return_value = "/cache/bidirlm-snapshot"
         fasttext.load_model.return_value.get_labels.return_value = ["__label__deu_Latn"]
         config = {"walar_dir": "/walar", "device": "cuda:0",
-                  "languages": {"de": "deu_Latn"}, "glotlid_model": "/lid"}
+                  "languages": {"deu_Latn": "deu_Latn"}, "glotlid_model": "/lid"}
         with patch.dict(sys.modules, {"ctfalign": ctfalign, "fasttext": fasttext, "huggingface_hub": hub}), \
                 patch("mt_reward.models.MetricXReward"):
             WalarComponents(config)
@@ -109,7 +109,7 @@ class RewardTests(unittest.TestCase):
         original_model = encoder.model
         with patch.dict(sys.modules, {"ctfalign": ctfalign, "transformers": transformers,
                                       "huggingface_hub": hub}):
-            ReferenceAlignment({"languages": {"de": "deu_Latn"}})
+            ReferenceAlignment({"languages": {"deu_Latn": "deu_Latn"}})
         transformers.AutoTokenizer.from_pretrained.assert_called_once_with(
             "/cache/bidirlm", fix_mistral_regex=False)
         self.assertIs(encoder.model.model, original_model)
@@ -117,30 +117,31 @@ class RewardTests(unittest.TestCase):
 
     def test_ctfalign_uses_word_pairs_and_unique_coverage(self):
         models = object.__new__(ReferenceAlignment)
-        models.languages = {"de": "deu_Latn"}
+        models.languages = {"deu_Latn": "deu_Latn"}
         models.aligner = Mock()
-        models.aligner.align.return_value = [(0, 0), (0, 1), (0, 1)]
-        self.assertAlmostEqual(models.alignment("Hallo Welt", "Hallo du Welt", "de", "de"), 4 / 7)
-        models.aligner.align.assert_called_once_with("Hallo Welt", "Hallo du Welt")
-        models.aligner.align.reset_mock()
-        self.assertEqual(models.alignment("", "Hallo", "de", "de"), 0)
-        self.assertEqual(models.alignment("Hallo", "", "de", "de"), 0)
-        models.aligner.align.assert_not_called()
-        models.aligner.align.return_value = []
-        self.assertEqual(models.alignment("Hallo", "Welt", "de", "de"), 0)
+        models.aligner.align_with_units.return_value = (
+            [(0, 0), (0, 1), (0, 1)], ["Hallo", "Welt"], ["Hallo", "du", "Welt"])
+        self.assertAlmostEqual(models.alignment("Hallo Welt", "Hallo du Welt", "deu_Latn", "deu_Latn"), 4 / 7)
+        models.aligner.align_with_units.assert_called_once_with("Hallo Welt", "Hallo du Welt")
+        models.aligner.align_with_units.reset_mock()
+        self.assertEqual(models.alignment("", "Hallo", "deu_Latn", "deu_Latn"), 0)
+        self.assertEqual(models.alignment("Hallo", "", "deu_Latn", "deu_Latn"), 0)
+        models.aligner.align_with_units.assert_not_called()
+        models.aligner.align_with_units.return_value = ([], ["Hallo"], ["Welt"])
+        self.assertEqual(models.alignment("Hallo", "Welt", "deu_Latn", "deu_Latn"), 0)
 
     def test_ctfalign_preserves_chinese_segmentation(self):
         models = object.__new__(ReferenceAlignment)
-        models.languages = {"zh": "cmn_Hans"}
+        models.languages = {"cmn": "cmn_Hans"}
         models.han = Mock(side_effect=[["你好", "，", "世界"], ["世界", "。"]])
         models.aligner = Mock()
-        models.aligner.align.return_value = [(1, 0)]
-        self.assertAlmostEqual(models.alignment("你好，世界", "世界。", "zh", "zh"), 2 / 3)
-        models.aligner.align.assert_called_once_with("你好 世界", "世界")
+        models.aligner.align_with_units.return_value = ([(1, 0)], ["你好", "世界"], ["世界"])
+        self.assertAlmostEqual(models.alignment("你好，世界", "世界。", "cmn", "cmn"), 2 / 3)
+        models.aligner.align_with_units.assert_called_once_with("你好 世界", "世界")
 
     def test_reference_alignment_does_not_depend_on_source(self):
-        self.reward.score(replace(self.example, source="A differently phrased source", source_lang="fr"))
-        self.components.alignment.assert_called_once_with("Hallo Welt.", "Hallo Welt.", "de", "de")
+        self.reward.score(replace(self.example, source="A differently phrased source", source_lang="fra_Latn"))
+        self.components.alignment.assert_called_once_with("Hallo Welt.", "Hallo Welt.", "deu_Latn", "deu_Latn")
 
     def test_metricx_negates_error_and_includes_reference(self):
         scorer = object.__new__(MetricXReward)
@@ -195,12 +196,12 @@ class RewardTests(unittest.TestCase):
 
     def test_language_detection_batch_api_and_label_mapping(self):
         models = object.__new__(WalarComponents)
-        models.languages = {"de": "deu_Latn", "en": "eng_Latn"}
+        models.languages = {"deu_Latn": "deu_Latn", "eng_Latn": "eng_Latn"}
         models.lid = Mock()
         models.lid.predict.return_value = ([["__label__deu_Latn"]], [[0.99]])
-        self.assertTrue(models.language_matches("Hallo\nWelt.", "de"))
+        self.assertTrue(models.language_matches("Hallo\nWelt.", "deu_Latn"))
         models.lid.predict.assert_called_with(["Hallo Welt."])
-        self.assertFalse(models.language_matches("Hallo Welt.", "en"))
+        self.assertFalse(models.language_matches("Hallo Welt.", "eng_Latn"))
 
     def test_actor_configuration_from_file_or_inline(self):
         scorer = {"chrf_weight": 20}
@@ -277,7 +278,7 @@ class RewardTests(unittest.TestCase):
                  "extra_env_info": [info, info]}
         metrics = rollout_metrics(batch)
         self.assertEqual(metrics["mt/reward/mean"], 0)
-        self.assertEqual(metrics["mt/en-to-de/language_alignment/mean"], 0.5)
+        self.assertEqual(metrics["mt/eng_Latn-to-deu_Latn/language_alignment/mean"], 0.5)
         self.assertEqual(metrics["mt/metricx/mean"], -5)
         self.assertEqual(metrics["mt/num_samples"], 2)
         with self.assertRaises(ValueError):

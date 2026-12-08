@@ -43,7 +43,7 @@ def document_examples():
         "kostenlos", "gegen Bezahlung").replace("Mittwoch", "Dienstag").replace(
         "Die Stadt hat", "Ein privates Unternehmen hat").replace("für Kinder", "für Erwachsene")
     return [
-        {"name": name, "target_lang": "de", "reference": reference, "hypothesis": text}
+        {"name": name, "target_lang": "deu_Latn", "reference": reference, "hypothesis": text}
         for name, text in [("identical_control", reference), ("good_paraphrase", good),
                            ("unrelated_document", unrelated), ("incorrect_facts", wrong_facts)]
     ]
@@ -76,7 +76,7 @@ def main():
         raise ValueError("Supply at least one example")
     # Built-ins are German; preserve any additional configured language mappings.
     if not args.input:
-        config["languages"] = {**config.get("languages", {}), "de": "deu_Latn"}
+        config["languages"] = {**config.get("languages", {}), "deu_Latn": "deu_Latn"}
     weight = bounded(config.get("alignment_weight", 20), 0, float("inf"), "alignment_weight")
     scorer = ReferenceAlignment(config)
     print(json.dumps({"model": scorer.aligner.encoder.model_name,

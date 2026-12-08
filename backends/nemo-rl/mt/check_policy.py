@@ -9,7 +9,7 @@ from mt_reward.prompts import format_example
 def check_template(tokenizer):
     if not tokenizer.chat_template:
         raise ValueError("The policy tokenizer has no chat template")
-    example = format_example({"source_lang": "es", "target_lang": "de",
+    example = format_example({"source_lang": "spa_Latn", "target_lang": "deu_Latn",
                               "source": "Buenos días.", "reference": "REFERENCE_MUST_STAY_PRIVATE"}, 0)
     rendered = tokenizer.apply_chat_template(
         [{"role": "user", "content": example["prompt"]}],

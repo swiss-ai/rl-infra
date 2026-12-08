@@ -20,7 +20,7 @@ def reward_examples():
         "La ciudad ha financiado la reforma para crear más espacio para estudiar. "
         "El próximo año también se habilitará una zona infantil."
     )
-    examples = [{**row, "source": source, "source_lang": "es"} for row in document_examples()]
+    examples = [{**row, "source": source, "source_lang": "spa_Latn"} for row in document_examples()]
     for name, text in [("wrong_language", source), ("empty_output", "")]:
         examples.append({**examples[0], "name": name, "hypothesis": text})
     return examples

@@ -3,11 +3,8 @@
 import hashlib
 
 
-LANGUAGE_NAMES = {
-    "es": "Spanish", "de": "German", "en": "English", "fr": "French",
-    "it": "Italian", "pt": "Portuguese", "nl": "Dutch", "pl": "Polish",
-    "ar": "Arabic", "zh": "Chinese", "ja": "Japanese", "ru": "Russian",
-}
+from .languages import language_name, validate_language
+
 
 TEMPLATES = (
     "Translate the following {source_language} text into {target_language}. "
@@ -22,7 +19,7 @@ TEMPLATES = (
 
 
 def format_example(row, index, seed=42, language_names=None):
-    names = LANGUAGE_NAMES if language_names is None else language_names
+    names = {} if language_names is None else language_names
     fields = {"source": ("source", "src"), "reference": ("reference", "tgt"),
               "source_lang": ("source_lang", "source_language"),
               "target_lang": ("target_lang", "target_language")}
@@ -34,8 +31,8 @@ def format_example(row, index, seed=42, language_names=None):
         normalized[key] = value
     src, tgt = normalized["source_lang"], normalized["target_lang"]
     for language in (src, tgt):
-        if language not in names:
-            raise ValueError(f"Row {index}: no language name mapping for {language!r}")
+        validate_language(language)
+    names = {language: names.get(language) or language_name(language) for language in (src, tgt)}
     # Independent of worker count, Python hash randomization, and rollout order.
     digest = hashlib.sha256(f"{seed}:{index}:{src}:{tgt}".encode()).digest()
     template_id = int.from_bytes(digest[:8], "big") % len(TEMPLATES)

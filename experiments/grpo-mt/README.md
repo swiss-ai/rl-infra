@@ -19,6 +19,8 @@ Use a single many-to-many training file, with one directed translation example
 per row: `source_lang`, `target_lang`, `source`, and `reference` internally.
 The first test uses `data_rl/es-de.jsonl` directly, mapping its `src`, `tgt`,
 `source_language`, and `target_language` fields to those internal names.
+Language values are preserved as `spa_Latn` and `deu_Latn` through prompts,
+reward metadata, GlotLID matching, and direction metrics.
 Keep validation examples separate and keep references out of the model's input
 prompt.
 
@@ -158,3 +160,43 @@ to the default scratch environment; customize `cometkiwi_python` for another
 location. Setting the weight to zero restores the previous reward and skips
 Kiwi loading. See the backend README for setup, checkpoint access and the full
 reward check, which now reports raw Kiwi scores and weighted bonuses.
+
+## Apertus FLORES training (four-hour limit)
+
+Submit from the cluster checkout root:
+
+```bash
+sbatch experiments/grpo-mt/run_apertus_flores.sh
+```
+
+The wrapper uses `apertus-8b-instruct-2509-flores.yaml` and defaults to
+`/capstor/scratch/cscs/$USER/data_rl/multilingual_100.jsonl`, the prepared FLORES-200
+dev subset (16,600 examples, 100 per direction across 166 English-pivot directions). Override
+`MT_DATA_PATH` with an absolute cluster path if needed. It retains the existing
+reward scorer and three-policy-GPU/one-reward-GPU layout.
+
+The normal partition allocation has a hard four-hour wall-time limit, including
+data checks, model loading, and training. Training runs up to 100,000 steps or
+the allocation limit, whichever comes first; completing the dataset is not
+guaranteed. Slurm terminates the job at its limit. Checkpoints remain disabled
+as in the smoke recipe, so this run produces metrics rather than a saved model.
+Validation is disabled and no random row holdout is created: FLORES translations
+share sentence IDs across directions, so evaluation requires a separate split
+or a holdout grouped by original sentence ID. Logs: `mt-flores-<jobid>.out` and
+`$OUT/slurm/<jobid>-logs/ray-driver.log`.
+
+### WALAR-style hyperparameters
+
+The FLORES recipe uses 126 prompts × 8 rollouts = 1,008 generated sequences
+per training batch, micro-batch size 16, temperature 1, symmetric PPO clipping
+0.2, and reference-policy KL coefficient 0.01. Batch 1,008 approximates the
+paper's 1,024 while dividing evenly across three policy GPUs and micro-batches
+of 16 (21 accumulation rounds). Here batch size counts generated sequences.
+The optimizer learning rate peaks at 5e-7 after a 13-step linear warm-up from
+5e-8, then stays constant. The warm-up duration is our choice because the supplied
+paper excerpt does not specify it. FLORES still uses `multilingual_100.jsonl`,
+and the whole Slurm allocation remains capped at four hours.
+
+These larger batches and micro-batches have not been tested on the cluster;
+memory fit, pinned-version scheduler compatibility, and achieved step count
+need verification in the training container.

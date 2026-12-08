@@ -20,7 +20,7 @@ class CometKiwiTests(unittest.TestCase):
         components.metricx.return_value = -5
         components.alignment.return_value = 0.5
         components.cometkiwi.return_value = 0.8
-        example = Example("es", "de", "FUENTE", "Hallo Welt", "Hallo Welt")
+        example = Example("spa_Latn", "deu_Latn", "FUENTE", "Hallo Welt", "Hallo Welt")
         scorer = TranslationReward(components, cometkiwi_weight=20)
         row = scorer.score(example)
         self.assertAlmostEqual(row.reward, -5 + 10 + 20 + 16)
@@ -28,8 +28,8 @@ class CometKiwiTests(unittest.TestCase):
         components.cometkiwi.assert_called_once_with("FUENTE", "Hallo Welt")
         metrics = rollout_metrics({"message_log": [[{"role": "environment", "content":
                                    json.dumps({"mt_reward": row.asdict()})}]],
-                                   "extra_env_info": [{"source_lang": "es", "target_lang": "de"}]})
-        self.assertEqual(metrics["mt/es-to-de/cometkiwi/mean"], 0.8)
+                                   "extra_env_info": [{"source_lang": "spa_Latn", "target_lang": "deu_Latn"}]})
+        self.assertEqual(metrics["mt/spa_Latn-to-deu_Latn/cometkiwi/mean"], 0.8)
         components.cometkiwi.reset_mock()
         components.language_matches.return_value = False
         self.assertEqual(scorer.score(example).reward, -25)

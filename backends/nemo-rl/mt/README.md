@@ -92,8 +92,7 @@ Provide a checkout of `https://github.com/LeiLiLab/WALAR` at commit
 README and GlotLID's `model.bin`; MaskLID is not required.
 
 Copy `experiments/grpo-mt/scorer.example.json` to a personal config and set the
-local paths. `languages` maps dataset language codes to GlotLID labels. Include
-every source and target language. For Chinese,
+local paths. Input language codes must use ISO 639-3 (for example `eng_Latn`, `deu_Latn`, or `cmn_Hans`). Names and GlotLID aliases are resolved from `mt_reward/lang_map/language_code_mapping_final.csv`, using the reviewed `entity_group` merges. Bare codes accept the scripts listed for that language; use a script-qualified code to restrict the script. Optional `languages` overrides map ISO 639-3 codes to exact GlotLID labels. Overrides are only needed when the detector uses a label outside the reviewed group. For Chinese,
 add `hanlp==2.1.1` and set `chinese_tokenizer` to the downloaded
 `coarse_electra_small_20220616_012050` tokenizer directory. Model IDs can be
 replaced with downloaded local directories for offline execution.
@@ -144,7 +143,7 @@ are left idle in this initial implementation.
 Each processed example must provide these `extra_env_info` keys:
 
 ```json
-{"source_lang":"en","target_lang":"de","source":"Hello world.","reference":"Hallo Welt."}
+{"source_lang":"eng_Latn","target_lang":"deu_Latn","source":"Hello world.","reference":"Hallo Welt."}
 ```
 
 The environment reads the hypothesis from the final assistant message and ends
@@ -272,7 +271,7 @@ startup/scheduling still requires the separate `check_ray_reward.py` check.
 Use `--input` for custom JSONL containing `source_lang`, `target_lang`, `source`,
 `reference`, `hypothesis`, and optionally `name`; custom inputs print scores
 without applying the built-in ranking assertions. Configured language mappings
-must cover all input languages (the built-ins use `es` and `de`).
+can override the automatic mapping (the built-ins use `spa_Latn` and `deu_Latn`).
 
 ## COMET-Kiwi reference-free reward
 

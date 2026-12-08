@@ -1,0 +1,90 @@
+# Uses the checkpoint tokenizer chat template; run check_policy.py first.
+# FLORES training: three policy GPUs + one reward GPU.
+# Global batch 1008 = 126 prompts x 8 rollouts = 3 GPUs x 336 microbatches.
+# Slurm bounds the entire job (including setup) to four hours.
+defaults: /opt/nemo-rl/examples/configs/grpo_math_8B.yaml
+
+grpo:
+  num_prompts_per_step: 126
+  num_generations_per_prompt: 8
+  max_num_steps: 100000
+  max_rollout_turns: 1
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+  use_dynamic_sampling: false
+
+policy:
+  model_name: swiss-ai/Apertus-8B-Instruct-2509
+  train_global_batch_size: 1008
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  # Keep dense vocabulary logits to one sequence per policy forward.
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  max_total_sequence_length: 4096
+  dtensor_cfg:
+    activation_checkpointing: true
+    tensor_parallel_size: 1
+  optimizer:
+    kwargs:
+      lr: 5.0e-7
+  # Warm-up duration is an experiment choice, not specified in the paper excerpt.
+  scheduler:
+    - name: torch.optim.lr_scheduler.LinearLR
+      kwargs:
+        start_factor: 0.1
+        end_factor: 1.0
+        total_iters: 13
+    - name: torch.optim.lr_scheduler.ConstantLR
+      kwargs:
+        factor: 1.0
+        total_iters: 10000000000
+    - milestones: [13]
+  generation:
+    temperature: 1.0
+    max_new_tokens: 256
+    stop_strings: null
+    vllm_cfg:
+      tensor_parallel_size: 1
+      enforce_eager: true
+
+# NeMo expresses clipping as offsets around 1: [1 - 0.2, 1 + 0.2].
+loss_fn:
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.2
+  reference_policy_kl_penalty: 0.01
+
+data:
+  train:
+    dataset_name: mt_reward.data.TranslationDataset
+    data_path: ${oc.env:MT_DATA_PATH}
+    split: train
+    split_validation_size: 0
+    seed: 42
+  validation: null
+  default:
+    prompt_file: null
+    system_prompt_file: null
+    processor: translation_data_processor
+    env_name: mt
+
+env:
+  mt:
+    scorer_python: /iopsstor/scratch/cscs/${oc.env:USER}/mt-reward-venv/bin/python
+    scorer_config: ${oc.env:MT_SCORER_CONFIG}
+    resources:
+      num_nodes: 1
+      gpus_per_node: 1
+      num_cpus: 4
+    timeout: 1800
+
+cluster:
+  num_nodes: 1
+  gpus_per_node: 4
+  segment_size: null
+
+checkpointing:
+  enabled: false

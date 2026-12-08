@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass
 import math
 from typing import Protocol
 
+from .languages import validate_language
+
 
 @dataclass(frozen=True)
 class Example:
@@ -16,6 +18,8 @@ class Example:
     reference: str
 
     def __post_init__(self):
+        validate_language(self.source_lang)
+        validate_language(self.target_lang)
         for key in ("source_lang", "target_lang", "source", "reference"):
             value = getattr(self, key)
             if not isinstance(value, str) or not value.strip():

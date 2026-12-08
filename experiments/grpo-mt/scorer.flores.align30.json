@@ -1,0 +1,19 @@
+{
+  "walar_dir": "/users/jgarciagilabert/projects/WALAR",
+  "glotlid_model": "/iopsstor/scratch/cscs/jgarciagilabert/mt-reward-models/glotlid.bin",
+  "languages": {
+    "spa_Latn": "spa_Latn",
+    "deu_Latn": "deu_Latn"
+  },
+  "max_length": 1536,
+  "alignment_weight": 30,
+  "chrf_weight": 20,
+  "alignment_model": "BidirLM/BidirLM-1B-Embedding",
+  "alignment_revision": "transformers-v4",
+  "alignment_layer": 15,
+  "alignment_trust_remote_code": true,
+  "cometkiwi_model": "Unbabel/wmt22-cometkiwi-da",
+  "cometkiwi_weight": 20,
+  "cometkiwi_python": "/iopsstor/scratch/cscs/jgarciagilabert/mt-kiwi-venv/bin/python",
+  "chinese_tokenizer": "/iopsstor/scratch/cscs/jgarciagilabert/mt-reward-models/hanlp-tokenizer.Y99Iju/model/coarse_electra_small_20220616_012050"
+}
