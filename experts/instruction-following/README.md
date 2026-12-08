@@ -42,6 +42,8 @@ python3.11 experts/instruction-following/scripts/prepare_datasets.py \
 
 The expert reads wrapped `single/train.jsonl` and `single/validation.jsonl`. Override `data.train.data_path` and `data.validation.data_path` to select another prepared phase. Missing files fail preflight. Direct Clariden expert launches default `RL_DATA_DIR` to `$SCRATCH/datasets`; durable raw datasets remain in personal Store.
 
+As in the other NeMo Gym experts, `grpo.max_val_samples` and `grpo.val_batch_size` stay null. Gym derives both from the supplied validation file and validates every row, with one generation per prompt here. The current test points to a 200-row file; full runs use their selected validation file without a separate size setting.
+
 ## Launch
 
 ```bash

@@ -69,7 +69,7 @@ For Emma's test use `DEBUG=0` and explicit overrides. Shared `DEBUG=1` forces th
 ```text
 grpo.max_num_steps=5
 grpo.max_val_samples=null
-grpo.val_batch_size=200
+grpo.val_batch_size=null
 grpo.val_period=2
 grpo.val_at_start=false
 grpo.val_at_end=true
@@ -78,7 +78,7 @@ data.train.data_path=<prepared-root>/all-conversations/train.jsonl
 data.validation.data_path=<run-root>/validation-200.snapshot.jsonl
 ```
 
-Validation runs after steps 2 and 4, and at the final step 5. It uses one generation per validation prompt. **This NeMo version rejects a non-null `grpo.max_val_samples`.** Limit validation with a verified 200-row snapshot as the actual validation dataset and leave that unsupported setting null. The submission has a six-hour allocation. Consult the submitted frozen config and command for exact launch environment and overrides, rather than reconstructing an active job from mutable source files.
+Validation runs after steps 2 and 4, and at the final step 5. It uses one generation per validation prompt. **This NeMo version rejects a non-null `grpo.max_val_samples`.** Keep both validation size fields null, as the Chat, Code and Lean Gym tasks do. The native entrypoint derives both from the supplied file; the test's verified 200-row snapshot therefore produces a runtime count and batch of 200. No extra size setting or runtime adapter is needed. The submission has a six-hour allocation. Consult the submitted frozen config and command for exact launch environment and overrides, rather than reconstructing an active job from mutable source files.
 
 Job `4138003`, `if-chonk-12n-test`, started but exited during configuration validation with `ValueError: A non-null grpo.max_val_samples parameter is not supported.` No optimizer initialization or OOM preceded this error. Its logs remain under `/iopsstor/scratch/cscs/emma_anastassova/ifgym/runs/if-chonk-12n-test/`. Its frozen config, actual command in `slurm/4138003-logs/driver_command.sh`, compatibility receipts and dataset manifests preserve the failed submission.
 

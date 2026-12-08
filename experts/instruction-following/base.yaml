@@ -88,6 +88,7 @@ policy:
 grpo:
   max_num_epochs: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_EPOCHS,1}}
   max_num_steps: ${oc.decode:${oc.env:IFGYM_SMOKE_MAX_STEPS,${oc.env:IFGYM_PHASE_MAX_STEPS,58}}}
+  # Native Gym derives both validation sizes from the supplied validation file.
   max_val_samples: null
   val_at_end: true
   val_at_start: true
