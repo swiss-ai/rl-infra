@@ -844,3 +844,20 @@ def test_gate3_analyzer_script(tmp_path: Path, capsys):
     train_bound = mod.compare_node_tiers(t_gen_lite=900.0, t_train_lite=1200.0, t_refit=45.0, t_val_lite=0.0)
     assert train_bound["cheap_saves_node_hours"] is False
     assert train_bound["speedup"] == pytest.approx(1.0, abs=0.02)
+
+
+def test_kimina_pin_preserves_repl_tag_override():
+    import subprocess
+
+    pin_path = REPO_ROOT / "experts" / "lean" / "scripts" / "kimina" / "pin"
+    out_default = subprocess.check_output(
+        ["bash", "-c", f'unset REPL_TAG; source "{pin_path}"; printf "%s" "$REPL_TAG"'],
+        text=True,
+    )
+    assert out_default == "v4.34.0"
+
+    out_override = subprocess.check_output(
+        ["bash", "-c", f'export REPL_TAG=v4.36.0; source "{pin_path}"; printf "%s" "$REPL_TAG"'],
+        text=True,
+    )
+    assert out_override == "v4.36.0"
