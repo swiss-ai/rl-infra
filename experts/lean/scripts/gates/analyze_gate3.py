@@ -2,7 +2,7 @@
 """Analyze Gate #3 per-sequence IS & KL divergence diagnostics and lite-vs.-cheap node-tier efficiency.
 
 Reads all ``rank_*.jsonl`` files emitted by Patch 0073 when ``NRL_GATE3_DIAG_DIR`` is set
-and prints stratified statistics by response length (<8K, 8K-16K, 16K-32K) so we can
+and prints stratified statistics by response length through 64K and above so we can
 decide quantitatively between:
   - "tis" ([0, 2.0]) vs. "icepop" ([0.5, 2.0])
   - in_flight_weight_updates: true vs. false
@@ -37,7 +37,11 @@ def _bucket(toks: int) -> str:
         return "<8K"
     if toks < 16384:
         return "8K-16K"
-    return "16K-32K"
+    if toks < 32768:
+        return "16K-32K"
+    if toks < 65536:
+        return "32K-64K"
+    return "64K+"
 
 
 def _pct(vals: list[float], p: float) -> float:
@@ -151,7 +155,7 @@ def _print_diag_table(diag_dir: str) -> None:
     print(header)
     print("-" * len(header))
 
-    for label in ("ALL", "<8K", "8K-16K", "16K-32K"):
+    for label in ("ALL", "<8K", "8K-16K", "16K-32K", "32K-64K", "64K+"):
         sub = rows if label == "ALL" else [r for r in rows if _bucket(int(r["valid_toks"])) == label]
         if not sub:
             continue

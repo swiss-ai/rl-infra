@@ -8,7 +8,8 @@
 #   bash experts/lean/scripts/kimina/run_native_v436.sh experts/lean/base.yaml
 recipe: recipes/chonk-sftv03.yaml
 size: lite
-context: 32768
+# Total sequence length. A 4,096-token prompt leaves 65,536 tokens for thinking and the final proof.
+context: 69632
 job_time: "2-00:00:00"
 
 frames:
@@ -34,7 +35,7 @@ grpo:
 
   # Selective overlong loss-masking lives inside LeanKiminaEnvironment (Patch 0074 + Patch 0073),
   # so keep global blind overlong_filtering and reward_shaping disabled to preserve penalties on
-  # looping / gibberish / escape-hatch 32K cut-offs.
+  # looping / gibberish / escape-hatch length cutoffs.
   overlong_filtering: false
   use_dynamic_sampling: false
   seq_logprob_error_threshold: 1.5

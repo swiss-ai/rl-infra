@@ -15,7 +15,8 @@
 | **Architecture** | 108.27B total / 8.43B active MoE (256 routed experts, top-8), 31 KDA + 11 GQA layers, 131K context |
 | **MoE Router** | `freeze_moe_router: true`, `moe_router_bias_update_rate: 0.0` |
 | **Chat Frame / Thinking** | `shared/frames/apertus2-system-high.json` (`thinking: high`, `output_format: apertus2`) |
-| **Context Length** | `32,768` tokens (`max_input_seq_length: 4,096`, `max_new_tokens: 32,768`, `CP=4`, packing `32,768`) |
+| **Output budget (train and validation)** | A `4,096`-token prompt leaves `65,536` tokens for thinking and the final proof. Shorter prompts can use the remaining space in the `69,632`-token context. |
+| **Context and packing** | `max_input_seq_length: 4,096`, `max_total_sequence_length: 69,632`, `max_new_tokens: 69,632`, packing `69,632`, `CP=16` with KCP |
 | **Sampling (Train & Val)** | `temperature: 1.0`, `top_p: 1.0`, `top_k: null`, `stop_token_ids: [12]` |
 | **Step-0 Baseline (`minif2f` x2, `v4.34`)** | `42.28%` overall (`46.93%` valid / `37.60%` test); re-baselined on `v4.36.0` at step 0 |
 
@@ -64,16 +65,16 @@ Built from `formalmathatepfl/rl_data` (`question` field only; `40,932` raw rows)
 
 Base reward is **`+1.0`** for a Lean `v4.36.0`-verified sorry-free proof and **`0.0`** otherwise. Global blind `overlong_filtering` and `reward_shaping` are disabled in favor of **Global DAPO Selective Overlong Loss-Masking** inside `LeanKiminaEnvironment`:
 
-- **Honest non-looping 32K cut-off** (no doom-loop, no gibberish, no escape hatch): **`valid_mask = 0`**, `reward = 0.0` (excluded from group mean $\mu_g$, $\sigma_{\text{batch}}$, and PG loss).
+- **Honest non-looping length cut-off** (no doom-loop, no gibberish, no escape hatch): **`valid_mask = 0`**, `reward = 0.0` (excluded from group mean $\mu_g$, $\sigma_{\text{batch}}$, and PG loss).
 - **Kimina infrastructure errors** receive `valid_mask = 0` and `reward = 0.0`. Transport and header timeouts are retried up to the configured attempt limit. A timeout reported by Kimina while executing the submitted proof is graded as an unsuccessful proof on the first attempt.
-- **Pathological 32K cut-off** (looping, gibberish, or escape hatch): **unmasked** (`valid_mask = 1`) and penalized directly.
+- **Pathological length cut-off** (looping, gibberish, or escape hatch): **unmasked** (`valid_mask = 1`) and penalized directly.
 
 | Penalty | Weight | Scope | Trigger |
 |---|---:|---|---|
 | **Construction** | `-0.10` | Unverified only | Missing/unclosed final `lean4` block, `sorry`/`admit` in final block, non-whitelisted `set_option` (`maxHeartbeats` and `maxRecDepth` are whitelisted), or forbidden constructs in the final Lean block. For a cutoff without a Lean reply block, fenced Lean drafts are checked. |
-| **No-termination** | `-0.15` | Verified & Unverified | Unclosed final fence, trailing text `> 32` chars after final fence, `no_reply` slip, or unmasked 32K cut-off |
+| **No-termination** | `-0.15` | Verified & Unverified | Unclosed final fence, trailing text `> 32` chars after final fence, `no_reply` slip, or unmasked length cut-off |
 | **Gibberish** | `-0.50` | Verified & Unverified | `>= 30` non-math non-Latin script characters (e.g. CJK repetition; Greek/Lean math Unicode excluded) |
-| **Doom-loop (unverified)** | `-0.25` | Unverified (incl. 32K cut-off) | Any of 5 backtested detectors: `tail_exact`, `tail_near`, `escaped_verbatim`, `lean_deep_indent` (`>= 60` spaces), `lean_have_spam` (`>= 300` `have`) |
+| **Doom-loop (unverified)** | `-0.25` | Unverified (incl. length cut-off) | Any of 5 backtested detectors: `tail_exact`, `tail_near`, `escaped_verbatim`, `lean_deep_indent` (`>= 60` spaces), `lean_have_spam` (`>= 300` `have`) |
 | **Doom-loop (verified)** | `-0.10` | Verified only | `escaped_verbatim` (`>= 5` copies spanning `>= 4,000` chars) only; `lean_have_spam` is exempt on verified proofs |
 
 ---
@@ -81,11 +82,11 @@ Base reward is **`+1.0`** for a Lean `v4.36.0`-verified sorry-free proof and **`
 ## 5. Hardware, Topology & Clariden Slurm Plan
 
 - **Cluster:** CSCS Alps (Clariden), `4× GH200` per node, Slingshot, EDF container (`nemo-rl-apertus2` + Patches `0072`–`0075`)
-- **Trainer Parallelism:** `8` nodes (`32` GPUs) — Megatron `TP=1, PP=2, EP=16, CP=4`, `flex` dispatcher (`deepep: true`), activation checkpointing on, `NRL_CUDA_MEMORY_FRACTION=0.74`
+- **Trainer Parallelism:** `8` nodes (`32` GPUs) — Megatron `TP=1, PP=2, EP=16, CP=16`, `flex` dispatcher (`deepep: true`), activation checkpointing on, `NRL_CUDA_MEMORY_FRACTION=0.74`
 - **Inference Parallelism:** vLLM `TP=1, EP=4`, FP8 weights (`self_attn` kept BF16, `use_deep_gemm: false`), `async_engine: true`, `gpu_memory_utilization: 0.88`, chunked prefill + prefix caching enabled
 - **Submission Queue:** `-A infra01 -p highprio --qos=highprio2` (`MaxTime: 3-00:00:00`, shared `GrpTRES=node=152` cap, single-job execution for all 75 steps)
 
-| Tier | Layout | Est. Stage 1 Wall-Time (75 steps) | Notes |
+| Tier | Layout | Earlier wall-time estimate at 32K context (75 steps) | Notes |
 |---|---|---:|---|
 | **`lite`** (Phase 4 Gate) | `12` nodes = `8` train + `4` vLLM | `~45–55 h` | Tight against `3-00:00:00` limit; used for Phase 4 Gate timing baseline |
 | **`cheap`** (Stage 1 candidate) | `16` nodes = `8` train + `8` vLLM | `~24–32 h` | 2× vLLM throughput; fits cleanly in `1-12:00:00`–`2-00:00:00` and saves GPU node-hours if generation-bound (`T_gen_lite > 1.33 × T_train`) |
@@ -97,7 +98,7 @@ Base reward is **`+1.0`** for a Lean `v4.36.0`-verified sorry-free proof and **`
 Before launching the 75-step Stage 1 run, [`experts/lean/dev/gates/gate_debug.yaml`](dev/gates/gate_debug.yaml) runs **`512 × 8` × `3` steps** (`lr_warmup_iters: 0` so step 1 updates at full `1.0e-5`, `val_at_start: true`, `GATE_AUDIT=1`) to verify:
 1. **Gate #1 (Data & Baseline Parity):** `minif2f-corrected-x2.v436.jsonl` step-0 pass@1 vs. `v4.34` (`42.28%`), and `512`-prompt `train_mixed.v436` reward / penalty / masking distributions.
 2. **Gate #2 (Numerics & vLLM FP8):** Verify FP8 weights, BF16 `self_attn`, `lm_head` dtype, and zero NaN/Inf.
-3. **Gate #3 (Async KDA Staleness & IS Correction):** Run [`scripts/gates/analyze_gate3.py`](scripts/gates/analyze_gate3.py) on `${logger.log_dir}/gate3_diag` to stratify `gen_kl_error`, `is_oob_05_20`, and `p99` IS ratios by length (`<8K`, `8K–16K`, `16K–32K`) and decide `tis` vs. `icepop` and `lite` (`12n`) vs. `cheap` (`16n`).
+3. **Gate #3 (Async KDA Staleness & IS Correction):** Run [`scripts/gates/analyze_gate3.py`](scripts/gates/analyze_gate3.py) on `${logger.log_dir}/gate3_diag` to stratify `gen_kl_error`, `is_oob_05_20`, and `p99` IS ratios by length (`<8K`, `8K–16K`, `16K–32K`, `32K–64K`, `64K+`) and decide `tis` vs. `icepop` and `lite` (`12n`) vs. `cheap` (`16n`).
 4. **Gate #4 (Scheduler & Advantage Invariants):** Confirm `lr_decay_iters=200` does not clamp to `max_num_steps`, Batch-Std GRPO zero-sum + circuit breaker metrics log cleanly, and Kimina 64-REPL latency stays bounded.
 
 ```bash

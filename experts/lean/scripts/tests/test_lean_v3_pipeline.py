@@ -857,7 +857,7 @@ def test_yaml_configs_match_design_v3():
     base = loaded["base.yaml"]
     assert base["recipe"] == "recipes/chonk-sftv03.yaml"
     assert base["size"] == "lite"
-    assert base["context"] == 32768
+    assert base["context"] - base["data"]["max_input_seq_length"] >= 65_536
     assert base["grpo"]["num_prompts_per_step"] == 512
     assert base["grpo"]["num_generations_per_prompt"] == 8
     assert base["grpo"]["max_num_steps"] == 75
@@ -900,6 +900,8 @@ def test_gate3_analyzer_script(tmp_path: Path, capsys):
         {"valid_toks": 4000, "gen_kl_error": 0.001, "is_p99": 1.12, "is_oob_05_20": 0.002, "is_gt2": 0.001, "is_lt05": 0.001},
         {"valid_toks": 12000, "gen_kl_error": 0.002, "is_p99": 1.35, "is_oob_05_20": 0.006, "is_gt2": 0.003, "is_lt05": 0.003},
         {"valid_toks": 28000, "gen_kl_error": 0.003, "is_p99": 1.50, "is_oob_05_20": 0.009, "is_gt2": 0.005, "is_lt05": 0.004},
+        {"valid_toks": 32768, "gen_kl_error": 0.004, "is_p99": 1.55, "is_oob_05_20": 0.010, "is_gt2": 0.005, "is_lt05": 0.005},
+        {"valid_toks": 65536, "gen_kl_error": 0.005, "is_p99": 1.60, "is_oob_05_20": 0.012, "is_gt2": 0.006, "is_lt05": 0.006},
     ]
     diag_file = tmp_path / "rank_0.jsonl"
     diag_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
@@ -923,8 +925,10 @@ def test_gate3_analyzer_script(tmp_path: Path, capsys):
         sys.argv = old_argv
 
     out = capsys.readouterr().out
-    assert "Loaded 3 sequence diagnostics from 1 ranks" in out
-    assert "<8K" in out and "8K-16K" in out and "16K-32K" in out and "ALL" in out
+    assert "Loaded 5 sequence diagnostics from 1 ranks" in out
+    for label in ("<8K", "8K-16K", "16K-32K", "32K-64K", "64K+"):
+        assert any(line.split()[:2] == [label, "1"] for line in out.splitlines())
+    assert any(line.split()[:2] == ["ALL", "5"] for line in out.splitlines())
     assert "CHEAP saves node-hours" in out
 
     # Unit-verify node-tier break-even math: gen-bound -> cheap saves node-hours; train-bound -> lite wins.
