@@ -60,17 +60,17 @@ Built from `formalmathatepfl/rl_data` (`question` field only; `40,932` raw rows)
 
 ---
 
-## 4. Reward Function, Selective Overlong Masking & Penalties (Patch `0074`)
+## 4. Reward Function, Selective Overlong Masking & Penalties (Patches `0074`–`0075`)
 
 Base reward is **`+1.0`** for a Lean `v4.36.0`-verified sorry-free proof and **`0.0`** otherwise. Global blind `overlong_filtering` and `reward_shaping` are disabled in favor of **Global DAPO Selective Overlong Loss-Masking** inside `LeanKiminaEnvironment`:
 
 - **Honest non-looping 32K cut-off** (no doom-loop, no gibberish, no escape hatch): **`valid_mask = 0`**, `reward = 0.0` (excluded from group mean $\mu_g$, $\sigma_{\text{batch}}$, and PG loss).
-- **Kimina / infrastructure error:** **`valid_mask = 0`**, `reward = 0.0`.
+- **Kimina infrastructure errors** receive `valid_mask = 0` and `reward = 0.0`. Transport and header timeouts are retried up to the configured attempt limit. A timeout reported by Kimina while executing the submitted proof is graded as an unsuccessful proof on the first attempt.
 - **Pathological 32K cut-off** (looping, gibberish, or escape hatch): **unmasked** (`valid_mask = 1`) and penalized directly.
 
 | Penalty | Weight | Scope | Trigger |
 |---|---:|---|---|
-| **Construction** | `-0.10` | Unverified only *(escape hatches apply everywhere)* | Missing/unclosed final `lean4` block, `sorry`/`admit` in final block, non-whitelisted `set_option` (`maxHeartbeats` and `maxRecDepth` are whitelisted), or escape hatches (`axiom`, `native_decide`, etc.) |
+| **Construction** | `-0.10` | Unverified only | Missing/unclosed final `lean4` block, `sorry`/`admit` in final block, non-whitelisted `set_option` (`maxHeartbeats` and `maxRecDepth` are whitelisted), or forbidden constructs in the final Lean block. For a cutoff without a Lean reply block, fenced Lean drafts are checked. |
 | **No-termination** | `-0.15` | Verified & Unverified | Unclosed final fence, trailing text `> 32` chars after final fence, `no_reply` slip, or unmasked 32K cut-off |
 | **Gibberish** | `-0.50` | Verified & Unverified | `>= 30` non-math non-Latin script characters (e.g. CJK repetition; Greek/Lean math Unicode excluded) |
 | **Doom-loop (unverified)** | `-0.25` | Unverified (incl. 32K cut-off) | Any of 5 backtested detectors: `tail_exact`, `tail_near`, `escaped_verbatim`, `lean_deep_indent` (`>= 60` spaces), `lean_have_spam` (`>= 300` `have`) |
@@ -80,7 +80,7 @@ Base reward is **`+1.0`** for a Lean `v4.36.0`-verified sorry-free proof and **`
 
 ## 5. Hardware, Topology & Clariden Slurm Plan
 
-- **Cluster:** CSCS Alps (Clariden), `4× GH200` per node, Slingshot, EDF container (`nemo-rl-apertus2` + Patches `0072`–`0074`)
+- **Cluster:** CSCS Alps (Clariden), `4× GH200` per node, Slingshot, EDF container (`nemo-rl-apertus2` + Patches `0072`–`0075`)
 - **Trainer Parallelism:** `8` nodes (`32` GPUs) — Megatron `TP=1, PP=2, EP=16, CP=4`, `flex` dispatcher (`deepep: true`), activation checkpointing on, `NRL_CUDA_MEMORY_FRACTION=0.74`
 - **Inference Parallelism:** vLLM `TP=1, EP=4`, FP8 weights (`self_attn` kept BF16, `use_deep_gemm: false`), `async_engine: true`, `gpu_memory_utilization: 0.88`, chunked prefill + prefix caching enabled
 - **Submission Queue:** `-A infra01 -p highprio --qos=highprio2` (`MaxTime: 3-00:00:00`, shared `GrpTRES=node=152` cap, single-job execution for all 75 steps)

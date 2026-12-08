@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Lean Expert RL Pipeline v3 (Patches 0072, 0073, 0074 + configs + Gate #3).
+"""Unit tests for Lean Expert RL Pipeline v3 (Patches 0072–0075 + configs + Gate #3).
 
 Runs both:
   1. Inside the Clariden NeMo-RL container (PYTHONPATH=/opt/nemo-rl pytest ...)
@@ -19,6 +19,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import torch
 import yaml
@@ -591,9 +592,36 @@ def test_patch0074_construction_refinements_outline_sorry_and_maxheartbeats():
     )
     assert any("context" in r for r in ext_opt.construction_reasons)
 
-    # Escape hatch anywhere (even inside <think> or truncated raw_text) -> detected!
-    assert "native_decide" in env.detect_escape_hatches("Let's cheat with native_decide here")
-    assert "axiom" in env.detect_escape_hatches("axiom cheat : False")
+
+def test_forbidden_constructs_apply_to_the_final_proof():
+    env = _import_lean_env()
+    clean_proof = "```lean4\ntheorem my_thm (n : Nat) : n + 0 = n := by simp\n```"
+    for reply, think in (
+        (clean_proof, "Consider the partial sums and use the induction axiom."),
+        ("Here are the partial sums.\n" + clean_proof, ""),
+        ("```lean4\npartial def draft : Nat := 0\n```\n" + clean_proof, ""),
+    ):
+        proof = env.build_lean4_proof(
+            reply=reply,
+            think=think,
+            header=HEADER,
+            formal_statement=STMT,
+            theorem_name="my_thm",
+        )
+        assert proof.full_code
+        assert proof.escape_hatches == []
+
+    restricted = clean_proof.replace(
+        "theorem my_thm", "partial def draft : Nat := 0\ntheorem my_thm"
+    )
+    proof = env.build_lean4_proof(
+        reply=restricted,
+        think="",
+        header=HEADER,
+        formal_statement=STMT,
+        theorem_name="my_thm",
+    )
+    assert "partial" in proof.escape_hatches
 
 
 def test_patch0074_gibberish_and_split_doom_loops():
@@ -691,10 +719,12 @@ def test_patch0074_selective_overlong_masking_and_penalty_matrix():
     assert set(out.penalties.keys()) == {"construction", "no_termination"}
 
     # 6. Escape-hatch 32K cut-off -> NOT masked, charged -0.25 (-0.10 Construction - 0.15 No-termination).
-    out = _eval(False, None, think=None, raw_text="<|out|>think<|hdr|>axiom fake : False", truncated=True)
+    out = _eval(False, None, think=None, raw_text="<|out|>think<|hdr|>```lean4\npartial def draft : Nat := 0", truncated=True)
     assert out.mask_sample is False
     assert out.reward == pytest.approx(-0.25)
     assert set(out.penalties.keys()) == {"construction", "no_termination"}
+    thought = _eval(False, None, think="Consider the partial sums.", truncated=True)
+    assert thought.honest_cutoff_masked and thought.mask_sample
 
     # 7. Gibberish 32K cut-off -> NOT masked, charged -0.65 (-0.15 No-termination - 0.50 Gibberish).
     gib_raw = "<|out|>think<|hdr|>" + "这是一个非常长的中文乱码重复输出测试字符串用于验证惩罚机制是否正确触发"
@@ -742,6 +772,68 @@ def test_patch0074_parse_kimina_verdict():
     # Explicit server error -> infra error
     v, err, status = env.parse_kimina_verdict({"error": "REPL crashed"})
     assert v is False and err is True
+
+
+@pytest.mark.parametrize(
+    ("responses", "expected", "attempts"),
+    [
+        (["connect", "pass"], (True, False, "completed"), 2),
+        (["pool"] * 3, (False, True, "http_timeout"), 3),
+        (["read"] * 3, (False, True, "http_timeout"), 3),
+        (["write"] * 3, (False, True, "http_timeout"), 3),
+        (["header", "pass"], (True, False, "completed"), 2),
+        (["header"] * 3, (False, True, "header_timeout"), 3),
+        (["candidate"], (False, False, "timeout"), 1),
+        (["busy", "pass"], (True, False, "completed"), 2),
+        (["unavailable"] * 3, (False, True, "http_503"), 3),
+        (["unauthorized"], (False, True, "http_401"), 1),
+    ],
+)
+def test_kimina_retries_infrastructure_only(monkeypatch, responses, expected, attempts):
+    env = _import_lean_env()
+    backoff = []
+    calls = []
+    real_sleep = asyncio.sleep
+
+    async def record_sleep(delay):
+        if delay:
+            backoff.append(delay)
+        await real_sleep(0)
+
+    def handle(request):
+        outcome = responses[len(calls)]
+        calls.append(outcome)
+        timeouts = {
+            "connect": httpx.ConnectTimeout,
+            "pool": httpx.PoolTimeout,
+            "read": httpx.ReadTimeout,
+            "write": httpx.WriteTimeout,
+        }
+        if outcome in timeouts:
+            raise timeouts[outcome]("timed out", request=request)
+        statuses = {"busy": 429, "unavailable": 503, "unauthorized": 401}
+        if outcome in statuses:
+            return httpx.Response(statuses[outcome])
+        verdict = {
+            "candidate": {"error": "Lean REPL command timed out in 120.0 seconds"},
+            "header": {"error": "Lean REPL header command timed out in 120.0 seconds"},
+            "pass": {"response": {"env": 1}},
+        }[outcome]
+        return httpx.Response(200, json={"results": [verdict]})
+
+    async def check():
+        client = env.KiminaLean4Client("http://test.invalid", "", max_retries=3)
+        await client.aclose()
+        client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        try:
+            return await client.check("example : True := by trivial")
+        finally:
+            await client.aclose()
+
+    monkeypatch.setattr(env.asyncio, "sleep", record_sleep)
+    assert asyncio.run(check()) == expected
+    assert len(calls) == attempts
+    assert len(backoff) == attempts - 1
 
 
 # ===========================================================================

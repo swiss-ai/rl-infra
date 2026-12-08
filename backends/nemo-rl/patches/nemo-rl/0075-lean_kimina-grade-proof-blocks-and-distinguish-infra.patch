@@ -1,0 +1,136 @@
+From f64f374c12afbe2f98a421f221c72653fd170c8d Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 8 Dec 2026 16:17:01 +0100
+Subject: [PATCH] lean_kimina: grade proof blocks and distinguish
+ infrastructure timeouts
+
+---
+ .../environments/lean_kimina_environment.py   | 61 +++++++++++--------
+ 1 file changed, 35 insertions(+), 26 deletions(-)
+
+diff --git a/nemo_rl/environments/lean_kimina_environment.py b/nemo_rl/environments/lean_kimina_environment.py
+index aa6dafbfc..a6cd86c2f 100644
+--- a/nemo_rl/environments/lean_kimina_environment.py
++++ b/nemo_rl/environments/lean_kimina_environment.py
+@@ -58,7 +58,7 @@ APERTUS2_FRAME_TAG_RE = re.compile(r"<\|out\|>[a-zA-Z0-9_]*<\|hdr\|>|<\|/out\|>|
+ FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,})([A-Za-z0-9_+-]*)[ \t]*$")
+ LEAN_LANG_TAGS = {"lean", "lean4", ""}
+ 
+-# Forbidden proof escape hatches penalized ANYWHERE in think or reply (outside comments).
++# Forbidden constructs in model-authored Lean code.
+ ESCAPE_HATCH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+     ("axiom", re.compile(r"\baxiom\b")),
+     ("native_decide", re.compile(r"\bnative_decide\b")),
+@@ -332,7 +332,7 @@ class ExtractedProof:
+ 
+ 
+ def detect_escape_hatches(text: str) -> list[str]:
+-    """Detect forbidden Lean escape hatches anywhere in code/text (outside Lean comments)."""
++    """Detect forbidden constructs in a Lean block, excluding Lean comments."""
+     if not text:
+         return []
+     clean = strip_lean_comments(strip_frame_tags_to_newlines(text))
+@@ -360,21 +360,23 @@ def build_lean4_proof(
+     auditing structural construction defects before splicing.
+     """
+     target_name = theorem_name or _extract_target_theorem_name(formal_statement)
+-    escape_sources = [s for s in (think, reply) if s]
+-    if not escape_sources and raw_text:
+-        escape_sources = [raw_text]
++    reply_text = reply or ""
++    blocks, trailing = extract_fenced_blocks(reply_text)
++    lean_blocks = [b for b in blocks if b.lang in LEAN_LANG_TAGS]
++    # Only the final Lean block supplies code for verification. When a cutoff
++    # has no candidate, an unfinished Lean draft can still affect masking.
++    checked_blocks = lean_blocks[-1:]
++    if truncated and not checked_blocks:
++        drafts, _ = extract_fenced_blocks(think or raw_text)
++        checked_blocks = [b for b in drafts if b.lang in LEAN_LANG_TAGS]
+     all_escape_hatches = sorted(
+-        {h for src in escape_sources for h in detect_escape_hatches(src)}
++        {hit for block in checked_blocks for hit in detect_escape_hatches(block.code)}
+     )
+ 
+     reasons: list[str] = []
+     if all_escape_hatches:
+         reasons.append(f"escape_hatch:{all_escape_hatches[0]}")
+ 
+-    reply_text = reply or ""
+-    blocks, trailing = extract_fenced_blocks(reply_text)
+-    lean_blocks = [b for b in blocks if b.lang in LEAN_LANG_TAGS]
+-
+     if not reply_text.strip():
+         if not truncated:
+             reasons.append("empty_reply")
+@@ -838,7 +840,7 @@ def evaluate_lean_response(
+         elif len(trail) > cfg.max_trailing_whitespace_chars:
+             no_term_reasons.append("excess_trailing_whitespace")
+ 
+-    # 5. Construction (unverified only; escape hatches active everywhere; truncated exempt from empty_reply/no_lean_block)
++    # 5. Construction applies to unverified outcomes.
+     construction_reasons = list(extracted.construction_reasons) if not verified else []
+ 
+     penalties: dict[str, float] = {}
+@@ -883,8 +885,11 @@ def parse_kimina_verdict(result_obj: dict[str, Any]) -> tuple[bool, bool, str]:
+         return False, True, "malformed_response"
+     if result_obj.get("error"):
+         err_msg = str(result_obj["error"])
+-        if "timeout" in err_msg.lower() or "timed out" in err_msg.lower():
++        # The pinned server reports header setup and proof execution separately.
++        if err_msg.startswith("Lean REPL command timed out in "):
+             return False, False, "timeout"
++        if err_msg.startswith("Lean REPL header command timed out in "):
++            return False, True, "header_timeout"
+         return False, True, f"server_error:{err_msg[:80]}"
+ 
+     resp = result_obj.get("response")
+@@ -956,28 +961,32 @@ class KiminaLean4Client:
+             "reuse": True,
+         }
+         async with self._sem:
+-            last_err = "unknown"
++            verdict = (False, True, "empty_results")
+             for attempt in range(self.max_retries):
++                if attempt:
++                    await asyncio.sleep(min(2.0 ** (attempt - 1), 8.0))
+                 try:
+                     resp = await self._client.post(
+                         f"{self.url}/api/check", json=payload, headers=headers
+                     )
+-                    if resp.status_code >= 500:
+-                        last_err = f"http_{resp.status_code}"
+-                        await asyncio.sleep(min(2.0**attempt, 8.0))
+-                        continue
+                     resp.raise_for_status()
+-                    data = resp.json()
+-                    results = data.get("results") or []
+-                    if not results:
+-                        return False, True, "empty_results"
+-                    return parse_kimina_verdict(results[0])
++                    results = resp.json().get("results")
++                    verdict = parse_kimina_verdict(results[0]) if results else (
++                        False, True, "empty_results"
++                    )
++                    if not verdict[1]:
++                        return verdict
+                 except httpx.TimeoutException:
+-                    return False, False, "http_timeout"
++                    verdict = (False, True, "http_timeout")
++                except httpx.HTTPStatusError as exc:
++                    status = exc.response.status_code
++                    verdict = (False, True, f"http_{status}")
++                    if status < 500 and status not in (408, 429):
++                        return verdict
+                 except Exception as exc:
+-                    last_err = f"{type(exc).__name__}:{str(exc)[:60]}"
+-                    await asyncio.sleep(min(2.0**attempt, 8.0))
+-            return False, True, f"infra_failed:{last_err}"
++                    reason = f"{type(exc).__name__}:{str(exc)[:60]}"
++                    verdict = (False, True, f"infra_failed:{reason}")
++            return verdict
+ 
+     async def aclose(self) -> None:
+         await self._client.aclose()
+-- 
+2.43.0
+
