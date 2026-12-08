@@ -1,4 +1,5 @@
-# Chonk v3 on 14 nodes: eight training and six generation; run.sh or workflow.py.
+# Optional 14-node Chonk v3 variant: eight training and six generation nodes.
+# The official base currently uses twelve nodes.
 # Conversation and generation limits are inherited from base.yaml.
 defaults: ../base.yaml
 size: 8+6

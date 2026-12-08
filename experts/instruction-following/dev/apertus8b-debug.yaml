@@ -1,8 +1,13 @@
 # Apertus 1.5 8B reference used for the restructuring smoke test; 32768 context.
 defaults: ../base.yaml
+cluster:
+  num_nodes: 1
 policy:
   max_total_sequence_length: 32768
   generation:
+    colocated:
+      resources:
+        num_nodes: 1
     max_new_tokens: 2048
     vllm_cfg:
       max_model_len: ${policy.max_total_sequence_length}

@@ -1,3 +1,11 @@
-# Chonk v3 on 11 nodes: eight training and three generation; the official base.
-# Conversation and generation limits are inherited from base.yaml.
+# Optional Chonk v3 variant: eight training and three generation nodes.
+# The official base currently uses twelve nodes.
 defaults: ../base.yaml
+size: 8+3
+cluster:
+  num_nodes: 11
+policy:
+  generation:
+    colocated:
+      resources:
+        num_nodes: 3

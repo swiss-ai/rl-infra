@@ -1,4 +1,6 @@
 # Official Chonk v3 instruction-following run; invoke bash run.sh instruction-following.
+cluster:
+  num_nodes: 12
 checkpointing:
   checkpoint_dir: results/grpo
   checkpoint_must_save_by: 00:04:40:00
@@ -77,6 +79,9 @@ policy:
   # Shared conversation and per-turn generation limits for the Chonk dev variants.
   max_total_sequence_length: 131072
   generation:
+    colocated:
+      resources:
+        num_nodes: 4
     max_new_tokens: 8192
     vllm_cfg:
       max_model_len: ${policy.max_total_sequence_length}
@@ -92,7 +97,7 @@ grpo:
 script: experts/instruction-following/scripts/runtime/run_grpo.py
 recipe: experts/instruction-following/dev/recipes/chonk-v3.yaml
 context: 131072
-size: 8+3
+size: 8+4
 job_time: 05:00:00
 pydeps:
 - flash-linear-attention==0.5.2
