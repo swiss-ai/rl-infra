@@ -51,6 +51,19 @@ def full_plan_fixture(directory: str) -> dict:
 
 
 class NativeCheckpointingTests(unittest.TestCase):
+    def test_expandable_cuda_segments_are_enabled_only_for_hangang_chonk(self):
+        allocator = '++policy.megatron_cfg.env_vars.PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"'
+        with tempfile.TemporaryDirectory() as directory:
+            plan = full_plan_fixture(directory)
+            for version in (1, 2):
+                for site in ("hangang", "alps"):
+                    for model in ("chonk-9n", "chonk-12n", "apertus8b"):
+                        with self.subTest(version=version, site=site, model=model):
+                            plan.update(version=version, site=site, model=model)
+                            overrides = training.phase_overrides(plan, plan["phases"][0], 0, "smoke")
+                            self.assertEqual(overrides.count(allocator),
+                                             int(site == "hangang" and model != "apertus8b"))
+
     def test_training_uses_native_five_step_fault_tolerance_and_optimizer_state(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = full_plan_fixture(directory)
