@@ -1,3 +1,0 @@
-# Chonk v3 model variant of the official IF task; launch with run.sh and stage linked shards.
-defaults: ../base.yaml
-sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903

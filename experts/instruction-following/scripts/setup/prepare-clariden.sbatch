@@ -15,7 +15,7 @@ export JOB_UV_CACHE_DIR="$IFGYM_RUNTIME_ROOT/uv-cache" UV_CACHE_DIR="$IFGYM_RUNT
 export PYDEPS="$IFGYM_RUNTIME_ROOT/pydeps" GYM_VENV_DIR="$IFGYM_RUNTIME_ROOT/gym-venvs"
 source "$INFRA/sites/load.sh"
 rl_infra_load
-export PYDEPS_PKGS="$(IFS='|'; echo "${PYDEPS_GYM_PKGS[*]}")" PYDEPS_PKGS_PY313=""
+export PYDEPS_PKGS="$(IFS='|'; echo "${PYDEPS_GYM_PKGS[*]}")${IFGYM_PREPARE_PYDEPS:+|${IFGYM_PREPARE_PYDEPS}}" PYDEPS_PKGS_PY313=""
 source "$PIN_FILE"
 if [[ -n "${IFGYM_PREPARE_EXPORT:-}" ]]; then
     export PYDEPS_APERTUS2="$SCRATCH/nemo-rl-apertus2/apertus-common-${APERTUS_COMMON_COMMIT:0:9}"
@@ -44,7 +44,7 @@ if [[ -n "${IFGYM_PREPARE_DATA_ROOT:-}" ]]; then
         "$EXPERT_DIR/scripts/prepare_datasets.py" "${DATA_ARGS[@]}"
 fi
 srun --ntasks=1 --environment="$EDF_NAME" \
-    bash "$BACKEND_DIR/job/driver.sh" "$INFRA/experts/instruction-following/scripts/verify-clariden.py"
+    bash "$BACKEND_DIR/job/driver.sh" "$EXPERT_DIR/scripts/setup/check-gpu.py"
 python3 - <<'PY'
 import json,os
 from pathlib import Path

@@ -1,3 +1,5 @@
+> Historical documentation. Retired configurations and launchers remain available in Git history.
+
 # Instruction-following training
 
 Run these commands from the IF-Gym checkout. This branch includes upstream `rl-infra/main` and the IF-Gym integration. The move to the `restructure` branch's `experts/instruction-following/{base.yaml,dev,archive,scripts}` layout is planned after Clariden verification. Medical, Lean, code and STEM on `origin/restructure` use that layout; the current directory retains the existing `main` launch interface until that migration.

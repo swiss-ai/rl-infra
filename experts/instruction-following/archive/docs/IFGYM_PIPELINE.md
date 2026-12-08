@@ -1,3 +1,5 @@
+> Historical documentation. Retired configurations and launchers remain available in Git history.
+
 # IFGym training pipeline on Clariden
 
 This document describes the current `rl-infra` launch path for IFGym, the NeMo Gym servers, and the NeMo-RL trainer. Paths are relative to `rl-infra` unless stated otherwise. The working 200-step experiment used Apertus-8B-Instruct. A Chonk IFGym recipe and a Chonk training run have not yet been verified.

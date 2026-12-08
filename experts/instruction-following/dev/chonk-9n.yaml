@@ -1,5 +1,0 @@
-# IF-Gym variant of ../base.yaml; pass this task to run.sh.
-defaults: ../base.yaml
-grpo:
-  max_num_steps: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_STEPS,58}}
-recipe: experts/instruction-following/archive/recipes/instruction-following-chonk-9n.yaml

@@ -1,3 +1,5 @@
+> Historical documentation. Retired configurations and launchers remain available in Git history.
+
 # IFGym training with NeMo Gym and NeMo-RL
 
 For the current model configurations and pipeline, see [IFGym pipeline](experts/instruction-following/archive/docs/IFGYM_PIPELINE.md). The Chonk configuration has not yet been validated in a training run.

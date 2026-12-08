@@ -5,9 +5,49 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import sys
+import os
+import tempfile
+from contextlib import ExitStack
+from typing import Sequence
 from collections import Counter
 from pathlib import Path
+
+
+def merge_interleaved_jsonl(inputs: Sequence[Path], output_path: Path) -> int:
+    """Round-robin every wrapped JSONL stream and publish the complete result atomically."""
+    import itertools
+
+    if not inputs:
+        raise ValueError("at least one input stream is required")
+    resolved_inputs = {path.resolve() for path in inputs}
+    if output_path.resolve() in resolved_inputs:
+        raise ValueError(f"output path overlaps a source file: {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    count = 0
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output_path.parent,
+            prefix=f".{output_path.name}.", suffix=".tmp", delete=False,
+        ) as output:
+            temporary_path = Path(output.name)
+            with ExitStack() as stack:
+                streams = [stack.enter_context(path.open(encoding="utf-8")) for path in inputs]
+                for pair in itertools.zip_longest(*streams):
+                    for line in pair:
+                        if line is not None:
+                            if not line.strip():
+                                raise ValueError(f"blank line in wrapped input for {output_path}")
+                            output.write(line if line.endswith("\n") else line + "\n")
+                            count += 1
+            if not count:
+                raise ValueError(f"no rows found for {output_path}")
+        os.replace(temporary_path, output_path)
+    except BaseException:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
+    return count
 
 
 def main() -> None:
@@ -26,8 +66,6 @@ def main() -> None:
     for (phase, split), (path, rows) in outputs.items():
         print(f'{phase}/{split}: {rows} wrapped rows at {path}')
     if args.all_conversations:
-        sys.path.insert(0, str(Path(__file__).with_name('runtime')))
-        from workflow import merge_interleaved_jsonl
         destination = args.output_root / 'all-conversations'
         destination.mkdir(parents=True, exist_ok=True)
         summary = {}

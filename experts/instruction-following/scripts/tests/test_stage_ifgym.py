@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parent.parent / "stage_ifgym.py"
+SCRIPT = Path(__file__).resolve().parent.parent / "setup/stage-gym.py"
 SPEC = importlib.util.spec_from_file_location("stage_ifgym", SCRIPT)
 stage_ifgym = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(stage_ifgym)
