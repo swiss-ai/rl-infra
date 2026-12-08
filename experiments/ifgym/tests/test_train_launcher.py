@@ -70,8 +70,22 @@ class TrainLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--model apertus8b", result.stdout)
         self.assertIn("--site alps", result.stdout)
+        self.assertIn("--partition highprio", result.stdout)
+        self.assertIn("--qos highprio2", result.stdout)
         self.assertIn("IFGYM_APERTUS_MODEL_DIR=", result.stdout)
         self.assertIn("/users/emma_anastassova/miniconda3/envs/ifgym/bin/python", result.stdout)
+
+    def test_cluster_commands_select_distinct_sites_and_qos(self):
+        for cluster, site in (("clariden", "alps"), ("kisti", "hangang")):
+            with self.subTest(cluster=cluster):
+                result = subprocess.run(
+                    ["bash", str(SCRIPT.parent / f"launch-{cluster}.sh"),
+                     "--model", "apertus8b", "--dataset-root", "/tmp/generated", "--dry-run"],
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"--site {site}", result.stdout)
+                self.assertEqual("--qos highprio2" in result.stdout, cluster == "clariden")
 
     def test_required_root_and_argument_errors_are_clear(self):
         self.assertIn("--dataset-root is required", self.run_dry().stderr)

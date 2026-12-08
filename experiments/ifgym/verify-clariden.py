@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Check IF-Gym imports, dataset conversion, tokenization and CUDA in the runtime image."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+
+import torch
+from transformers import AutoTokenizer
+from nemo_rl.algorithms.ifgym_grpo_adapter import IFGymPerTurnGRPOAdvantageEstimator
+
+root = Path(os.environ["IFGYM_ROOT"])
+source = Path(os.environ.get("IFGYM_DATA_ROOT", f"/capstor/store/cscs/swissai/infra01/users/{os.environ['USER']}/datasets/ifgym")) / "outputs/rl-debug"
+spec = importlib.util.spec_from_file_location("ifgym_data", root / "Gym/resources_servers/ifgym/prepare_nemogym_dataset.py")
+adapter = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(adapter)
+with tempfile.TemporaryDirectory() as temporary:
+    outputs = adapter.prepare_generated_root(source, Path(temporary))
+    wrapped = next(iter(outputs.values()))[0]
+    with wrapped.open() as source_file:
+        row = json.loads(source_file.readline())
+tokenizer = AutoTokenizer.from_pretrained(
+    os.environ.get("IFGYM_APERTUS_MODEL_DIR", "/capstor/store/cscs/swissai/infra01/reasoning/models/Apertus-8B-Instruct-2509"))
+tokens = tokenizer.encode(row["responses_create_params"]["input"][0]["content"])
+assert tokens, "Dataset prompt produced no tokens"
+assert torch.cuda.is_available(), "CUDA is unavailable"
+assert torch.ones(16, device="cuda").sum().item() == 16
+print(json.dumps({"status": "runtime-verified", "gpu": torch.cuda.get_device_name(),
+                  "visible_gpus": torch.cuda.device_count(), "prompt_tokens": len(tokens),
+                  "wrapped_splits": len(outputs), "advantage_estimator": IFGymPerTurnGRPOAdvantageEstimator.__name__,
+                  "training_verified": False}, indent=2))

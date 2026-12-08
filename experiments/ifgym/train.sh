@@ -3,7 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CLUSTER=kisti MODEL=chonk-v2 DATASET_ROOT='' JOB_TIME='' NODES='' MODEL_PATH=''
+CLUSTER=kisti MODEL=chonk-v2 DATASET_ROOT='' JOB_TIME='' NODES='' MODEL_PATH='' QOS=''
 ROLLOUT_INTERVAL='' SETUP_INODE_BUDGET='' DATASET_ROOT_SET=0 DRY_RUN=0
 PASSTHROUGH=()
 CURRENT_USER="${USER:-}"
@@ -19,6 +19,7 @@ Usage: train.sh --dataset-root PATH [options] [-- workflow.py options]
   --time D-HH:MM:SS|HH:MM:SS     Slurm walltime
   --nodes 9|12                   Chonk only; Apertus uses 1 node
   --model-path PATH              Model path override
+  --qos NAME                     Slurm QoS; Clariden defaults to highprio2 on partition highprio
   --rollout-save-interval N      Required for KISTI Chonk
   --setup-inode-budget N         Required for KISTI Chonk; Apertus defaults to 20000
   --dry-run                      Print full command without validating inputs
@@ -36,7 +37,7 @@ need_value() {
 
 while (($#)); do
   case "$1" in
-    --cluster|--model|--dataset-root|--time|--nodes|--model-path|--rollout-save-interval|--setup-inode-budget)
+    --cluster|--model|--dataset-root|--time|--nodes|--model-path|--qos|--rollout-save-interval|--setup-inode-budget)
       need_value "$1" "${2:-}"
       case "$1" in
         --cluster) CLUSTER="$2" ;;
@@ -45,6 +46,7 @@ while (($#)); do
         --time) JOB_TIME="$2" ;;
         --nodes) NODES="$2" ;;
         --model-path) MODEL_PATH="$2" ;;
+        --qos) QOS="$2" ;;
         --rollout-save-interval) ROLLOUT_INTERVAL="$2" ;;
         --setup-inode-budget) SETUP_INODE_BUDGET="$2" ;;
       esac
@@ -113,7 +115,8 @@ else
   elif [[ "${MODEL}" == chonk-v1 ]]; then
     MODEL_PATH="${MODEL_PATH:-${IFGYM_CHONK_MODEL_DIR:-$(ifgym_chonk_export_path clariden "$MODEL")}}"
   fi
-  PARTITION="${CLARIDEN_PARTITION:-normal}"
+  PARTITION="${CLARIDEN_PARTITION:-highprio}"
+  QOS="${QOS:-${CLARIDEN_QOS:-highprio2}}"
   ACCOUNT="${CLARIDEN_ACCOUNT:-}"
 fi
 
@@ -122,6 +125,7 @@ CMD=("${SCRIPT_DIR}/workflow.py" --model "${WF_MODEL}" --mode full --dataset ful
      --phases single multi --site "${SITE}" --partition "${PARTITION}"
      --job-time "${JOB_TIME}" --dataset-root "${DATASET_ROOT}" --run-id "${RUN_ID}")
 if [[ -n "${ACCOUNT}" ]]; then CMD+=(--account "${ACCOUNT}"); fi
+if [[ -n "${QOS}" ]]; then CMD+=(--qos "${QOS}"); fi
 if [[ -n "${ROLLOUT_INTERVAL}" && "${CLUSTER}" == kisti && "${MODEL}" != apertus8b ]]; then
   CMD+=(--rollout-save-interval "${ROLLOUT_INTERVAL}")
 fi
@@ -148,7 +152,7 @@ if ((DRY_RUN)); then
   if [[ "${CLUSTER}" == kisti ]]; then
     PYTHON="${PY:-${IFGYM_PYTHON:-${HOME:-}/.venvs/ifgym/bin/python}}"
   else
-    PYTHON="${PY:-/users/emma_anastassova/miniconda3/envs/ifgym/bin/python}"
+    PYTHON="${PY:-${IFGYM_PYTHON:-${HOME}/miniconda3/envs/ifgym/bin/python}}"
   fi
   printf 'Would run: env'
   if [[ "${CLUSTER}" == kisti && -n "${KISTI_RUNTIME_CHECKOUT:-}" && -n "${KISTI_RUNTIME_PROJECTS_DIR:-}" ]]; then
@@ -209,5 +213,5 @@ if [[ "${CLUSTER}" == kisti ]]; then
 fi
 
 if [[ "${MODEL}" == apertus8b ]]; then export IFGYM_APERTUS_MODEL_DIR="${MODEL_PATH}"; else export IFGYM_CHONK_MODEL_DIR="${MODEL_PATH}"; fi
-PYTHON="${PY:-/users/emma_anastassova/miniconda3/envs/ifgym/bin/python}"
+PYTHON="${PY:-${IFGYM_PYTHON:-${HOME}/miniconda3/envs/ifgym/bin/python}}"
 exec "${PYTHON}" "${CMD[@]}"

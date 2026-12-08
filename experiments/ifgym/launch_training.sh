@@ -7,7 +7,7 @@ CLUSTER="kisti"                  # "kisti" or "clariden".
 MODEL="chonk-v2"                 # "apertus8b" (alias "apertus1.5"), "chonk-v1", or "chonk-v2".
 DATASET_ROOT="/appsdata/hanint14/datasets/ifgym/outputs/rl-80000"
                                  # Dataset folder containing single/, random/, correlated/.
-                                 # Clariden example: /iopsstor/scratch/cscs/$USER/datasets/ifgym/outputs/rl-3000
+                                 # Clariden uses launch-clariden.sh and datasets under Capstor Store.
 JOB_TIME="3-00:00:00"             # Slurm duration: HH:MM:SS or D-HH:MM:SS.
 ACTION="submit"                 # "dry-run" = print command; "submit" = invoke training submission.
 CHONK_NODES=12                   # Integer: 9 or 12. Apertus always uses 1; ignores this setting.

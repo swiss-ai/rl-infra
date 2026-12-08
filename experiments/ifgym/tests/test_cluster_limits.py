@@ -5,6 +5,27 @@ import cluster_limits
 
 
 class ClusterLimitsTest(unittest.TestCase):
+    @patch("cluster_limits._run")
+    def test_explicit_highprio2_uses_user_qos_permissions(self, run):
+        run.side_effect = [
+            "PartitionName=highprio AllowAccounts=infra01 AllowQos=highprio,highprio2 MaxNodes=UNLIMITED MaxTime=3-00:00:00 QoS=N/A",
+            f"infra01||normal|\ninfra01|{cluster_limits.getpass.getuser()}|highprio2,normal|\n",
+            "highprio2|UNLIMITED|\n",
+        ]
+        result = cluster_limits.query_limits("highprio", 12, qos="highprio2")
+        self.assertEqual(result["job_seconds"], 3 * 86400)
+        self.assertIn("jobQoS=highprio2", result["source"])
+        self.assertIn("name=highprio2", run.call_args.args)
+
+    @patch("cluster_limits._run")
+    def test_highprio2_is_rejected_on_normal_partition(self, run):
+        run.side_effect = [
+            "PartitionName=normal AllowAccounts=ALL AllowQos=normal MaxNodes=UNLIMITED MaxTime=12:00:00 QoS=N/A",
+            f"infra01||normal|\ninfra01|{cluster_limits.getpass.getuser()}|highprio2,normal|\n",
+        ]
+        with self.assertRaisesRegex(RuntimeError, "allowed QoS"):
+            cluster_limits.query_limits("normal", 1, qos="highprio2")
+
     @patch("cluster_limits.subprocess.run")
     def test_failed_slurm_query_includes_stderr(self, run):
         run.side_effect = cluster_limits.subprocess.CalledProcessError(

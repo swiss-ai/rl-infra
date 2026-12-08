@@ -84,6 +84,7 @@ class NativeCheckpointingTests(unittest.TestCase):
     def test_workflow_launch_captures_full_run_arguments_without_submitting(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = full_plan_fixture(directory)
+            plan["qos"] = "highprio2"
             Path(plan["run_dir"]).mkdir(parents=True)
             captured = {}
 
@@ -104,6 +105,7 @@ class NativeCheckpointingTests(unittest.TestCase):
             self.assertIn("++checkpointing.ft_save_period=5", captured["command"])
             self.assertEqual(captured["env"]["SITE"], "hangang")
             self.assertEqual(captured["env"]["ACCOUNT"], "in0138")
+            self.assertEqual(captured["env"]["QOS"], "highprio2")
             self.assertEqual(captured["env"]["JOB_TIME"], "3-00:00:00")
 
     def test_native_manager_retains_two_completed_saves_and_resumes_full_state(self):

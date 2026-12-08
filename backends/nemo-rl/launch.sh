@@ -103,6 +103,7 @@ mkdir -p "${OUT}/slurm" "${OUT}/logs" "$(dirname -- "${CHECKPOINT_DIR}")"
 
 SBATCH_FLAGS=(--nodes="${NODES}" --account="${ACCOUNT}" --partition="${PARTITION}"
               --time="${JOB_TIME}" --job-name="nrl-${RUN}" --output="${OUT}/slurm/%j-${RUN}.out")
+[[ -n "${QOS:-}" ]] && SBATCH_FLAGS+=(--qos="${QOS}")
 [[ -n "${RESERVATION}" ]] && SBATCH_FLAGS+=(--reservation="${RESERVATION}")
 [[ -n "${EXCLUDE_NODES}" ]] && SBATCH_FLAGS+=(--exclude="${EXCLUDE_NODES}")
 [[ -n "${DEPENDENCY:-}" ]] && SBATCH_FLAGS+=(--dependency="${DEPENDENCY}")

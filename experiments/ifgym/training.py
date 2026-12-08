@@ -337,7 +337,7 @@ def submit_next(plan: dict, config: str, segment: int, phase_name: str, job_id: 
                    IFGYM_PHASE_MAX_EPOCHS=str(runtime_context["max_num_epochs"]),
                    IFGYM_SCHEDULER_HORIZON=str(runtime_context["scheduler_horizon"]))
         args.extend(phase_overrides(plan, phase, start_step, name, before_step))
-    env.update(OUT=plan["run_dir"], PARTITION=plan["partition"], ACCOUNT=plan["account"],
+    env.update(OUT=plan["run_dir"], PARTITION=plan["partition"], ACCOUNT=plan["account"], QOS=plan.get("qos") or "",
                JOB_TIME=plan["job_time"], DEPENDENCY=f"afterok:{job_id}",
                SCRIPT=str(HERE / "training.py"), DRIVER_RETRIES="0",
                WANDB_PROJECT=plan["wandb_project"], WANDB_ENTITY=plan["wandb_entity"],
@@ -355,6 +355,9 @@ def submit_next(plan: dict, config: str, segment: int, phase_name: str, job_id: 
                IFGYM_DEFER_DATASET_CACHE_VALIDATION=("1" if plan.get("shared_dataset_cache") else "0"))
     if plan.get("site") == "hangang" and phase is not None:
         env["IFGYM_CHECKPOINT_DIR"] = str(phase["checkpoint_dir"])
+    elif plan.get("site") != "hangang":
+        env["JOB_UV_CACHE_DIR"] = str(Path(plan["run_dir"]) / "uv-cache")
+        env["IFGYM_PYDEPS"] = str(Path(bindings["nemo_rl_dir"]).parent / "pydeps")
     # A continuation must retain the target site's runtime paths from the saved plan.
     if bindings.get("site"):
         env["SITE"] = str(bindings["site"])

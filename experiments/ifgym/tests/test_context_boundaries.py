@@ -11,6 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -43,8 +44,10 @@ class _Episode:
         self.rewards = rewards or []
         self.details = details or []
         self.calls: list[str] = []
+        self.turns = [{}]
+        self.index = 0
 
-    def step(self, response: str) -> tuple[None, float, bool, dict]:
+    def step(self, response: str, judge_results=None) -> tuple[None, float, bool, dict]:
         self.calls.append(response)
         return None, 1.0, True, {"turn_rewards": [*self.rewards, 1.0]}
 
@@ -106,14 +109,14 @@ class _GymnasiumAgent:
 
 def _load_server_step():
     path = GYM_ROOT / "resources_servers/ifgym/app.py"
-    step = _class_method(path, "IFGymServer", "step")
+    step = _class_method(path, "IFGymServer", "_step_unlocked")
     namespace = {
         "MAX_SEQUENCE_LENGTH": 32_768,
         "CONTEXT_WINDOW_EXCEEDED_METADATA_KEY": "nemo_gym_context_window_exceeded",
         "extract_text": _extract_text,
     }
     exec(_compile([step], str(path)), namespace)
-    return namespace["step"]
+    return namespace["_step_unlocked"]
 
 
 def _load_ifgym_agent():
@@ -148,8 +151,10 @@ class ContextBoundaryTests(unittest.TestCase):
         server = SimpleNamespace(
             config=SimpleNamespace(max_total_sequence_length=32_768),
             session_state={"session": episode},
+            _session_epochs={},
+            _score_semantic_constraints=AsyncMock(return_value={}),
         )
-        result = asyncio.run(type(self).server_step(server, action, {}, "session"))
+        result = asyncio.run(type(self).server_step(server, action, {}, "session", episode, 0))
         return episode, result
 
     def _run_agent(self, info: dict, output: list[dict]) -> _Rollout:
@@ -191,7 +196,9 @@ class ContextBoundaryTests(unittest.TestCase):
             output_tokens=2048,
             text="valid capped answer",
         ))
-        self.assertFalse(result[3])
+        self.assertTrue(result[3])
+        self.assertEqual(result[4]["truncation_reason"], "max_output_tokens")
+        self.assertEqual(result[1], 1.0)
         self.assertEqual(episode.calls, ["valid capped answer"])
 
     def test_first_turn_exhaustion_masks_and_removes_all_output(self) -> None:

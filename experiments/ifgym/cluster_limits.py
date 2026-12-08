@@ -10,11 +10,12 @@ import time
 TIMEOUT = 8
 DNS_RETRIES = 3
 DNS_RETRY_DELAY = 1
-CACHED_DATE = "2026-11-14"
+CACHED_DATE = "2026-12-08"
 CACHED = {
     "debug": (4, 90 * 60, "debug-qos"),
     "preemptable": (None, 24 * 60 * 60, "normal"),
     "normal": (None, 12 * 60 * 60, "normal"),
+    "highprio": (None, 3 * 24 * 60 * 60, "highprio2"),
 }
 CACHED_HANGANG = {"intTest": (None, None, "unverified KISTI jobs documentation")}
 
@@ -73,7 +74,7 @@ def _present(value):
 
 
 def query_limits(partition: str, nodes: int, account: str = "infra01", cached: bool = False,
-                 site: str = "cscs") -> dict:
+                 site: str = "cscs", qos: str | None = None) -> dict:
     """Return resolved limits, rejecting requests that exceed nodes or walltime."""
     nodes = int(nodes)
     if nodes < 1:
@@ -88,8 +89,10 @@ def query_limits(partition: str, nodes: int, account: str = "infra01", cached: b
         else:
             if partition not in CACHED:
                 raise ValueError(f"no verified cached limits for partition {partition}")
-            max_nodes, job_seconds, qos = CACHED[partition]
-            source = f"verified Clariden snapshot {CACHED_DATE}; QoS {qos}"
+            max_nodes, job_seconds, cached_qos = CACHED[partition]
+            if qos and qos != cached_qos:
+                raise ValueError(f"no verified cached limits for QoS {qos} on {partition}")
+            source = f"verified Clariden snapshot {CACHED_DATE}; QoS {cached_qos}"
     else:
         part = _fields(_run("scontrol", "show", "partition", partition, "-o"))
         if not part:
@@ -113,12 +116,11 @@ def query_limits(partition: str, nodes: int, account: str = "infra01", cached: b
             raise RuntimeError(f"no Slurm association found for account {account} and user {getpass.getuser()}")
         account_allowed = [q for q in ((account_assoc[2] if len(account_assoc) > 2 else "") if account_assoc else "").split(",") if _present(q)]
         user_allowed = [q for q in ((user_assoc[2] if len(user_assoc) > 2 else "") if user_assoc else "").split(",") if _present(q)]
-        allowed_by_assoc = (set(account_allowed) & set(user_allowed) if account_allowed and user_allowed
-                            else set(account_allowed or user_allowed))
+        allowed_by_assoc = set(user_allowed or account_allowed)
         account_default = account_assoc[3] if account_assoc and len(account_assoc) > 3 and _present(account_assoc[3]) else ""
         user_default = user_assoc[3] if user_assoc and len(user_assoc) > 3 and _present(user_assoc[3]) else ""
         allowed_qos = [q for q in part.get("AllowQos", "").split(",") if q and q != "*" and q != "ALL"]
-        job_qos = user_default or account_default
+        job_qos = qos or user_default or account_default
         if not job_qos:
             job_qos = next((q for q in ("normal",) if q in allowed_by_assoc), "")
         if not job_qos or (allowed_by_assoc and job_qos not in allowed_by_assoc) or (allowed_qos and job_qos not in allowed_qos):

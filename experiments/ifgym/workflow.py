@@ -23,6 +23,7 @@ TRANSFER = ROOT / "kisti-docs/ifgym/transfer"
 SOURCE_PHASES = ("single", "random", "correlated")
 PHASES = ("single", "multi")
 STORE_RUNS = Path("/capstor/store/cscs/swissai/infra01/RL/ifgym/runs")
+STORE_DATASETS = Path(f"/capstor/store/cscs/swissai/infra01/users/{getpass.getuser()}/datasets/ifgym")
 HANGANG_ARCHIVE = Path("/appsdata")
 MODELS = {
     "apertus8b": "apertus8b-ifgym-1n-dtensor-128x16-32k-sync.yaml",
@@ -653,6 +654,7 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
             "archive_root": archive_root,
             "transfer_script": str(TRANSFER / ("transfer-kisti.sh" if site == "hangang" else "transfer.sh")),
             "nodes": nodes, "gpus_per_node": gpus_per_node, "partition": args.partition, "account": args.account,
+            "qos": getattr(args, "qos", None),
             "limits": limits, "job_seconds": seconds, "job_time": clock(seconds),
             "save_margin_seconds": 1200, "checkpoint_deadline": clock(seconds - 1200, nemo=True),
             "checkpoint_save_period": None if final_only else save_period,
@@ -743,7 +745,7 @@ def launch(plan: dict) -> None:
         before_step = int(checkpoint_info(current)["total_steps"]) if current else 0
         start_step = int(previous["total_steps"]) if previous else 0
         runtime_context = phase_runtime_context(plan, phase, start_step, before_step)
-        env.update(OUT=str(run_dir), PARTITION=plan["partition"], ACCOUNT=plan["account"],
+        env.update(OUT=str(run_dir), PARTITION=plan["partition"], ACCOUNT=plan["account"], QOS=plan.get("qos") or "",
                    SITE=plan.get("site", "alps"), JOB_TIME=plan["job_time"], RUN=launch_name, RECIPE=plan["recipe"],
                    WANDB_PROJECT=plan["wandb_project"], WANDB_ENTITY=plan["wandb_entity"],
                    IFGYM_ROOT=bindings["ifgym_root"], IFGYM_PREPARED_CHECKOUT="1",
@@ -765,6 +767,9 @@ def launch(plan: dict) -> None:
                    IFGYM_DEFER_DATASET_CACHE_VALIDATION=("1" if plan.get("shared_dataset_cache") else "0"))
         if plan.get("site") == "hangang":
             env["IFGYM_CHECKPOINT_DIR"] = str(phase["checkpoint_dir"])
+        else:
+            env["JOB_UV_CACHE_DIR"] = str(run_dir / "uv-cache")
+            env["IFGYM_PYDEPS"] = str(Path(bindings["nemo_rl_dir"]).parent / "pydeps")
         # The manifest path is an explicit CLI override so it survives Slurm/Ray environments.
         command = ["bash", str(HERE / "run.sh"), plan["model"],
                    f"++ifgym_manifest={run_dir / 'plan.json'}",
@@ -802,6 +807,7 @@ def main() -> None:
     parser.add_argument("--site", choices=("alps", "cscs", "hangang"), default=_site())
     parser.add_argument("--partition", help="Slurm partition; defaults to the selected site profile")
     parser.add_argument("--account", help="Slurm account; defaults to the selected site profile")
+    parser.add_argument("--qos", help="Slurm job QoS, separate from --partition")
     parser.add_argument("--job-time", help="Finite Slurm duration request (for example 12:00:00)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--cached-limits", action="store_true", help="Dry-run only: use cached site documentation")
@@ -844,7 +850,9 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
     scratch = _scratch_root()
-    args.dataset_root = args.dataset_root or scratch / "datasets/ifgym/outputs" / ("rl-debug" if args.dataset == "debug" else "rl-v1")
+    data_root = (scratch / "datasets/ifgym" if hangang else
+                 Path(os.environ.get("IFGYM_DATA_ROOT", str(STORE_DATASETS))))
+    args.dataset_root = args.dataset_root or data_root / "outputs" / ("rl-debug" if args.dataset == "debug" else "rl-v1")
     for path in (args.output_root, args.dataset_root):
         if not re.fullmatch(r"[A-Za-z0-9_./-]+", str(path.resolve())):
             parser.error("dataset/output paths must use letters, digits, underscores, dots, slashes or hyphens")
@@ -862,7 +870,7 @@ def main() -> None:
             # A wrapper's new default must not redirect an existing run's paths.
             args.shared_dataset_cache = bool(saved_resume_plan.get(
                 "shared_dataset_cache", saved_resume_plan.get("dataset_cache") is not None))
-    limits = query_limits(args.partition, 1, account=args.account, cached=args.cached_limits, site=args.site)
+    limits = query_limits(args.partition, 1, account=args.account, cached=args.cached_limits, site=args.site, qos=args.qos)
     counts = planning_inventory(args.dataset_root, shared_dataset_cache=args.shared_dataset_cache)
     plan = make_plan(args, counts, limits)
     if saved_resume_plan is not None:
@@ -895,8 +903,8 @@ def main() -> None:
     if args.resume:
         saved = saved_resume_plan or json.loads((run_dir / "plan.json").read_text())
         legacy = int(saved.get("version", 1)) < 2
-        stable_keys = ("model", "mode", "dataset_root", "inventory", "partition") if legacy else (
-            "model", "mode", "dataset_root", "inventory", "batch_size", "partition",
+        stable_keys = ("model", "mode", "dataset_root", "inventory", "partition", "qos") if legacy else (
+            "model", "mode", "dataset_root", "inventory", "batch_size", "partition", "qos",
             "shared_dataset_cache")
         for key in stable_keys:
             if saved.get(key, False if key == "shared_dataset_cache" else None) != plan[key]:
