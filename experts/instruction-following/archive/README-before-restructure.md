@@ -9,8 +9,8 @@ Clariden uses partition `highprio`, QoS `highprio2`, account `infra01`, and EDF 
 Prepare a fresh runtime and check imports, dataset conversion, tokenization and CUDA in one bounded Slurm job:
 
 ```bash
-bash rl-infra/backends/nemo-rl/setup/instruction-following/prepare-clariden.sh --dry-run
-bash rl-infra/backends/nemo-rl/setup/instruction-following/prepare-clariden.sh
+bash rl-infra/experts/instruction-following/scripts/setup/prepare-clariden.sh --dry-run
+bash rl-infra/experts/instruction-following/scripts/setup/prepare-clariden.sh
 ```
 
 `IFGYM_RUNTIME_ROOT` selects the destination, defaulting to `$SCRATCH/ifgym-runtime/clariden`. The script refuses to overwrite an existing NeMo-RL checkout. Its UV cache, package overlay and Gym venvs are isolated from existing runtimes. Success writes `runtime.json`; this verifies runtime startup, not a training step.
@@ -22,7 +22,7 @@ export IFGYM_RUNTIME_ROOT="$SCRATCH/ifgym-runtime/clariden"
 export IFGYM_NEMO_RL_DIR="$IFGYM_RUNTIME_ROOT/nemo-rl"
 export IFGYM_PROJECTS_DIR="$IFGYM_RUNTIME_ROOT/projects"
 # Set IFGYM_EDF_NAME to the value in runtime.json.
-bash rl-infra/backends/nemo-rl/job/instruction-following/launch-clariden.sh \
+bash rl-infra/experts/instruction-following/scripts/runtime/launch-clariden.sh \
   --model apertus8b \
   --dataset-root "/capstor/store/cscs/swissai/infra01/users/$USER/datasets/ifgym/outputs/rl-debug" \
   --time 00:30:00 --dry-run
@@ -35,7 +35,7 @@ Remove `--dry-run` to invoke the workflow. Add `-- --mode debug --dataset debug 
 The KISTI command uses the same `train.sh` and workflow with the HANGANG site profile, Pyxis containers, partition `intTest`, and account `in0138`. It does not inherit Clariden's QoS.
 
 ```bash
-bash rl-infra/backends/nemo-rl/job/instruction-following/launch-kisti.sh \
+bash rl-infra/experts/instruction-following/scripts/runtime/launch-kisti.sh \
   --model chonk-v2 --nodes 12 --dataset-root /appsdata/$USER/datasets/ifgym/outputs/rl-80000 \
   --rollout-save-interval 10 --setup-inode-budget 10000 --dry-run
 ```

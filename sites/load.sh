@@ -35,6 +35,9 @@ rl_infra_load() {
     source "${_RL_INFRA_ROOT}/sites/${SITE}.env"
 
     : "${BACKEND_DIR:=${_RL_INFRA_ROOT}/backends/nemo-rl}"
+    if [[ -n "${EXPERT_DIR:-}" && -f "${EXPERT_DIR}/scripts/launch-env.sh" ]]; then
+        source "${EXPERT_DIR}/scripts/launch-env.sh"
+    fi
     source "${BACKEND_DIR}/env/stack.env"
     export SITE
 }

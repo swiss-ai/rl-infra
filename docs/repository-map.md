@@ -171,3 +171,39 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
   layouts); the code expert needs its `experts/code/base.yaml` written (now a template) and tiers like STEM.
 - `experts/stem/scripts/enigmata/launch.sh`, `scienceworld/launch.sh`, `debug16.sh`, `probe.sh`,
   `experts/code/scripts/trainer-memory.sh`: launchers with their own overrides (they now run from this repository).
+
+## Instruction-following integration
+
+| File or group | Role | Purpose |
+|---|---|---|
+| `experts/instruction-following/base.yaml` | run | Official 12-node Chonk task: wrapped datasets, IF-Gym environment, validation, steps and expert checkpoint overrides |
+| `experts/instruction-following/dev/apertus8b.yaml`, `dev/chonk-9n.yaml` | run | Variants of `../base.yaml`; select the original model recipes and only change task settings that differ |
+| `experts/instruction-following/archive/` | history | Historical task/config values and command notes, with path-only relocation of recipe/frame references |
+| `experts/instruction-following/scripts/configs/non-verifiable.yaml` | run | Native IF-Gym judge configuration without the API key; materialized into a private runtime overlay |
+| `experts/instruction-following/scripts/prepare_datasets.py` | setup | Wrap generated episode JSONL through Gym's dataset adapter for standard expert tasks |
+| `experts/instruction-following/scripts/stage_ifgym.py` | setup | Copy the owned IF resource server, agent and checker package into a prepared Gym checkout |
+| `experts/instruction-following/scripts/verify-clariden.py` | check | Compute-node import, dataset conversion, tokenizer and CUDA verification |
+| `experts/instruction-following/scripts/check_config_equivalence.py`, `equivalence/` | check | Compare all training leaves with the captured pre-restructure task/recipe composition, including launch-frozen configs |
+| `experts/instruction-following/scripts/path-map.json` | doc | Exact old-to-new path mapping used by the migration |
+| `experts/instruction-following/scripts/diagnostics/`, `scripts/tests/` | check | Bounded context cases, cleanup checks, IF staging and advantage-estimator integration tests |
+| `experts/instruction-following/scripts/runtime/train.sh`, `launch_training.sh`, `launch-clariden.sh`, `launch-kisti.sh` | run | Cluster-facing curriculum entry points; retain KISTI model-version, quota and runtime checks |
+| `experts/instruction-following/scripts/runtime/run.sh` | run | Validates phase bindings and calls standard `run.sh` with an expert task |
+| `experts/instruction-following/scripts/runtime/workflow.py`, `training.py` | run | Plan the single-to-multi curriculum, hand off checkpoints and run its bounded phase drivers |
+| `experts/instruction-following/scripts/runtime/runtime.py`, `cluster_limits.py`, `judge_env.py` | run | Existing IF loader/scheduler adaptations, Slurm-limit checks and private judge-overlay construction |
+| `experts/instruction-following/scripts/runtime/kisti*.py`, `kisti-env.sh` | run | Immutable dataset cache, environment validation, NCCL setup and source-stack verification for KISTI |
+| `experts/instruction-following/scripts/runtime/apertus8b-*.sh`, `chonk-*.sh` | run | Existing curriculum presets; each requires orchestration beyond one standard task launch |
+| `experts/instruction-following/scripts/runtime/tests/` | check | CPU verification of phase planning, recovery, launch contracts, ownership and runtime checks |
+| `experts/instruction-following/scripts/setup/prepare_checkout.sh` | setup | Assemble the pinned PRs and complete numbered patch series without altering an existing checkout |
+| `experts/instruction-following/scripts/setup/prepare-clariden.sh`, `.sbatch`, `prepare-kisti.sh` | setup | Prepare a fresh cluster runtime; Clariden uses a compute allocation and a private uv cache |
+| `experts/instruction-following/scripts/setup/chonk-models.sh`, `stage*.sh`, `hfconverter-c2ab4910948b/` | setup | Versioned Chonk source/model selection, staging and original modeling-code provenance |
+| `experts/instruction-following/archive/recipes/instruction-following-*.yaml` | run | Flat Apertus 8B and Chonk 9/12-node model/algorithm configs, with explicit opt-in preservation of generation/packing settings |
+| `backends/nemo-rl/patches/nemo-rl/0072-0074`, `patches/gym/0017-0018`, `patches/ray-sub/0003` | run | IF turn rewards, per-turn GRPO, synchronous rollout capture, bounded judge HTTP errors and Slurm context |
+| `backends/nemo-rl/patches/nemo-rl/0075`, `patches/gym/0019` | run | Latest-main model-override and OpenSandbox-limit patches renumbered after upstream's existing patches |
+| `experts/instruction-following/archive/docs/migration.tsv` | doc | Decision trail and concrete patch/config/runtime verification evidence |
+| `experts/instruction-following/dev/chonk-v3.yaml` | run | Model-only variant for Chonk v0.3 iteration17903, retaining the IF16K context |
+| `experts/instruction-following/scripts/launch-env.sh` | run | Expert defaults selected by the generic sites/load.sh hook |
+| `experts/instruction-following/scripts/runtime/container.sh`, `scripts/configs/edf.toml.template` | run | Existing IF/KISTI container extensions and private template |
+| `experts/instruction-following/scripts/runtime/run_grpo.py` | run | Standard expert entrypoint with the original IF loader/scheduler adaptations |
+| `experts/instruction-following/scripts/setup/check-prepared.sh`, `check-runtime.sh`, `stage-gym.sh` | setup | Expert validation and staging callbacks selected through launch defaults |
+| `experts/instruction-following/scripts/setup/stage-model.py`, `chonk-training.sbatch` | setup/run | Provenanced loading-code overlay and read-only shard links inside the training allocation |
+| `experts/instruction-following/scripts/check_rollouts.py`, `scripts/tests/test_rollout_check.py` | check | Saved rollout regime counts and per-turn rewards/message alignment against the selected dataset |

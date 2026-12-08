@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
+import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -11,6 +14,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--generated-root', type=Path, required=True)
     parser.add_argument('--output-root', type=Path, required=True)
+    parser.add_argument('--all-conversations', action='store_true',
+                        help='Round-robin single/random/correlated episodes for both turn regimes in each batch')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[4]
     spec = importlib.util.spec_from_file_location(
@@ -20,6 +25,33 @@ def main() -> None:
     outputs = adapter.prepare_generated_root(args.generated_root, args.output_root)
     for (phase, split), (path, rows) in outputs.items():
         print(f'{phase}/{split}: {rows} wrapped rows at {path}')
+    if args.all_conversations:
+        sys.path.insert(0, str(Path(__file__).with_name('runtime')))
+        from workflow import merge_interleaved_jsonl
+        destination = args.output_root / 'all-conversations'
+        destination.mkdir(parents=True, exist_ok=True)
+        summary = {}
+        for split, filename in [('train', 'train.jsonl'), ('val', 'validation.jsonl')]:
+            sources = [outputs[(phase, split)][0] for phase in ('single', 'random', 'correlated')]
+            target = destination / filename
+            rows = merge_interleaved_jsonl(sources, target)
+            counts, first_batch, first_three = Counter(), Counter(), Counter()
+            with target.open() as handle:
+                for index, line in enumerate(handle):
+                    row = json.loads(line)
+                    category = 'single_turn' if row['episode']['n_turns'] == 1 else 'multi_turn'
+                    counts[category] += 1
+                    if index < 128:
+                        first_batch[category] += 1
+                    if index < 384:
+                        first_three[category] += 1
+            assert sum(counts.values()) == rows
+            assert first_batch['single_turn'] and first_batch['multi_turn']
+            summary[split] = {'rows': rows, **counts, 'first_128': dict(first_batch),
+                              'first_384': dict(first_three), 'path': str(target)}
+        (destination / 'manifest.json').write_text(json.dumps(summary, indent=2) + '\n')
+        print(json.dumps({'all_conversations': summary}, indent=2))
+
 
 
 if __name__ == '__main__':

@@ -40,9 +40,8 @@ if [[ "$(cat "${GYM_DIR}/.git/rl-infra-patches" 2>/dev/null)" != "${stamp}" ]]; 
     echo "${stamp}" > "${GYM_DIR}/.git/rl-infra-patches"
 fi
 
-# IFGym is staged only for tasks that explicitly select the IFGym workspace.
-if [[ -n "${IFGYM_ROOT:-}" ]]; then
-    python3 "${ROOT}/experts/instruction-following/scripts/stage_ifgym.py" "${IFGYM_ROOT}" "${GYM_DIR}"
+if [[ -n "${GYM_STAGE_SCRIPT:-}" ]]; then
+    bash "${GYM_STAGE_SCRIPT}" "${GYM_DIR}"
 fi
 
 # Gym declares Python 3.13, but builds every server venv with the driver's Python, which is the

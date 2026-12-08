@@ -1,3 +1,4 @@
+# Official IF-Gym task, called by bash run.sh instruction-following.
 checkpointing:
   checkpoint_dir: results/grpo
   checkpoint_must_save_by: 00:04:40:00
@@ -76,8 +77,8 @@ grpo:
   val_batch_size: null
   val_num_generations_per_prompt: 1
   val_period: 10
-script: examples/nemo_gym/run_grpo_nemo_gym.py
-recipe: recipes/instruction-following-chonk-12n.yaml
+script: experts/instruction-following/scripts/runtime/run_grpo.py
+recipe: experts/instruction-following/archive/recipes/instruction-following-chonk-12n.yaml
 context: 16384
 size: ''
 job_time: 05:00:00

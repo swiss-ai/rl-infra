@@ -60,16 +60,14 @@ elif [[ -f "${ROOT}/experts/$1/base.yaml" ]]; then TASK="${ROOT}/experts/$1/base
 else echo "ERROR: $1 is neither a task file nor an expert ($(cd "${ROOT}/experts" && ls -d */ | tr -d / | tr '\n' ' '))" >&2; exit 1
 fi
 TASK="$(realpath "${TASK}")"; shift
-if [[ "${TASK}" == "${ROOT}/experts/instruction-following/"* ]]; then
-    export IFGYM_ROOT="${IFGYM_ROOT:-$(dirname "${ROOT}")}"
+if [[ "${TASK}" == "${ROOT}/experts/"* ]]; then
+    expert="${TASK#"${ROOT}/experts/"}"
+    export EXPERT_DIR="${ROOT}/experts/${expert%%/*}"
 fi
 # The run settings every expert shares; taken by tasks in the expert layout (with a `recipe:` key).
 MAIN="${ROOT}/experts/main.yaml"
 BACKEND_DIR="${ROOT}/backends/nemo-rl"
 source "${ROOT}/sites/load.sh" && rl_infra_load
-if [[ "${TASK}" == "${ROOT}/experts/instruction-following/"* ]]; then
-    export RL_DATA_DIR="${RL_DATA_DIR:-${STORE}/users/${USER}/datasets}"
-fi
 source "${ROOT}/backends/nemo-rl/config/config.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "${TMP}"' EXIT
 # The NeMo-RL clone may not exist yet (setup.sh below makes it); its files hold no rl-infra keys.
@@ -98,6 +96,7 @@ DEBUG="${DEBUG:-0}"; DRY_RUN="${DRY_RUN:-0}"
 # A debug run gets 2 hours unless JOB_TIME is given; the task's job_time is for its full run.
 if [[ "${DEBUG}" == 1 ]]; then JOB_TIME="${JOB_TIME:-02:00:00}"; else JOB_TIME="${JOB_TIME:-$(task_key job_time)}"; fi
 TASK_SCRIPT="$(task_key script)"
+if [[ -n "${TASK_SCRIPT}" && -f "${ROOT}/${TASK_SCRIPT}" ]]; then TASK_SCRIPT="${ROOT}/${TASK_SCRIPT}"; fi
 
 # --- run name and W&B
 if [[ -z "${RUN:-}" ]]; then
@@ -382,7 +381,7 @@ fi
 if [[ -n "${PYDEPS_PKGS}${PYDEPS_PKGS_PY313}" ]]; then
     PYDEPS="${SCRATCH}/nemo-rl-apertus2/pydeps-$(printf '%s %s' "${PYDEPS_PKGS}" "${PYDEPS_PKGS_PY313}" | sha1sum | cut -c1-10)"
 fi
-[[ -z "${IFGYM_PYDEPS:-}" ]] || PYDEPS="${IFGYM_PYDEPS}"
+[[ -z "${PYDEPS_OVERRIDE:-}" ]] || PYDEPS="${PYDEPS_OVERRIDE}"
 export PYDEPS PYDEPS_PKGS PYDEPS_PKGS_PY313
 
 # A recipe on an SFT checkpoint names its export (absolute, or relative to $SCRATCH; a symlink to an
@@ -428,15 +427,12 @@ fi
 
 LOG="${OUT}/setup.log"
 echo "== setup (log: ${LOG})"
-if [[ "${IFGYM_RUNTIME_READY:-0}" == 1 ]]; then
-    "${IFGYM_RUNTIME_PYTHON:?runtime verifier interpreter missing}" \
-        "${BACKEND_DIR}/job/instruction-following/kisti_runtime.py" verify \
-        --checkout "$NEMO_RL_DIR" --projects "$PROJECTS_DIR" --scratch "$SCRATCH" \
-        --repo "${IFGYM_ROOT}" > "$LOG" 2>&1 || {
-            cat "$LOG"; echo "ERROR: runtime validation failed; no training submitted" >&2; exit 1;
-        }
+if [[ -n "${RUNTIME_CHECK_SCRIPT:-}" ]]; then
+    bash "${RUNTIME_CHECK_SCRIPT}" > "$LOG" 2>&1 || {
+        cat "$LOG"; echo "ERROR: runtime validation failed; no training submitted" >&2; exit 1;
+    }
 else
-{ SKIP_VLLM_IMAGE=1 bash "${BACKEND_DIR}/setup/setup.sh" && { [[ "${IFGYM_PREPARED_CHECKOUT:-0}" == 1 ]] || bash "${ROOT}/backends/nemo-rl/setup/stage_model.sh"; } \
+{ SKIP_VLLM_IMAGE=1 bash "${BACKEND_DIR}/setup/setup.sh" && { [[ "${SKIP_MODEL_STAGE:-0}" == 1 ]] || bash "${ROOT}/backends/nemo-rl/setup/stage_model.sh"; } \
     && { [[ -z "${TASK_SCRIPT}" ]] || bash "${BACKEND_DIR}/setup/setup-gym.sh"; }; } \
     > "${LOG}" 2>&1 || { tail -n 20 "${LOG}"; echo "ERROR: setup failed, see ${LOG}" >&2; exit 1; }
 fi
