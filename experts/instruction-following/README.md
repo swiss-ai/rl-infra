@@ -1,11 +1,12 @@
 # Instruction-following expert
 
-`base.yaml` is the current 11-node Chonk v3 IF-Gym run: 131,072 tokens for the full conversation and up to 8,192 generated tokens per turn. `dev/apertus8b-debug.yaml` retains the Apertus 1.5 8B reference and its original numerical settings. Retired configurations are available in Git history. The expert overrides shared checkpoint and validation defaults to preserve experiment behavior.
+`base.yaml` is the current 12-node Chonk v3 IF-Gym run: 131,072 tokens for the full conversation and up to 8,192 generated tokens per turn. `dev/apertus8b-debug.yaml` retains the Apertus 1.5 8B reference and its original numerical settings. Retired configurations are available in Git history. The expert overrides shared checkpoint and validation defaults to preserve experiment behavior. [HANDOFF.md](HANDOFF.md) records the current test, scope restrictions and planned non-verifiable reward/judge work.
 
 | Task | Nodes | Prompts × generations | Full context | New tokens per turn | Async |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `instruction-following` | 11 | 128 × 16 | 131072 | 8192 | yes, in-flight updates |
-| `dev/chonk-v3-14n.yaml` | 14 | 128 × 16 | 131072 | 8192 | yes, in-flight updates |
+| `instruction-following` / `dev/chonk-v3-12n.yaml` | 12 | 128 × 16 | 131072 | 8192 | yes, in-flight updates |
+| `dev/chonk-v3-11n.yaml`, optional | 11 | 128 × 16 | 131072 | 8192 | yes, in-flight updates |
+| `dev/chonk-v3-14n.yaml`, optional | 14 | 128 × 16 | 131072 | 8192 | yes, in-flight updates |
 | `dev/apertus8b-debug.yaml` | 1 | 32 × 16 | 32768 | 2048 | no |
 
 Run variants live in `dev/`; `scripts/configs/` contains mechanical runtime assets rather than run configurations.
@@ -44,8 +45,7 @@ The expert reads wrapped `single/train.jsonl` and `single/validation.jsonl`. Ove
 ## Launch
 
 ```bash
-DRY_RUN=1 bash run.sh experts/instruction-following/dev/chonk-v3-11n.yaml
-DRY_RUN=1 bash run.sh experts/instruction-following/dev/chonk-v3-14n.yaml
+DRY_RUN=1 bash run.sh experts/instruction-following/dev/chonk-v3-12n.yaml
 DEBUG=1 bash run.sh experts/instruction-following/dev/apertus8b-debug.yaml
 bash run.sh instruction-following
 ```
@@ -77,11 +77,11 @@ python3.11 -m unittest discover -s experts/instruction-following/scripts/tests
 
 ## Chonk v3 and both conversation lengths
 
-`base.yaml`, `dev/chonk-v3-11n.yaml` and `dev/chonk-v3-14n.yaml` select the Chonk v0.3 iteration 17903 export with 131,072-token conversation context and 8,192 new tokens per turn. The trainer uses CP16, PP2, EP16 and TP1, with KCP and FLA 0.5.2. Both packing budgets are 131,072 and padding is 32. Reaching a generation or context limit ends the episode gracefully; a context-overflow attempt and subsequent turns are dropped while completed turns are preserved. `scripts/setup/stage-model.py` uses the pinned vendored loading code and links every shard, leaving the Store export unchanged.
+`base.yaml` and its Chonk v3 dev variants select the Chonk v0.3 iteration 17903 export with 131,072-token conversation context and 8,192 new tokens per turn. The trainer uses CP16, PP2, EP16 and TP1, with KCP and FLA 0.5.2. Both packing budgets are 131,072 and padding is 32. Reaching a generation or context limit ends the episode gracefully; a context-overflow attempt and subsequent turns are dropped while completed turns are preserved. `scripts/setup/stage-model.py` uses the pinned vendored loading code and links every shard, leaving the Store export unchanged.
 
 To prepare all turn regimes without altering the official curriculum phases, add `--all-conversations` to `scripts/prepare_datasets.py`. It round-robin interleaves single, random and correlated episodes into `all-conversations/train.jsonl` and `validation.jsonl`. Its manifest records total and first-batch single/multi counts. The larger rl-v1 pool has 96,000 training and 12,000 validation episodes.
 
-The 11-node variant uses eight trainers and three vLLM nodes; the 14-node variant uses eight trainers and six vLLM nodes. It retains 128 prompts × 16 generations and the existing optimizer settings. Its memory controls enable CPU VMA binding, a 0.74 PyTorch memory fraction and expandable CUDA allocator segments; actual training must still establish memory fit. Pass the explicit all-conversations paths as `data.train.data_path` and `data.validation.data_path`; `DEBUG=1` makes three steps with validation and checkpoints disabled.
+The current 12-node layout uses eight training and four vLLM nodes. Optional 11- and 14-node variants use three and six vLLM nodes respectively, retaining the same eight training nodes. All retain 128 prompts × 16 generations and the existing optimizer settings. Memory controls enable CPU VMA binding, a 0.74 PyTorch memory fraction and expandable CUDA allocator segments; actual training must still establish memory fit. Pass the explicit all-conversations paths as `data.train.data_path` and `data.validation.data_path`; `DEBUG=1` makes three steps with validation and checkpoints disabled. For the requested five-step test with validation on 200 examples, use `DEBUG=0` and explicit GRPO overrides as recorded in the handoff.
 
 Historical configuration notes live in `archive/README.md`, the migration trail in `archive/docs/`, and shared model recipes in `dev/recipes/`. Shared NeMo/Gym patches retain their original shared backend location.
 
