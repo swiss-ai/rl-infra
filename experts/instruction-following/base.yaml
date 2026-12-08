@@ -38,6 +38,10 @@ env:
   nemo_gym:
     mask_degenerate_rollouts: true
     use_absolute_ip: true
+    ifgym_resources_server:
+      resources_servers:
+        ifgym:
+          max_total_sequence_length: ${policy.max_total_sequence_length}
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/ifgym/configs/ifgym.yaml

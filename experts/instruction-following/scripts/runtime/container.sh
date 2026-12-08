@@ -27,7 +27,6 @@ container_render() {
         -e "s|@@BRIDGE_DIR@@|${BRIDGE_DIR:-}|g" \
         -e "s|@@VLLM_RUNNER@@|${VLLM_RUNNER:-}|g" \
         -e "s|@@VLLM_APERTUS2@@|${VLLM_APERTUS2:-}|g" \
-        -e "s|@@MAX_TOTAL_SEQUENCE_LENGTH@@|${NEMO_RL_MAX_TOTAL_SEQUENCE_LENGTH:-${IFGYM_MAX_TOTAL_SEQUENCE_LENGTH:-32768}}|g" \
         -e "s|@@UV_LINK_MODE@@|${uv_link_mode}|g"
 }
 

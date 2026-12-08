@@ -326,19 +326,6 @@ elif [[ -n "${CONTEXT}" ]]; then
     fi
 fi
 
-# Expose the effective limit to expert container adapters before Ray workers start.
-NEMO_RL_MAX_TOTAL_SEQUENCE_LENGTH="$(cfg policy.max_total_sequence_length)"
-for override in "${OVR[@]}" "$@"; do
-    setting="${override#+}"; setting="${setting#+}"
-    if [[ "${setting}" == policy.max_total_sequence_length=* ]]; then
-        NEMO_RL_MAX_TOTAL_SEQUENCE_LENGTH="${setting#*=}"
-    fi
-done
-[[ "${NEMO_RL_MAX_TOTAL_SEQUENCE_LENGTH}" =~ ^[1-9][0-9]*$ ]] || {
-    echo "ERROR: policy.max_total_sequence_length must resolve to a positive integer" >&2; exit 1;
-}
-export NEMO_RL_MAX_TOTAL_SEQUENCE_LENGTH
-
 # --- debug run: short and without validation or checkpoints, unless the command line says otherwise
 if [[ "${DEBUG}" == 1 ]]; then
     OVR+=(grpo.max_num_steps=3 grpo.val_at_start=false grpo.val_at_end=false grpo.val_period=1000
