@@ -40,6 +40,7 @@ PYTHONNOUSERSITE = "1"
 PYTHONDONTWRITEBYTECODE = "1"
 TOKENIZERS_PARALLELISM = "false"
 RAY_USAGE_STATS_ENABLED = "0"
+WANDB_CONSOLE = "wrap"
 # vLLM appends a usage-stats record per engine to VLLM_CONFIG_ROOT (default ~/.config/vllm), which
 # is the 50 GB home quota; 128 engines filled it and every write then failed with Errno 122.
 VLLM_NO_USAGE_STATS = "1"

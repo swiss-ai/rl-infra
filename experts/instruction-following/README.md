@@ -72,3 +72,5 @@ To prepare all turn regimes without altering the official curriculum phases, add
 The bounded Chonk test uses `SIZE=8+3` for 11 nodes, 8 trainers and 3 vLLM replicas. It retains 128 prompts × 16 generations and the existing optimizer settings. Pass the explicit all-conversations paths as `data.train.data_path` and `data.validation.data_path`; `DEBUG=1` makes three steps with validation and checkpoints disabled.
 
 Custom documentation and the migration trail live in `archive/docs/`, captured config values in `archive/equivalence/` and model recipes in `archive/recipes/`. Shared NeMo/Gym patches retain their original shared backend location.
+
+Future IF launches, including DEBUG, save console logs and raw Gym rollout JSONL on iopsstor scratch. The expert container sets `WANDB_CONSOLE=wrap`, a supported W&B SDK mode, so stdout/stderr after W&B initialization also appear in its run logs. Earlier runs initialized with console capture off retain their complete driver/Slurm logs on scratch; those files can be uploaded after completion. Standard DEBUG tasks do not automatically archive to Store.
