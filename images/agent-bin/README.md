@@ -7,7 +7,7 @@ The images that are currently pulled from the registry are:
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/chisel:latest`
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/hermes:latest`
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/copilot:latest`
-- `rl-registry.swissai.svc.cscs.ch/rl-tools/codex:latest` (placeholder)
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/codex:latest`
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/claude-code:latest` (placeholder)
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/openhands:latest` (placeholder)
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/antigravity:latest` (placeholder)
@@ -31,7 +31,7 @@ mount point; the release's files sit unpacked in a directory named after the ver
 | `pi:1.5.2` | `/1.5.2/pi/pi` + the release tree it needs (themes, wasm, docs; 208 files) | 125 MB (59 MB) |
 | `hermes:0.23.6` | `/0.23.6/...` our reproducible bundle (fetch-hermes.sh: CPython 3.14, the locked deps, the source tree, ripgrep, `bin/hermes`); MIT; the bundle's sha256 varies across build hosts, so `HERMES_BUNDLE` names the tarball and no pin gates it | ~420 MB (112 MB) |
 | `copilot:1.0.121` | `/1.0.121/copilot` (the x86_64 release asset `copilot-linux-x64.tar.gz`, unmodified; **PROPRIETARY**, the GitHub Copilot CLI License) | ~175 MB (175 MB) |
-| `codex:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/openai/codex`); a placeholder, no binary, no pin | ~32 B |
+| `codex:0.174.0` | `/0.174.0/codex` (the x86_64 release asset `codex-x86_64-unknown-linux-musl.tar.gz` — a static musl Rust binary, no Node/npm; **Apache-2.0**; the release tag is `rust-v<version>`) | ~279 MB (118 MB) |
 | `claude-code:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/anthropics/claude-code`); a placeholder, no binary, no pin | ~32 B |
 | `openhands:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/All-Hands-AI/OpenHands`, MIT); a placeholder, no binary, no pin | ~32 B |
 | `antigravity:placeholder` | **only `/README.md` ("please fix me")** — the binary (`agy`) is unresolved (`github.com/google-antigravity/antigravity-cli`, proprietary); a placeholder, no binary, no pin | ~32 B |

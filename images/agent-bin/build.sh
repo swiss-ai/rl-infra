@@ -28,6 +28,7 @@ declare -A SHA256=(
     [opencode:1.17.11]=36064327d5a3fba662264f5726f517eafa26d1aefb0d59bc95e66bddccf3497b  # opencode-linux-x64-baseline.tar.gz
     [pi:1.5.2]=811c6f2c9e7aaee252b5404252e556fb713aa209c1f7f924226aa77d4ef70cb5          # pi-linux-x64.tar.gz
     [copilot:1.0.121]=27a269d41bd5436a1cca1f8763cedc957c52e5cf185999374a9f679114a0f267  # copilot-linux-x64.tar.gz (v1.0.121)
+    [codex:0.174.0]=f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1     # codex-x86_64-unknown-linux-musl.tar.gz (rust-v0.174.0)
 )
 
 # per binary: version, repo, release asset, how to unpack it, licence path, the command the test runs
@@ -63,11 +64,13 @@ spec() {
                  LICENSE_FILE=LICENSE.md; LICENSE_GREP='GitHub Copilot CLI License'
                  LICENSES='GitHub Copilot CLI License (proprietary)'
                  CHECK="HOME=/tmp ./copilot --version" ;;
-        # a placeholder: the binary is unresolved (github.com/openai/codex); the image carries only a README
-        codex)   VERSION=placeholder; REPO=openai/codex
-                 ASSET=; UNPACK=none; BIN=
-                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (OpenAI); placeholder'
-                 CHECK= ;;
+        # Apache-2.0 (openai/codex): the x86_64 release asset -- a static musl Rust binary (no Node/npm);
+        # the release tag is rust-v<version>, not v<version> (the URL prefix differs from the others)
+        codex)   VERSION="${CODEX_VERSION:-0.174.0}"; REPO=openai/codex
+                 ASSET=codex-x86_64-unknown-linux-musl.tar.gz; UNPACK=find; BIN=codex
+                 RELEASE_TAG="rust-v${CODEX_VERSION:-0.174.0}"
+                 LICENSE_FILE=LICENSE; LICENSE_GREP='Apache License'; LICENSES='Apache-2.0'
+                 CHECK="HOME=/tmp ./codex --version" ;;
         # a placeholder: the binary is unresolved (github.com/anthropics/claude-code); the image carries only a README
         claude-code) VERSION=placeholder; REPO=anthropics/claude-code
                  ASSET=; UNPACK=none; BIN=
@@ -147,7 +150,7 @@ build_one() {
     fi
 
     # hermes: the local bundle (fetch-hermes.sh's output); its digest varies, so no gate
-    local url="https://github.com/${REPO}/releases/download/v${VERSION}/${ASSET}"
+    local url="https://github.com/${REPO}/releases/download/${RELEASE_TAG:-v${VERSION}}/${ASSET}"
     [[ -z "${LOCAL_ASSET:-}" ]] || url="file://${LOCAL_ASSET}"
     fetch "${url}" "${SUM}" "${asset}"
     rm -rf "${ctx}"; dir="${ctx}/root/${VERSION}"; mkdir -p "${dir}"
@@ -156,15 +159,17 @@ build_one() {
         tar)    tar -xzf "${asset}" -C "${dir}" --no-same-owner ;;
         # hermes: the bundle wraps its tree in a hermes/ directory -> strip the leading component
         tarstrip) tar -xzf "${asset}" -C "${dir}" --no-same-owner --strip-components=1 ;;
-        # copilot: the asset's internal layout is not pinned, so unpack to a staging dir and locate the binary
+        # copilot + codex: the asset's internal layout is not pinned (codex wraps a single member
+        # named codex-x86_64-unknown-linux-musl, not codex), so unpack to a staging dir, locate the
+        # single executable file (whatever its name) and install it under OUR name
         find)   mkdir -p "${ctx}/staging"; tar -xzf "${asset}" -C "${ctx}/staging" --no-same-owner
-                local bin; bin="$(find "${ctx}/staging" -type f -name "${BIN}" | head -n 1)"
-                [[ -n "${bin}" && -x "${bin}" ]] || { echo "ERROR: no executable ${BIN} in ${ASSET}" >&2; exit 1; }
+                local bin; bin="$(find "${ctx}/staging" -type f -perm -u+x | head -n 1)"
+                [[ -n "${bin}" ]] || { echo "ERROR: no executable in ${ASSET}" >&2; exit 1; }
                 cp "${bin}" "${dir}/${BIN}" ;;
     esac
     [[ -z "${BIN}" ]] || chmod 0555 "${dir}/${BIN}"
     if [[ -n "${LICENSE_FILE:-}" ]]; then
-        curl -fsSL --retry 3 -o "${dir}/LICENSE" "https://raw.githubusercontent.com/${REPO}/v${VERSION}/${LICENSE_FILE}"
+        curl -fsSL --retry 3 -o "${dir}/LICENSE" "https://raw.githubusercontent.com/${REPO}/${RELEASE_TAG:-v${VERSION}}/${LICENSE_FILE}"
         grep -q "${LICENSE_GREP}" "${dir}/LICENSE" || { echo "ERROR: ${name} LICENSE is not the expected '${LICENSE_GREP}' text" >&2; exit 1; }
     fi
     (cd "${dir}" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
