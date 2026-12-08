@@ -1,14 +1,26 @@
-# Agent binaries as image volumes (chisel, OpenCode, pi)
+# Agent Binaries as Image Volumes
+Instead of downloading the binary of the harness and `chisel` (reverse proxy) in every sandbox, they are already there.
+This is done by mounting images in `/opt/rl-tools/${name}`.
+The images that are currently pulled from the registry are:
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/opencode:latest`
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/pi:latest`
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/chisel:latest`
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/hermes:latest`
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/copilot:latest`
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/codex:latest` (placeholder)
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/claude-code:latest` (placeholder)
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/openhands:latest` (placeholder)
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/antigravity:latest` (placeholder)
 
-Agentic RL with the agent inside the sandbox needs a few binaries in every OpenSandbox pod on Breithorn:
-chisel (the tunnel from the pod to the model server) and the agent harnesses OpenCode and pi (later Claude
-Code). Uploading them into each pod costs time, gateway traffic and pod memory (the Breithorn nodes have no
-local disk, so every pod's copy sits in RAM). Proposal by the Breithorn admin: one data-only image per binary
-in the registry, mounted read-only by the sandbox pod template as a Kubernetes image volume. The node pulls
-each image once and shares it between its pods; an update is a push of a new image, per binary.
+Please notice the following:
+- Since pods pulls the image with the tag `latest` they can be updated without creating a ticket at CSCS.
+- However, adding a new binary still requires opening a ticket.
+- The project is currently public on the registry.
+- The images are shared between all sandboxes, thus less memory consumption.
+- The images labeled with "placeholder" are currently empty and do not contain anything useful.
+
 
 ## The images
-
 Built `FROM scratch`: no OS, no shell, no entrypoint, one layer, linux/amd64, all MIT. The image root is the
 mount point; the release's files sit unpacked in a directory named after the version:
 
@@ -70,12 +82,3 @@ Needs image volume support in the cluster (the Kubernetes `ImageVolume` feature 
 and a container runtime that implements it). Whether image volumes work under gVisor is the main thing to
 find out.
 
-## Open points
-
-1. Which sandboxes get the mounts: all on `opensandbox-gvisor`, one tenant, or on request? With all, a
-   registry outage would block every pod start.
-2. Pull policy and moving tags: does a re-pushed tag reach nodes that already hold the old image?
-3. Registry and project, who may push; a public project needs no pull secret.
-4. Mount paths in the pod (proposal: `/opt/agent-bin/<name>/`).
-5. Gym side, not in this repo: the adapters (chisel tunnel, OpenCode, pi) need an install mode that uses the
-   mounted path instead of uploading, with the upload kept as the fallback.
