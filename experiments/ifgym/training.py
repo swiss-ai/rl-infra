@@ -174,6 +174,8 @@ def phase_overrides(plan: dict, phase: dict, start_step: int, job_name: str, bef
             f"++logger.wandb.entity={plan['wandb_entity']}",
             f"logger.wandb.name={plan['run_id']}", f"++logger.wandb.id={plan['run_id']}",
             "++logger.wandb.resume=allow"]
+    if plan.get("site") == "hangang" and plan.get("model") in ("chonk-9n", "chonk-12n"):
+        overrides.append('++policy.megatron_cfg.env_vars.PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"')
     if plan.get("eager_vllm"):
         overrides.append("policy.generation.vllm_cfg.enforce_eager=true")
     if plan.get("final_checkpoint_only"):
