@@ -1,0 +1,16 @@
+# Run CX (run-agent-v.sh AGENT=codex): the Codex CLI on the verified tasks. Merged last, after
+# ../harbor-capture-sc/codex-sc.yaml and run-agent-v.yaml; the counterpart of run-pv.yaml/run-hv.yaml/run-cv.yaml.
+# - Working directory: unset, the task image's WORKDIR (the Codex CLI's exec runs there).
+# - Time: Harbor's agent cap is 1800 s; the Codex CLI is ended at 1740 s so its exit status and
+#   logs are recorded and the verifier runs. CODEX_TIMEOUT_SEC overrides; at long context
+#   (CTX > 24576) run-agent-v.sh sets it to AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
+# - Install (codex-sc.yaml): the pinned release archive fetch-codex.sh builds into CODEX_DIR,
+#   uploaded into every sandbox (codex_install: upload, Gym 0056).
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_kwargs:
+            codex_workdir: null
+            codex_timeout_sec: ${oc.decode:${oc.env:CODEX_TIMEOUT_SEC,1740}}

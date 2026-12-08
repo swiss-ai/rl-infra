@@ -297,9 +297,9 @@ def expect(name, got, want):
 
 
 print("  --- plan")
-# runs OV / PV / HV / CV (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
+# runs OV / PV / HV / CV / CX (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
 # (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
-AV = EXPECT in ("ov", "pv", "hv", "cv")
+AV = EXPECT in ("ov", "pv", "hv", "cv", "cx")
 ENV = os.environ
 if AV:
     av_ctx, av_steps, av_prompts = int(ENV["CTX"]), int(ENV["STEPS"]), int(ENV["PROMPTS"])
@@ -475,6 +475,22 @@ else:
                 f"Copilot CLI timeout {kw.get('copilot_timeout_sec')} < agent cap {av_cap}")
             expect("no OpenCode / pi / hermes kwargs",
                    sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_"))), [])
+        if EXPECT == "cx":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "CodexNemoGym")
+            expect("Codex version (Gym 0056: adapter checked against rust-v0.174.0)", kw.get("version"), "0.174.0")
+            expect("Codex install / archive dir (Gym 0056: uploaded, fetch-codex.sh)",
+                   (kw.get("codex_install"), kw.get("codex_archive_dir")),
+                   ("upload", ENV.get("CODEX_DIR") or f"{ENV.get('SCRATCH')}/codex"))
+            expect("codex_workdir unset (the task's WORKDIR, run-cx.yaml)", kw.get("codex_workdir"), None)
+            expect("Codex timeout (CODEX_TIMEOUT_SEC, default agent cap - 60)", kw.get("codex_timeout_sec"),
+                   int(ENV.get("CODEX_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("codex_timeout_sec") < av_cap else fail)(
+                f"Codex timeout {kw.get('codex_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi / hermes / copilot kwargs",
+                   sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_", "copilot_"))), [])
+            # Gym 0057 (opt-in): Codex CLI always sends Responses-only request fields
+            expect("vllm_model ignore_unsupported_responses_fields (Gym 0057, Codex request fields)",
+                   vm.get("ignore_unsupported_responses_fields"), True)
         expect("sampling_overrides = train profile",
                dict(vm.get("sampling_overrides") or {}),
                {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})

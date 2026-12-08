@@ -7,6 +7,11 @@
 #                   (Gym 0052); first cluster run: job 1073825 (2026-12-01)
 #   AGENT=hermes    run HV: Hermes Agent 0.23.6 (Gym 0053), a bundle fetch-hermes.sh builds into HERMES_DIR on the
 #                   login node (pinned sha256) and the adapter uploads into each pod (no mount on Breithorn)
+#   AGENT=copilot   run CV: GitHub Copilot CLI 1.0.121 (Gym 0055), the x86_64 bundle fetch-copilot.sh builds into
+#                   COPILOT_DIR on the login node (pinned sha256) and the adapter uploads into each pod
+#   AGENT=codex     run CX: the Codex CLI rust-v0.174.0 (Gym 0056, openai/codex, Apache-2.0; a static musl x86_64
+#                   Rust binary, no Node/npm), the pinned release archive fetch-codex.sh builds into CODEX_DIR on
+#                   the login node and the adapter uploads into each pod; auto-compaction disabled for capture
 # (another agent = a new AGENT value: common.sh agent_v_tag / agent_v_agent / agent_v_overlays / check_gym_agents,
 # its overlay run-<tag>.yaml, check.py)
 # The agent calls the model through the per-pod chisel tunnel (pod 127.0.0.1:8000 -> policy_model), and the token
@@ -36,7 +41,8 @@
 # OPENCODE_TIMEOUT_SEC (1740; AGENT_CAP - 60 when AGENT_CAP is set), OPENCODE_VERSION, OPENCODE_DEBUG, CHISEL_DIR,
 # (chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools, Gym 0049/0052); for
 # AGENT=pi: PI_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), PI_VERSION; for AGENT=hermes: HERMES_TIMEOUT_SEC (as
-# OPENCODE_TIMEOUT_SEC), HERMES_VERSION (0.23.6), HERMES_DIR ($SCRATCH/hermes)
+# OPENCODE_TIMEOUT_SEC), HERMES_VERSION (0.23.6), HERMES_DIR ($SCRATCH/hermes); for AGENT=codex:
+# CODEX_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), CODEX_VERSION (0.174.0), CODEX_DIR ($SCRATCH/codex)
 # ($SCRATCH/chisel), the long-context knobs (common.sh: SFT_CKPT, THINKING, CP, KCP, CAP, NCCL_MIN, MAX_NEW, MAX_TURNS,
 # AGENT_CAP, TTL, MASK_AGENT_TIMEOUT, MASK_OVERFLOW, KCP_MEGATRON_DIR, KCP_FLA_DIR, KCP_EDF_NAME, HANG_*),
 # and as run-v.sh: VERIFIED_STORE, HARBOR_ROOT ($SCRATCH/osb/harbor_verified), COLLECT_ARGS, EXCLUDE_CAMPAIGNS,
@@ -148,7 +154,7 @@ for chk in check_gym_capture "check_gym_agents ${AGENT}" check_nemo_rl_clone; do
         exit 1
     fi
 done
-for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC COPILOT_VERSION COPILOT_TIMEOUT_SEC; do
+for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC COPILOT_VERSION COPILOT_TIMEOUT_SEC CODEX_VERSION CODEX_TIMEOUT_SEC; do
     [[ -z "${!v:-}" ]] || export "${v}"
 done
 # chisel: the client runs on the node (linux arm64, from CHISEL_DIR); the server in each pod is Breithorn's mounted
@@ -168,6 +174,12 @@ case "${AGENT}" in
         export COPILOT_DIR="${COPILOT_DIR:-${SCRATCH}/copilot}"
         bash "${APERTUS2_DIR}/fetch-copilot.sh" || { echo "ERROR: fetch-copilot.sh failed" >&2; exit 1; }
         AGENT_IN_POD="${COPILOT_DIR}/${COPILOT_VERSION:-1.0.121}/copilot-cli-${COPILOT_VERSION:-1.0.121}-linux-x64.tar.gz (uploaded)" ;;
+    codex) # Codex CLI (openai/codex, Apache-2.0) is a static musl x86_64 Rust binary with no Node/npm: the pinned
+        # release archive is fetched here (login node, internet; idempotent, sha256-pinned) and the adapter
+        # uploads it into each pod (codex-sc.yaml codex_archive_dir); sandboxes need no internet
+        export CODEX_DIR="${CODEX_DIR:-${SCRATCH}/codex}"
+        bash "${APERTUS2_DIR}/fetch-codex.sh" || { echo "ERROR: fetch-codex.sh failed" >&2; exit 1; }
+        AGENT_IN_POD="${CODEX_DIR}/${CODEX_VERSION:-0.174.0}/codex-x86_64-unknown-linux-musl.tar.gz (uploaded)" ;;
     *) AGENT_IN_POD="/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode (mounted)" ;;
 esac
 echo "== chisel client on the node: ${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64; in the pods (mounted):" \
@@ -188,6 +200,7 @@ AGENT_END="${OPENCODE_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != pi ]] || AGENT_END="${PI_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != hermes ]] || AGENT_END="${HERMES_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != copilot ]] || AGENT_END="${COPILOT_TIMEOUT_SEC:-1740}"
+[[ "${AGENT}" != codex ]] || AGENT_END="${CODEX_TIMEOUT_SEC:-1740}"
 [[ "${LONG_CTX}" != 1 ]] || echo "== long context: SFT ${SFT_CKPT}, thinking ${THINKING}, CP ${CP} KCP ${KCP}, cap ${CAP:-none}," \
      "${MAX_NEW:-6144} tokens per turn, ${MAX_TURNS:-30} turns, agent cap ${AGENT_CAP:-1800} s, ${AGENT} ends at ${AGENT_END} s," \
      "TTL ${TTL:-3600} s, mask agent timeout ${MASK_AGENT_TIMEOUT}, mask overflow ${MASK_OVERFLOW}, recipe copy ${AGENT_V_RECIPE}"

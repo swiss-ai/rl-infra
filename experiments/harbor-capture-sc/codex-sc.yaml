@@ -1,0 +1,68 @@
+# Task overlay: the Codex CLI (openai/codex, Apache-2.0; the official static musl x86_64 Rust
+# binary rust-v0.174.0, no Node/npm) instead of Terminus-2, inside the task sandbox
+# (run-agent-v.sh AGENT=codex, always together with tunnel-sc.yaml). The Codex CLI calls the
+# model through the per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model
+# (Gym patches 0016+0017), like copilot-sc.yaml.
+#
+# Gym patch 0056 (CodexNemoGym, custom_agents/codex_nemo_gym.py):
+#   - install: Breithorn mounts no Codex CLI; fetch-codex.sh downloads the pinned release
+#     archive (codex-x86_64-unknown-linux-musl.tar.gz, sha256
+#     f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1) into CODEX_DIR on
+#     the login node and the adapter uploads it into every sandbox (the layout
+#     harbor_agent_kwargs.codex_archive_dir expects); sandboxes need no internet.
+#   - BYOK: the nemogym provider's base_url at the tunnelled policy_model (api_base that
+#     harbor_agent passes), wire_api "responses", OPENAI_API_KEY "EMPTY" (our endpoint needs
+#     no credential), replace_developer_role_with_system true (Codex sends role "developer"),
+#     no check_model_credentials override.
+#   - capture: auto-compaction disabled (model_context_window = DISABLE_AUTO_COMPACT_TOKENS
+#     999,999,999, model_post_turn_compact_threshold_percent 0) so token capture sees one
+#     chain; sub-agents, web search, analytics, update checks and HTTP/stream retries off;
+#     CODEX_HOME at /installed-agent/codex-home (out of /logs/agent, writable, collected with
+#     the trial logs). Token-capture fit for Codex is UNVERIFIED; harbor masking applies.
+#
+# Gym patch 0057 (vllm_model opt-in): Codex CLI always sends Responses-only request fields
+#   (include, reasoning.summary/context/generate_summary) that have no Chat Completions
+#   equivalent; ignore_unsupported_responses_fields true (below, on the policy model) strips
+#   them before the converter.
+#
+# Env (run-agent-v.sh exports them when set):
+#   CODEX_VERSION      default 0.174.0; another version needs a new archive pin
+#   CODEX_DIR          default $SCRATCH/codex (run-agent-v.sh runs fetch-codex.sh into it)
+#   CODEX_TIMEOUT_SEC  default 1740 (run-cx.yaml): the Codex CLI is ended with exit 124
+#                      before Harbor's agent timeout
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_name: null
+          harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.codex_nemo_gym:CodexNemoGym"
+          # the tunnel's sandbox end (tunnel-sc.yaml pod_port); harbor_agent appends /ng-rollout/<id>/...
+          harbor_model_base_url: http://127.0.0.1:8000
+          harbor_agent_kwargs:
+            version: ${oc.env:CODEX_VERSION,0.174.0}
+            codex_install: upload
+            codex_archive_dir: ${oc.env:CODEX_DIR,${oc.env:SCRATCH}/codex}
+            # oc.decode: oc.env returns strings
+            codex_timeout_sec: ${oc.decode:${oc.env:CODEX_TIMEOUT_SEC,1740}}
+            model_info:
+              max_input_tokens: ${policy.max_total_sequence_length}
+              max_output_tokens: ${policy.generation.max_new_tokens}
+            # deep-merged last into Codex CLI's config.toml
+            codex_config: {}
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          # REQUIRED: the Codex CLI sends no temperature or top_p; NeMo-RL's HTTP server
+          # asserts the train profile (vllm_worker_async.py). Gym applies these last to
+          # every engine request.
+          sampling_overrides:
+            temperature: ${policy.generation.temperature}
+            top_p: ${policy.generation.top_p}
+            max_tokens: ${policy.generation.max_new_tokens}
+          # Gym 0057 (opt-in): strip the Responses-only request fields Codex always sends
+          # (include, reasoning.summary/context/generate_summary)
+          ignore_unsupported_responses_fields: true
+          # Codex sends role "developer"; the Chat Completions conversion maps it to system
+          # (as Harbor's installed agent expects)
+          replace_developer_role_with_system: true
