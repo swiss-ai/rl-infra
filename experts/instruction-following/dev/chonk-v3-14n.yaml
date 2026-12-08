@@ -1,0 +1,11 @@
+# Chonk v3 on 14 nodes: eight training and six generation; run.sh or workflow.py.
+# Conversation and generation limits are inherited from base.yaml.
+defaults: ../base.yaml
+size: 8+6
+cluster:
+  num_nodes: 14
+policy:
+  generation:
+    colocated:
+      resources:
+        num_nodes: 6

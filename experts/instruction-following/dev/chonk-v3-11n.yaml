@@ -1,0 +1,3 @@
+# Chonk v3 on 11 nodes: eight training and three generation; the official base.
+# Conversation and generation limits are inherited from base.yaml.
+defaults: ../base.yaml

@@ -1,4 +1,4 @@
-# Official IF-Gym task, called by bash run.sh instruction-following.
+# Official Chonk v3 instruction-following run; invoke bash run.sh instruction-following.
 checkpointing:
   checkpoint_dir: results/grpo
   checkpoint_must_save_by: 00:04:40:00
@@ -41,6 +41,7 @@ env:
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/ifgym/configs/ifgym.yaml
+    - ${oc.env:RL_INFRA_DIR}/experts/instruction-following/scripts/configs/policy-context.yaml
   _override_: true
   should_log_nemo_gym_responses: false
 logger:
@@ -68,6 +69,13 @@ logger:
     project: if-gym
   wandb_enabled: true
   _override_: true
+policy:
+  # Shared conversation and per-turn generation limits for the Chonk dev variants.
+  max_total_sequence_length: 131072
+  generation:
+    max_new_tokens: 8192
+    vllm_cfg:
+      max_model_len: ${policy.max_total_sequence_length}
 grpo:
   max_num_epochs: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_EPOCHS,1}}
   max_num_steps: ${oc.decode:${oc.env:IFGYM_SMOKE_MAX_STEPS,${oc.env:IFGYM_PHASE_MAX_STEPS,58}}}
@@ -78,7 +86,10 @@ grpo:
   val_num_generations_per_prompt: 1
   val_period: 10
 script: experts/instruction-following/scripts/runtime/run_grpo.py
-recipe: experts/instruction-following/archive/recipes/instruction-following-chonk-12n.yaml
-context: 16384
-size: ''
+recipe: experts/instruction-following/dev/recipes/chonk-v3.yaml
+context: 131072
+size: 8+3
 job_time: 05:00:00
+pydeps:
+- flash-linear-attention==0.5.2
+- fla-core==0.5.2

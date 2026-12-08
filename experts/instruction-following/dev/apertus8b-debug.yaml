@@ -1,0 +1,52 @@
+# Apertus 1.5 8B reference used for the restructuring smoke test; 32768 context.
+defaults: ../base.yaml
+policy:
+  max_total_sequence_length: 32768
+  generation:
+    max_new_tokens: 2048
+    vllm_cfg:
+      max_model_len: ${policy.max_total_sequence_length}
+checkpointing:
+  checkpoint_dir: results/grpo
+  checkpoint_must_save_by: 00:04:40:00
+  enabled: true
+  higher_is_better: true
+  keep_top_k: 1
+  load_replay_buffer: true
+  metric_name: null
+  save_data_plane: false
+  save_optimizer: true
+  save_period: 20
+  _override_: true
+logger:
+  gpu_monitoring:
+    collection_interval: 10
+    flush_interval: 10
+  log_dir: logs
+  mlflow:
+    experiment_name: grpo-dev
+    run_name: grpo-dev-logger
+    tracking_uri: http://localhost:5000
+  mlflow_enabled: false
+  monitor_gpus: true
+  num_val_samples_to_print: 0
+  swanlab:
+    name: grpo-dev-logger
+    project: grpo-dev
+  swanlab_enabled: false
+  tensorboard: {}
+  tensorboard_enabled: false
+  wandb:
+    entity: nutemmax-epfl
+    log_nemo_gym_full_result_tables: true
+    name: grpo-dev-logger
+    project: if-gym
+  wandb_enabled: true
+  _override_: true
+grpo:
+  max_num_steps: ${oc.decode:${oc.env:IFGYM_PHASE_MAX_STEPS,58}}
+  val_period: 5
+recipe: experts/instruction-following/dev/recipes/apertus8b.yaml
+context: 32768
+size: ''
+pydeps: []

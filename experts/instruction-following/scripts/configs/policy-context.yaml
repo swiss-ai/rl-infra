@@ -1,0 +1,6 @@
+# Preserve completed IF turns when the next request exceeds the model context.
+policy_model:
+  responses_api_models:
+    vllm_model:
+      propagate_context_overflow_errors: false
+      request_prompt_and_generation_token_ids: false

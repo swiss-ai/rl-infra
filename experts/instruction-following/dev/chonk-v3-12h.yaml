@@ -1,0 +1,13 @@
+# Twelve-hour Chonk v3 run settings; ablation variants inherit this file.
+# Conversation and generation limits are inherited from base.yaml.
+defaults: ../base.yaml
+job_time: "12:00:00"
+checkpointing:
+  enabled: true
+  save_optimizer: true
+  save_before_validation: true
+  save_period: 10
+  ft_save_period: 10
+  keep_top_k: 0
+  ft_keep_latest_k: 2
+  metric_name: null
