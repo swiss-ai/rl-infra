@@ -258,8 +258,6 @@ file into `ray.sub`'s `CONTAINER`, `MOUNTS` and `PYXIS_EXTRA_ARGS` and exports i
 the job. A new cluster needs a `sites/<name>.env` and, if it cannot be told from its
 filesystems, `SITE=<name>`.
 
-Instruction following uses `experts/instruction-following/`. See its README for the curriculum and cluster preparation.
-
 ## Supervised fine-tuning
 
 SFT runs go through the same `run.sh`; the recipe's `backend:` picks the trainer. `megatron-sft` is the Apertus SFT
