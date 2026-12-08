@@ -63,7 +63,7 @@ SFT_DATA_GLOB data.glob
 LOSS_MASK data.loss_mask
 EOF
 [[ -n "${SFT_DATA_ROOT}" && "${SFT_DATA_ROOT}" != "???" ]] || { echo "ERROR: the task gives no data.root (a folder of <glob>.bin/.idx)" >&2; exit 1; }
-[[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"   # a relative data.root is a mix under SFT_OUT/data (mix.sh)
+[[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"   # a relative data.root is a mix under SFT_OUT/data (setup/mix.sh)
 export SFT_DATA_ROOT
 SITE_WANDB_PROJECT="${WANDB_PROJECT-}"
 WANDB_PROJECT="${LAUNCH_WANDB_PROJECT:-$(key wandb_project)}"; WANDB_PROJECT="${WANDB_PROJECT:-${SITE_WANDB_PROJECT}}"
@@ -108,11 +108,11 @@ export MODEL_ARGS_FILE="${CONF}/model_args.txt" SFT_LOG_PATTERN="${SFT_OUT}/logs
 echo "run ${RUN}: ${NODES} nodes, ${PARTITION}, ${JOB_TIME}; recipe $(realpath --relative-to="${ROOT}" "${RECIPE_FILE}"); data ${SFT_DATA_ROOT}/${SFT_DATA_GLOB:-tokens}"
 echo "W&B ${WANDB_PROJECT:-(off)}; checkpoints ${CKPT_DIR}"
 if [[ -n "${DRY_RUN}" ]]; then
-    DRY_RUN=1 bash "${HERE}/train.sbatch"
+    DRY_RUN=1 bash "${HERE}/job/train.sbatch"
     exit 0
 fi
-bash "${HERE}/setup.sh"
+bash "${HERE}/setup/setup.sh"
 read -r -a extra <<< "${SBATCH_EXTRA}"
 sbatch --nodes="${NODES}" --time="${JOB_TIME}" --account="${ACCOUNT}" --partition="${PARTITION}" \
     --job-name="sft-${RUN}" --output="${SFT_LOG_PATTERN}" --chdir="${SFT_OUT}/logs" --export=ALL \
-    ${EXCLUDE_NODES:+--exclude="${EXCLUDE_NODES}"} ${extra[@]+"${extra[@]}"} "${HERE}/train.sbatch"
+    ${EXCLUDE_NODES:+--exclude="${EXCLUDE_NODES}"} ${extra[@]+"${extra[@]}"} "${HERE}/job/train.sbatch"

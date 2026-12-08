@@ -920,7 +920,7 @@ Megatron arguments.
 Job 4083420, 16 nodes, 4 h 25:
 
 ```bash
-bash backends/megatron-sft/mix.sh shared/sft/mixes/chonk-v0.2-minichonk.yaml    # the data, once
+bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/chonk-v0.2-minichonk.yaml    # the data, once
 bash run.sh shared/sft/minichonk-v02mix-v03hp.yaml
 ```
 

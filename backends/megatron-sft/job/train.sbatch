@@ -43,7 +43,7 @@ CP_IMPL=${CP_IMPL:-kcp}                                     # KDA context parall
 KDA_LEVERS=${KDA_LEVERS:-}
 
 [ -f "$MEGATRON_LM_DIR/megatron/training/datasets/apertus_sft_dataset.py" ] \
-    || { echo "ERROR: $MEGATRON_LM_DIR has no Apertus SFT trainer; run backends/megatron-sft/setup.sh"; exit 1; }
+    || { echo "ERROR: $MEGATRON_LM_DIR has no Apertus SFT trainer; run backends/megatron-sft/setup/setup.sh"; exit 1; }
 [ -e "$CONTAINER_ENV" ]                  || { echo "ERROR: container definition not found: $CONTAINER_ENV"; exit 1; }
 [ -f "$TOKENIZER_MODEL/tokenizer.json" ] || { echo "ERROR: no tokenizer.json under TOKENIZER_MODEL=$TOKENIZER_MODEL"; exit 1; }
 for ctl in output_start_token output_end_token wait_token; do
@@ -116,7 +116,7 @@ echo "START TIME: $(date)"
 
 # Validate requeue and batch/parallelism settings.
 if [ "$AUTO_REQUEUE" = 1 ] && [[ ! "$TOTAL_ITERS" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: AUTO_REQUEUE=1 needs TOTAL_ITERS=<N> from preflight.py or the 'Apertus SFT: ... ; <N> iterations' log line"
+    echo "ERROR: AUTO_REQUEUE=1 needs TOTAL_ITERS=<N> from config/preflight.py or the 'Apertus SFT: ... ; <N> iterations' log line"
     exit 1
 fi
 GPUS=${SLURM_NTASKS:-$(( ${SLURM_NNODES:-${NODES:-1}} * 4 ))}

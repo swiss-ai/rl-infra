@@ -1,8 +1,8 @@
 # General SFT of MiniChonk, the 5B KDA MoE (recipes/sft/minichonk.yaml), on the chonk-v0.2-minichonk mix
 # (shared/sft/mixes/), one pass at 16,384 tokens on 8 nodes (GBS 64, ~18k steps, ~10 h at 16.5k tokens/s per GPU).
-#   bash backends/megatron-sft/mix.sh shared/sft/mixes/chonk-v0.2-minichonk.yaml   build the data once
-#   DEBUG=1 bash run.sh shared/sft/minichonk-v02mix.yaml                           debug check
-#   bash run.sh shared/sft/minichonk-v02mix.yaml                                   full run
+#   bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/chonk-v0.2-minichonk.yaml   build the data once
+#   DEBUG=1 bash run.sh shared/sft/minichonk-v02mix.yaml                                 debug check
+#   bash run.sh shared/sft/minichonk-v02mix.yaml                                         full run
 recipe: recipes/sft/minichonk.yaml
 wandb_project: apertus2-sft-kda5b
 nodes: 8

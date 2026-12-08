@@ -17,10 +17,10 @@ copy below against indices that earlier jobs cached. Assumes the whole dataset i
 training split, as all launch scripts configure it.
 
 Usage:
-    python3 sft-preflight.py --data <root>/tokens --seq-len 8192 --gbs 256 --epochs 1
-    python3 sft-preflight.py --data-root <root> --seq-len 16384   # CP comes from seq-per-rank
-    TOTAL_ITERS=$(python3 sft-preflight.py --data ... --quiet)
-    python3 sft-preflight.py --check          # verify against every cached index
+    python3 backends/megatron-sft/config/preflight.py --data <root>/tokens --seq-len 8192 --gbs 256 --epochs 1
+    python3 backends/megatron-sft/config/preflight.py --data-root <root> --seq-len 16384   # CP comes from seq-per-rank
+    TOTAL_ITERS=$(python3 backends/megatron-sft/config/preflight.py --data ... --quiet)
+    python3 backends/megatron-sft/config/preflight.py --check          # verify against every cached index
 """
 
 import argparse

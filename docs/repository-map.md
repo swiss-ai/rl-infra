@@ -108,7 +108,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `debug/score-text.yaml` | check | Teacher-forced log-probabilities of plain text (not a training task) |
 | `sft/minichonk-v02mix.yaml`, `minichonk-v02mix-v03hp.yaml` | run | General SFT of MiniChonk on the chonk-v0.2-minichonk mix; `-v03hp`: the chonk-sft-v0.3 hyperparameters, 4,440 steps (the MiniChonk SFT checkpoint of the RL recipes) |
 | `sft/megachonk-v1-16k.yaml` | run | The MegaChonk SFT v1 run: one epoch of the chonk-sft-v0.3 mix at 16K (capstor copy), 1,890 steps on 64 nodes |
-| `sft/mixes/chonk-v0.2-minichonk.yaml` | setup | Data-mix specification of MiniChonk's mix, built by `backends/megatron-sft/mix.sh` |
+| `sft/mixes/chonk-v0.2-minichonk.yaml` | setup | Data-mix specification of MiniChonk's mix, built by `backends/megatron-sft/setup/mix.sh` |
 
 ## `recipes/` (how to train: model and algorithm)
 
@@ -129,12 +129,12 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | File | Role | Purpose |
 |---|---|---|
 | `README.md` | doc | How the backend runs, recipe and task keys, data, sites, debug runs |
-| `launch.sh` | run | Task and recipe keys to environment variables (layout, learning rates, data, base checkpoint, trainer commit), debug settings, `sbatch train.sbatch` |
-| `train.sbatch` | run | The job: Raphael Kreft's Apertus 2 SFT launcher with the model taken out (MD/Muon, schedule, SFT packing and loss mask, resume, auto-requeue) and the checks on layout and base checkpoint |
-| `setup.sh` | run | Blobless clones of the trainer (Megatron-LM-MoE at the backend's or the recipe's commit) and the tokenizer |
-| `preflight.py` | check | Iteration total of a data folder without a job (`TOTAL_ITERS` for auto-requeue) |
+| `launch.sh` | run | Task and recipe keys to environment variables (layout, learning rates, data, base checkpoint, trainer commit), debug settings, `sbatch job/train.sbatch` |
+| `job/train.sbatch` | run | The job: Raphael Kreft's Apertus 2 SFT launcher with the model taken out (MD/Muon, schedule, SFT packing and loss mask, resume, auto-requeue) and the checks on layout and base checkpoint |
+| `setup/setup.sh` | run | Blobless clones of the trainer (Megatron-LM-MoE at the backend's or the recipe's commit) and the tokenizer |
+| `config/preflight.py` | check | Iteration total of a data folder without a job (`TOTAL_ITERS` for auto-requeue) |
 | `env/stack.env`, `env/edf.toml` | run | The stack: commits, clone paths, image, outputs; the container |
-| `mix.sh`, `mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job |
+| `setup/mix.sh`, `setup/mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job |
 
 ## `backends/nemo-rl/` (launching NeMo-RL)
 

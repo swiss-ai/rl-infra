@@ -11,18 +11,27 @@ bash run.sh experts/stem/sft/minichonk.yaml             # full run (W&B)
 RUN=<name> bash run.sh experts/stem/sft/minichonk.yaml  # the same name again resumes from its checkpoint
 ```
 
-The job (`train.sbatch`) is Raphael Kreft's Apertus 2 SFT launcher (swiss-ai/pretrain, `apertus-2/sft/sft-kda-*.sh`
-on branch `ap2-sft`, 042eb97) with the model taken out: training, optimizer (MD/Muon), learning-rate schedule
-(3 % warm-up, cosine), SFT arguments (BFD packing, per-token loss, loss mask `auto`), resume and auto-requeue are
-his. `preflight.py` is his `sft-preflight.py` (iteration total of a data folder without a job, for
-`AUTO_REQUEUE=1 TOTAL_ITERS=<N>`).
+The job (`job/train.sbatch`) is Raphael Kreft's Apertus 2 SFT launcher (swiss-ai/pretrain,
+`apertus-2/sft/sft-kda-*.sh` on branch `ap2-sft`, 042eb97) with the model taken out: training, optimizer (MD/Muon),
+learning-rate schedule (3 % warm-up, cosine), SFT arguments (BFD packing, per-token loss, loss mask `auto`), resume and
+auto-requeue are his. `config/preflight.py` is his `sft-preflight.py`.
+
+The folders by when they run, as in `backends/nemo-rl/`:
+
+| Path | Runs | Contents |
+|---|---|---|
+| `launch.sh` | every launch, last | Recipe and task keys to the job's environment (layout, learning rates, data, base checkpoint, trainer commit), debug settings, `sbatch job/train.sbatch` |
+| `env/` | read by every script | `stack.env` (trainer and tokenizer commits: Megatron-LM-MoE 8983149, `Apertus_2_instruct` b801ff1; the PyTorch 25.12 EDF, FLA 0.5.2 and its KDA gate kernel; `SFT_OUT`), `edf.toml` (the container) |
+| `setup/` | every launch, login node; `mix.sh` by hand | `setup.sh` (blobless clones of the trainer and the tokenizer at those commits); `mix.sh` with `mix.py` (an SFT data mix from a specification in `shared/sft/mixes/`, built in a one-node job) |
+| `config/` | by hand | `preflight.py` (iteration total of a data folder without a job, for `AUTO_REQUEUE=1 TOTAL_ITERS=<N>`) |
+| `job/` | inside the job | `train.sbatch` (the SFT job: checks of layout and base checkpoint, Megatron arguments, resume, auto-requeue) |
+
+A run also reads two files outside this folder:
 
 | File | What it holds |
 |---|---|
 | `recipes/sft/<model>.yaml` | base checkpoint, the architecture flags (`model_args`, the checkpoint's own), parallelism, batch, sequence length, learning rates, KDA kernel switches (`kda_env`) |
 | `experts/<expert>/sft/<task>.yaml` | `recipe:`, the data folder (`data.root`, `data.glob`, `data.loss_mask`), `wandb_project`; any recipe key it repeats wins |
-| `env/stack.env` | trainer and tokenizer commits (Megatron-LM-MoE 8983149, `Apertus_2_instruct` b801ff1), the PyTorch 25.12 EDF, FLA 0.5.2 and its KDA gate kernel, `SFT_OUT` |
-| `setup.sh` | blobless clones of the trainer and the tokenizer at those commits (run at every launch) |
 
 Settings can be replaced for one launch from the environment: `BASE_CKPT_DIR`, `BASE_CKPT_ITER`, `NODES`, `JOB_TIME`,
 `SEQ_LEN`, `MBS`, `GBS`, `TP`, `PP`, `EP`, `CP`, `EPOCHS`, `LR`, `MLR`, `GAINS_LR`, `MIN_LR`, `ROUTER_LR`,

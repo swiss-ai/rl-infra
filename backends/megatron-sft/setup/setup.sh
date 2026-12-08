@@ -3,8 +3,8 @@
 # (apertus-omni-tokenizer at TOKENIZER_COMMIT), each a blobless clone at one commit. Run by launch.sh; safe to rerun.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "${HERE}/../.." && pwd)"
-BACKEND_DIR="${HERE}"
+BACKEND_DIR="$(cd "${HERE}/.." && pwd)"
+ROOT="$(cd "${BACKEND_DIR}/../.." && pwd)"
 source "${ROOT}/sites/load.sh" && rl_infra_load
 
 clone_at() {  # <url> <dir> <commit>
