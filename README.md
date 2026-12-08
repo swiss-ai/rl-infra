@@ -259,3 +259,19 @@ the job. A new cluster needs a `sites/<name>.env` and, if it cannot be told from
 filesystems, `SITE=<name>`.
 
 Instruction following uses `experts/instruction-following/`. See its README for the curriculum and cluster preparation.
+
+## Supervised fine-tuning
+
+SFT runs go through the same `run.sh`; the recipe's `backend:` picks the trainer. `megatron-sft` is the Apertus SFT
+trainer of the chonk-sft runs (Megatron-LM-MoE `--ap-sft`) for Apertus 2 models, on rendered conversations
+(`data.root`, `backends/megatron-sft/README.md`). `nemo-rl-sft` is NeMo-RL's SFT (`examples/run_sft.py`) for HF
+checkpoints, on a JSONL file of conversations (`sft_data`, `backends/nemo-rl/sft/launch.sh`). Both follow the
+chonk-sft schedule (one epoch, 3 % warm-up, cosine decay to a tenth). Example:
+`DEBUG=1 SFT_DATA=<file.jsonl> bash run.sh experts/stem/sft/apertus15-8b.yaml`.
+
+| SFT recipe | Model |
+|---|---|
+| `recipes/sft/apertus15-8b.yaml` | Apertus 1.5 8B base, v1.5 thinking format, AdamW 6e-5, 16,384 tokens, 2 nodes (`nemo-rl-sft`) |
+| `recipes/sft/minichonk.yaml` | MiniChonk, the 5B KDA MoE (MegaChonk architecture ablation, iteration 41,093), MD/Muon, 16,384 tokens, 4 nodes (`megatron-sft`) |
+| `recipes/sft/chonk.yaml` | Chonk (about 120B), long-context base iteration 3,576, MD/Muon, 8,192 tokens, PP4 x EP16 on 16 nodes (`megatron-sft`) |
+| `recipes/sft/megachonk.yaml` | MegaChonk (594B), pretraining iteration 96,000, MD/Muon, 16,384 tokens, TP2 PP16 EP16 CP2 on 64 nodes; the trainer commit of the MegaChonk SFT v1 run (`megatron_commit`, `megatron-sft`) |

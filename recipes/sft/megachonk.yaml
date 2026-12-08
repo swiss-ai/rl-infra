@@ -1,0 +1,96 @@
+# MegaChonk (Apertus 2 KDA MoE, 594B: 61 layers, hidden 8192, 256 experts top-8 with latent size 4096, 2 shared experts,
+# first 3 layers dense; KDA:softmax 3:1, last layer global, NoPE, per-channel A_log, embedding norm), the pretraining
+# checkpoint at iteration 96,000 (the pretraining team's folder on capstor; newer iterations land there), fine-tuned
+# with the Apertus SFT trainer. Flags, learning rates and layout are those of the MegaChonk SFT v1 run (64 nodes,
+# 2026-11-22/23; swiss-ai/Megatron-LM-MoE examples/megachonk_sft, PR #131): TP2 with sequence parallelism, PP16 with 2
+# virtual stages, EP16, CP2 (KCP) at 16,384 tokens, DP4; marin_exact routing without a quantile-balancing EMA (0.0, the
+# trainer's default in that run); DeepEP flex dispatch; full recompute (selective ran out of memory on the middle
+# stages). The v1 run (45 GB of GPU memory at most, about 51 s per step of 512 x 16,384 tokens) started from an
+# HF-to-Megatron import of the same iteration, with BF16 grouped experts. This recipe loads the native checkpoint, which
+# stores the routed experts in the pretraining's expert-offloading layout (weight1/weight2, in-place FP8 weights) and
+# does not load without the pretraining's expert offloading: the recipe trains with it (the flags of the chonk-sft
+# launcher, without its FP8 dispatch). The model weights are those of the import (the MD/Muon gains are optimizer
+# state). The trainer is that run's commit (main 3a68f6307 with
+# --embedding-norm, merged with feat/sft_trainer_ap2 8983149), not the backend's default.
+backend: megatron-sft
+megatron_commit: c12e7de5a0643d9af19b7796c0410b85ca360bbb
+base_checkpoint: /capstor/store/cscs/swissai/infra01/apertus_2/megachonk
+base_iteration: 96000
+nodes: 64
+job_time: "12:00:00"
+seq_len: 16384
+mbs: 1
+gbs: 512
+parallel: {tp: 2, pp: 16, ep: 16, cp: 2, cp_impl: kcp}
+epochs: 1
+lr:
+  lr: 6.16e-4
+  matrix: 3.08e-4
+  gains: 6.16e-4
+  min: 6.16e-5
+  warmup_fraction: 0.03
+qb_ema: 0.0
+save_interval: 220
+kda_env: KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1
+model_args:
+  - --num-layers 61
+  - --hidden-size 8192
+  - --ffn-hidden-size 14336
+  - --num-attention-heads 64
+  - --group-query-attention
+  - --num-query-groups 16
+  - --position-embedding-type rope
+  - --rotary-base 10000
+  - --make-vocab-size-divisible-by 128
+  - --normalization RMSNorm
+  - --qk-layernorm
+  - --untie-embeddings-and-output-weights
+  - --attention-backend auto
+  - --scale-embeddings-by-sqrt-hidden
+  - --residual-output-scaling
+  - --experimental-attention-variant kda
+  - --linear-attention-safe-output-gate
+  - --attention-output-gate
+  - "--linear-attention-freq ([1,1,1,0]*15+[0])"
+  - --no-rope-freq 1
+  - --linear-conv-kernel-dim 4
+  - --linear-key-head-dim 128
+  - --linear-value-head-dim 128
+  - --linear-num-key-heads 64
+  - --linear-num-value-heads 64
+  - --sssglu
+  - --sandwich-norm
+  - --embedding-norm
+  - --enable-experimental
+  - --init-method-std 0.0110485
+  - --num-experts 256
+  - --moe-router-topk 8
+  - --moe-ffn-hidden-size 3072
+  - --moe-shared-expert-intermediate-size 6144
+  - --moe-latent-size 4096
+  - "--moe-layer-freq ([0]*3+[1]*58)"
+  - --expert-tensor-parallel-size 1
+  - "--pipeline-model-parallel-layout Et|(tt|)*15,t|(tt|)*14,tL"
+  - --moe-router-score-function sigmoid
+  - --moe-router-topk-scaling-factor 2.5
+  - --moe-router-dtype fp32
+  - --moe-router-load-balancing-type quantile_balancing
+  - --moe-router-quantile-balancing-method marin_exact
+  - --moe-router-quantile-balancing-marin-num-bins 10000
+  - --moe-router-quantile-balancing-marin-exact-store cuda
+  - --moe-aux-loss-coeff 1e-3
+  - --moe-grouped-gemm
+  - --moe-permute-fusion
+  - --moe-token-dispatcher-type flex
+  - --moe-flex-dispatcher-backend deepep
+  - --moe-use-offloading-experts
+  - --moe-offloading-num-chunks 8
+  - --moe-offloading-num-stages 2
+  - --moe-use-inplace-fp8-param
+  - --moe-use-extra-fp8-param-storage
+  - --moe-offloading-mode coarse-grained
+  - --moe-offload-activations moe_input moe_fc1_output
+  - --moe-per-layer-logging
+  - --recompute-granularity full
+  - --recompute-method uniform
+  - --recompute-num-layers 1

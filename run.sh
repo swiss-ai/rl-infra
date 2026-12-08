@@ -22,6 +22,8 @@
 # experts/main.yaml, an expert's base.yaml or a dev file (a later file wins, as for any key) and are rl-infra's own:
 # NeMo-RL does not know them, so run.sh turns them into NeMo-RL settings and leaves them out of the job's copies.
 # Defaults: size, job_time and context in experts/main.yaml; recipe (and pydeps, script) in the expert's base.yaml.
+# A recipe with `backend: megatron-sft` or `backend: nemo-rl-sft` is supervised fine-tuning: run.sh hands the task to that
+# backend's SFT launcher (backends/megatron-sft/launch.sh, backends/nemo-rl/sft/launch.sh).
 #   recipe:    model and algorithm, a file under recipes/ (path relative to this repository)
 #   context:   longest prompt + answer in tokens (up to 131072); with the recipe's context_parallel block it sets
 #              CP (context / tokens_per_gpu, rounded up to a power of 2), packing (= context), KCP above CP 4
@@ -77,6 +79,15 @@ export CONFIG_SKIP_MISSING_NEMO_RL=1
 config_resolve "${TASK}" "${TMP}/task.yaml"
 task_key() { local v; v="$(yq r "${TMP}/task.yaml" "$1")"; [[ "${v}" == null ]] && v=""; echo "${v}"; }
 TASK_RECIPE="$(task_key recipe)"
+# A supervised fine-tuning recipe goes to its launcher: `backend: megatron-sft` (Apertus SFT trainer, Apertus 2 models)
+# to backends/megatron-sft/launch.sh, `backend: nemo-rl-sft` (NeMo-RL run_sft.py, HF models) to backends/nemo-rl/sft/launch.sh.
+SFT_RECIPE="${RECIPE:-${TASK_RECIPE}}"; [[ -z "${SFT_RECIPE}" || "${SFT_RECIPE}" == /* ]] || SFT_RECIPE="${ROOT}/${SFT_RECIPE}"
+if [[ -n "${SFT_RECIPE}" && -f "${SFT_RECIPE}" ]]; then
+    case "$(yq r "${SFT_RECIPE}" backend)" in
+        megatron-sft) exec bash "${ROOT}/backends/megatron-sft/launch.sh" "${TASK}" "$@" ;;
+        nemo-rl-sft)  exec bash "${ROOT}/backends/nemo-rl/sft/launch.sh" "${TASK}" "$@" ;;
+    esac
+fi
 if [[ -n "${TASK_RECIPE}" ]]; then
     printf 'defaults:\n  - %s\n  - %s\n' "${MAIN}" "${TASK}" > "${TMP}/with-main.yaml"
     config_resolve "${TMP}/with-main.yaml" "${TMP}/task.yaml"
