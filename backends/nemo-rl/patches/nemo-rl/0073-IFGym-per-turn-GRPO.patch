@@ -1,15 +1,26 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: IFGym <ifgym@localhost>
-Subject: [PATCH] IFGym: per-turn token advantages for Gym rollouts
+From c0b9d613dc6346a325c72020a67ab977211c25a7 Mon Sep 17 00:00:00 2001
+From: emma_anastassova <emma.anastassova@epfl.ch>
+Date: Tue, 8 Dec 2026 17:57:26 +0100
+Subject: [PATCH 73/74] IFGym: per-turn token advantages for Gym rollouts
 
 Match IFGym per-turn GRPO while preserving NeMo-RL prompt groups and loss masks.
 Reject incompatible scalar filters and reward transformations.
-
 ---
+ nemo_rl/algorithms/advantage_estimator.py     |   2 +-
+ nemo_rl/algorithms/grpo.py                    |  15 +-
+ nemo_rl/algorithms/ifgym_grpo_adapter.py      | 148 ++++++++++++++++++
+ nemo_rl/algorithms/ifgym_per_turn_grpo.py     |  98 ++++++++++++
+ .../algorithms/test_ifgym_grpo_adapter.py     | 115 ++++++++++++++
+ 5 files changed, 376 insertions(+), 2 deletions(-)
+ create mode 100644 nemo_rl/algorithms/ifgym_grpo_adapter.py
+ create mode 100644 nemo_rl/algorithms/ifgym_per_turn_grpo.py
+ create mode 100644 tests/unit/algorithms/test_ifgym_grpo_adapter.py
+
 diff --git a/nemo_rl/algorithms/advantage_estimator.py b/nemo_rl/algorithms/advantage_estimator.py
+index 49e124d..b26b3fb 100644
 --- a/nemo_rl/algorithms/advantage_estimator.py
 +++ b/nemo_rl/algorithms/advantage_estimator.py
-@@ -52,7 +52,7 @@
+@@ -52,7 +52,7 @@ from nemo_rl.algorithms.utils import (
  class AdvEstimatorConfig(BaseModel, extra="allow"):
      """Configuration for advantage estimator (GRPO, GDPO, OPD, or Reinforce++)."""
  
@@ -19,9 +30,10 @@ diff --git a/nemo_rl/algorithms/advantage_estimator.py b/nemo_rl/algorithms/adva
      normalize_rewards: bool = True
      use_leave_one_out_baseline: bool = True
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index fadc119..0b2b86a 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -2631,7 +2631,20 @@
+@@ -2702,7 +2702,20 @@ def _create_advantage_estimator(master_config: MasterConfig):
      adv_estimator_config = grpo_config.adv_estimator
  
      adv_estimator_name = adv_estimator_config.name
@@ -45,6 +57,7 @@ diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
      elif adv_estimator_name == "grpo":
 diff --git a/nemo_rl/algorithms/ifgym_grpo_adapter.py b/nemo_rl/algorithms/ifgym_grpo_adapter.py
 new file mode 100644
+index 0000000..eec96a7
 --- /dev/null
 +++ b/nemo_rl/algorithms/ifgym_grpo_adapter.py
 @@ -0,0 +1,148 @@
@@ -198,6 +211,7 @@ new file mode 100644
 +        )
 diff --git a/nemo_rl/algorithms/ifgym_per_turn_grpo.py b/nemo_rl/algorithms/ifgym_per_turn_grpo.py
 new file mode 100644
+index 0000000..83bde94
 --- /dev/null
 +++ b/nemo_rl/algorithms/ifgym_per_turn_grpo.py
 @@ -0,0 +1,98 @@
@@ -301,6 +315,7 @@ new file mode 100644
 +    return advantages
 diff --git a/tests/unit/algorithms/test_ifgym_grpo_adapter.py b/tests/unit/algorithms/test_ifgym_grpo_adapter.py
 new file mode 100644
+index 0000000..3c37ef0
 --- /dev/null
 +++ b/tests/unit/algorithms/test_ifgym_grpo_adapter.py
 @@ -0,0 +1,115 @@
@@ -419,5 +434,3 @@ new file mode 100644
 +    cfg.data_plane = {"enabled": True}
 +    with pytest.raises(ValueError, match="data_plane"):
 +        validate_ifgym_config(cfg, is_nemo_gym=True, reward_penalty_flags=("test",))
--- 
-2.43.0

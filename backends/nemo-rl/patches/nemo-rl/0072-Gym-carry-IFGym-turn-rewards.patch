@@ -1,34 +1,23 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: IFGym <ifgym@localhost>
-Subject: [PATCH] Gym: carry IFGym per-turn rewards into rollout batches
+From a8321ca9a760dca48a490cb83c89e74857b5db87 Mon Sep 17 00:00:00 2001
+From: emma_anastassova <emma.anastassova@epfl.ch>
+Date: Tue, 8 Dec 2026 17:57:26 +0100
+Subject: [PATCH 72/74] Gym: carry IFGym per-turn rewards into rollout batches
 
 Preserve the per-turn reward vector alongside the message log while retaining
 the trajectory scalar for metrics and ordinary GRPO. Reject groups where some
 rows provide turn rewards and others do not; do not add a field for ordinary
 Gym groups. Per-turn advantage calculation validates each vector separately.
 ---
-diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
---- a/nemo_rl/experience/rollouts.py
-+++ b/nemo_rl/experience/rollouts.py
-@@ -3286,6 +3286,16 @@
-             ),
-         }
-     )
-+    # Keep the raw IFGym reward vectors row-aligned with message_log. The
-+    # trajectory scalar remains in total_reward for logging and scalar GRPO.
-+    # Non-IFGym groups retain their original columns. A partial group must
-+    # fail rather than silently training on the scalar trajectory reward.
-+    from nemo_rl.experience.ifgym_turn_rewards import extract_ifgym_turn_rewards
-+
-+    ifgym_turn_rewards = extract_ifgym_turn_rewards(results)
-+    if ifgym_turn_rewards is not None:
-+        final_batch["ifgym_turn_rewards"] = ifgym_turn_rewards
-+
-     # Carry the raw env/agent flag downstream; the advantage stage composes it
-     # into sample_mask. env.should_mask_flagged_samples=false skips this.
-     if mask_env_flagged_samples:
+ nemo_rl/experience/ifgym_turn_rewards.py      | 21 ++++++++++
+ nemo_rl/experience/rollouts.py                | 10 +++++
+ .../experience/test_ifgym_turn_rewards.py     | 38 +++++++++++++++++++
+ 3 files changed, 69 insertions(+)
+ create mode 100644 nemo_rl/experience/ifgym_turn_rewards.py
+ create mode 100644 tests/unit/experience/test_ifgym_turn_rewards.py
+
 diff --git a/nemo_rl/experience/ifgym_turn_rewards.py b/nemo_rl/experience/ifgym_turn_rewards.py
 new file mode 100644
+index 0000000..9a7f41a
 --- /dev/null
 +++ b/nemo_rl/experience/ifgym_turn_rewards.py
 @@ -0,0 +1,21 @@
@@ -53,8 +42,30 @@ new file mode 100644
 +    if any(item is None for item in rewards):
 +        raise ValueError("Mixed Gym rollout group: some rows lack per-turn rewards")
 +    return rewards
+diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
+index 0f2ad7f..6ad378c 100644
+--- a/nemo_rl/experience/rollouts.py
++++ b/nemo_rl/experience/rollouts.py
+@@ -3308,6 +3308,16 @@ def _postprocess_single_nemo_gym_group(
+             ),
+         }
+     )
++    # Keep the raw IFGym reward vectors row-aligned with message_log. The
++    # trajectory scalar remains in total_reward for logging and scalar GRPO.
++    # Non-IFGym groups retain their original columns. A partial group must
++    # fail rather than silently training on the scalar trajectory reward.
++    from nemo_rl.experience.ifgym_turn_rewards import extract_ifgym_turn_rewards
++
++    ifgym_turn_rewards = extract_ifgym_turn_rewards(results)
++    if ifgym_turn_rewards is not None:
++        final_batch["ifgym_turn_rewards"] = ifgym_turn_rewards
++
+     # Carry the raw env/agent flag downstream; the advantage stage composes it
+     # into sample_mask. env.should_mask_flagged_samples=false skips this.
+     if mask_env_flagged_samples:
 diff --git a/tests/unit/experience/test_ifgym_turn_rewards.py b/tests/unit/experience/test_ifgym_turn_rewards.py
 new file mode 100644
+index 0000000..96a414d
 --- /dev/null
 +++ b/tests/unit/experience/test_ifgym_turn_rewards.py
 @@ -0,0 +1,38 @@
@@ -96,5 +107,3 @@ new file mode 100644
 +        {"full_result": {"reward": 0.2, "info": {"turn_rewards": "bad"}}},
 +    ]
 +    assert extract_ifgym_turn_rewards(results) == [[], "bad"]
--- 
-2.39.5

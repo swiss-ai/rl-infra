@@ -1,3 +1,19 @@
+From 5d560c330621d6274dd6275e9b1a04d52570e3a5 Mon Sep 17 00:00:00 2001
+From: emma_anastassova <emma.anastassova@epfl.ch>
+Date: Tue, 8 Dec 2026 17:57:26 +0100
+Subject: [PATCH 17/18] Gym: bound judge HTTP attempts
+
+Allow judge retry limits so unavailable servers cannot hold rollout workers
+indefinitely. Unset limits preserve existing behavior, including for other gyms.
+
+---
+ nemo_gym/openai_utils.py                 | 11 +++++--
+ nemo_gym/server_utils.py                 | 36 ++++++++++++++++++----
+ responses_api_models/openai_model/app.py |  5 ++++
+ tests/unit_tests/test_openai_utils.py    | 16 ++++++++++
+ tests/unit_tests/test_server_utils.py    | 38 ++++++++++++++++++++++++
+ 5 files changed, 99 insertions(+), 7 deletions(-)
+
 diff --git a/nemo_gym/openai_utils.py b/nemo_gym/openai_utils.py
 index 07341b7..751b8f3 100644
 --- a/nemo_gym/openai_utils.py
