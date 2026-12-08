@@ -223,6 +223,21 @@ def default_output_root() -> Path:
     return Path(f"/iopsstor/scratch/cscs/{os.environ['USER']}/ifgym/runs")
 
 
+def checkpoint_root(args, run_dir: Path, site: str, saved_plan: dict | None = None) -> Path:
+    if saved_plan is not None:
+        saved_root = saved_plan.get("checkpoint_root")
+        return Path(saved_root) if saved_root else Path(saved_plan.get("run_dir", str(run_dir))) / "checkpoints"
+    if site == "hangang":
+        return run_dir / "checkpoints"
+    explicit = getattr(args, "checkpoint_root", None)
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    base = os.environ.get("NEMO_RL_CHECKPOINT_ROOT") or (
+        f"/capstor/scratch/cscs/{os.environ.get('USER', getpass.getuser())}/ifgym/checkpoints"
+    )
+    return Path(base).expanduser().resolve() / args.run_id
+
+
 def staged_apertus_path() -> Path:
     scratch = _scratch_root()
     configured = (os.environ.get("IFGYM_APERTUS_MODEL_DIR")
@@ -455,7 +470,7 @@ def validate_recovery_resume(saved: dict, requested: dict) -> None:
     requested["runtime_bindings"] = dict(saved_bindings)
 
 
-def make_plan(args, counts: dict, limits: dict) -> dict:
+def make_plan(args, counts: dict, limits: dict, saved_plan: dict | None = None) -> dict:
     recipe = MODELS[args.model]
     import yaml
     scratch = _scratch_root()
@@ -519,6 +534,8 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
         if config_value(recipe_data, *path) != "NemoGymDataset":
             raise ValueError(f"{'/'.join(path)} must be NemoGymDataset in the selected IFGym YAML")
     run_dir = args.output_root.resolve() / args.run_id
+    checkpoints_root = checkpoint_root(args, run_dir, site, saved_plan)
+    saved_phases = {phase["name"]: phase for phase in (saved_plan or {}).get("phases", [])}
     blockers = []
     packing_budgets = None
     packing = config_value(recipe_data, "policy", "sequence_packing")
@@ -556,7 +573,7 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
         dropped_rows = n - trained_rows
         if not steps:
             blockers.append(f"{phase}: {n} training rows are fewer than one full batch of {batch}.")
-        checkpoint_dir = run_dir / "checkpoints" / phase
+        checkpoint_dir = Path(saved_phases.get(phase, {}).get("checkpoint_dir") or checkpoints_root / phase)
         checkpoints = [p for p in checkpoint_dir.glob("step_*") if p.name[5:].isdigit()]
         current_checkpoint = max(checkpoints, key=lambda p: int(p.name[5:]), default=None)
         phases.append({"name": phase, "rows": n, "trained_rows": trained_rows,
@@ -569,7 +586,7 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
                        "checkpoint_dir": str(checkpoint_dir),
                        "current_checkpoint": str(current_checkpoint) if current_checkpoint else None,
                        "initial_resume_source": ("base model" if phase_index == 0 else
-                                                 str(run_dir / "checkpoints" / phase_order[phase_index - 1] / "step_<final>")),
+                                                 str(Path(phases[-1]["checkpoint_dir"]) / "step_<final>")),
                        "resume": "latest full-state checkpoint in phase; otherwise previous phase final checkpoint"})
         cumulative += steps
     requested_seconds = getattr(args, "requested_job_seconds", None)
@@ -655,7 +672,8 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
                            "test_rows": sum(p["test_rows"] for p in phases),
                            "train": str(run_dir / "datasets/curriculum/train.jsonl"),
                            "validation": str(run_dir / "datasets/curriculum/validation.jsonl"),
-                           "checkpoint_dir": str(run_dir / "checkpoints" / ("final" if final_only else "curriculum")),
+                           "checkpoint_dir": str(((saved_plan or {}).get("execution_phase") or {}).get("checkpoint_dir")
+                                                 or checkpoints_root / ("final" if final_only else "curriculum")),
                            "initial_resume_source": "base model"}
     return {"version": 3, "site": site, "model": args.model, "mode": args.mode, "dataset": args.dataset,
             "model_path": str(model_path),
@@ -671,6 +689,7 @@ def make_plan(args, counts: dict, limits: dict) -> dict:
             "script": str(HERE / "training.py"),
             "dataset_root": str(args.dataset_root.resolve()), "inventory": counts,
             "run_id": args.run_id, "run_dir": str(run_dir), "recipe": str(HERE / recipe),
+            "checkpoint_root": str(checkpoints_root),
             "archive_root": archive_root,
             "transfer_script": str(TRANSFER / ("transfer-kisti.sh" if site == "hangang" else "transfer.sh")),
             "nodes": nodes, "gpus_per_node": gpus_per_node, "partition": args.partition, "account": args.account,
@@ -823,6 +842,8 @@ def main() -> None:
     parser.add_argument("--validation-file", type=Path,
                         help="Use this isolated JSONL file for validation in every training phase")
     parser.add_argument("--output-root", type=Path)
+    parser.add_argument("--checkpoint-root", type=Path,
+                        help="Clariden checkpoint directory for this run; saved resume paths take precedence")
     parser.add_argument("--run-id", required=True, help="Unique, stable ID; reuse with --resume after a failed segment")
     parser.add_argument("--site", choices=("alps", "cscs", "hangang"), default=_site())
     parser.add_argument("--partition", help="Slurm partition; defaults to the selected site profile")
@@ -873,9 +894,11 @@ def main() -> None:
     data_root = (scratch / "datasets/ifgym" if hangang else
                  Path(os.environ.get("IFGYM_DATA_ROOT", str(STORE_DATASETS))))
     args.dataset_root = args.dataset_root or data_root / "outputs" / ("rl-debug" if args.dataset == "debug" else "rl-v1")
-    for path in (args.output_root, args.dataset_root):
+    for path in (args.output_root, args.dataset_root, args.checkpoint_root):
+        if path is None:
+            continue
         if not re.fullmatch(r"[A-Za-z0-9_./-]+", str(path.resolve())):
-            parser.error("dataset/output paths must use letters, digits, underscores, dots, slashes or hyphens")
+            parser.error("dataset/output/checkpoint paths must use letters, digits, underscores, dots, slashes or hyphens")
     if args.dataset_root.resolve() in (args.output_root.resolve() / args.run_id).parents:
         parser.error("run outputs must be outside the raw generated dataset root")
     saved_resume_plan = None
@@ -892,7 +915,7 @@ def main() -> None:
                 "shared_dataset_cache", saved_resume_plan.get("dataset_cache") is not None))
     limits = query_limits(args.partition, 1, account=args.account, cached=args.cached_limits, site=args.site, qos=args.qos)
     counts = planning_inventory(args.dataset_root, shared_dataset_cache=args.shared_dataset_cache)
-    plan = make_plan(args, counts, limits)
+    plan = make_plan(args, counts, limits, saved_plan=saved_resume_plan)
     if saved_resume_plan is not None:
         plan["archive_root"] = saved_resume_plan.get("archive_root", plan["archive_root"])
         validate_recovery_resume(saved_resume_plan, plan)

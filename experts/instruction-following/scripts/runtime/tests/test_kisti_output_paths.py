@@ -131,6 +131,17 @@ class KistiOutputPathTests(unittest.TestCase):
         self.assertIn("checkpointing.checkpoint_dir=${CHECKPOINT_DIR}", launch)
         self.assertIn('echo "Checkpoint directory: ${CHECKPOINT_DIR}"', launch)
 
+    def test_checkpoint_root_and_explicit_dir_leave_rollouts_on_iopsstor(self):
+        launch = LAUNCH_SH.read_text()
+        checkpoint = re.search(r"(?ms)^nemo_rl_checkpoint_dir\(\) \{.*?^\}", launch).group(0)
+        rollout = re.search(r"(?ms)^nemo_rl_rollout_args\(\) \{.*?^\}", launch).group(0)
+        shell = checkpoint + '\n' + rollout + '\nRUN=first; OUT=/iopsstor/runs; NEMO_RL_CHECKPOINT_ROOT=/capstor/scratch/checkpoints; NEMO_RL_ROLLOUT_ROOT=/iopsstor/rollouts\nnemo_rl_checkpoint_dir; nemo_rl_rollout_args; echo\nRUN=second; nemo_rl_checkpoint_dir; nemo_rl_rollout_args; echo\nNEMO_RL_CHECKPOINT_DIR=/existing/saved/phase; nemo_rl_checkpoint_dir\n'
+        result = subprocess.run(['bash', '-c', shell], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.splitlines(), [
+            '/capstor/scratch/checkpoints/first', 'env.rollout_dir=/iopsstor/rollouts/first',
+            '/capstor/scratch/checkpoints/second', 'env.rollout_dir=/iopsstor/rollouts/second',
+            '/existing/saved/phase'])
+
 
 if __name__ == "__main__":
     unittest.main()

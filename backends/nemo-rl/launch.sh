@@ -38,7 +38,13 @@ JOB_TIME="${JOB_TIME:-02:00:00}"
 RESERVATION="${USE_RESERVATION:-}"
 
 nemo_rl_checkpoint_dir() {
-    printf '%s\n' "${NEMO_RL_CHECKPOINT_DIR:-${OUT}/results/${RUN}}"
+    printf '%s\n' "${NEMO_RL_CHECKPOINT_DIR:-${NEMO_RL_CHECKPOINT_ROOT:-${OUT}/results}/${RUN}}"
+}
+
+nemo_rl_rollout_args() {
+    if [[ -n "${NEMO_RL_ROLLOUT_ROOT:-}" ]]; then
+        printf 'env.rollout_dir=%s/%s' "${NEMO_RL_ROLLOUT_ROOT}" "${RUN}"
+    fi
 }
 
 # The driver runs inside the container (cwd /opt/nemo-rl), so the config must be an
@@ -143,11 +149,12 @@ if [[ -n "${NLTK_DATA:-}" ]]; then
     NLTK_PATH="${NLTK_DATA:-${HOME}/nltk_data}"
     printf -v NLTK_ENV 'NLTK_DATA=%q' "${NLTK_PATH}"
 fi
+ROLLOUT_ARGS="$(nemo_rl_rollout_args)"
 COMMAND="cd /opt/nemo-rl && ${NLTK_ENV} RAY_DEDUP_LOGS=${RAY_DEDUP_LOGS:-0} DRIVER_RETRIES=${DRIVER_RETRIES:-2} bash ${BACKEND_DIR}/job/driver_retry.sh \
 ${DRIVER_PYTHON:-/opt/nemo_rl_venv/bin/python} ${SCRIPT} --config ${CONFIG} \
 cluster.num_nodes=${NODES} cluster.gpus_per_node=${GPUS_PER_NODE} \
 checkpointing.checkpoint_dir=${CHECKPOINT_DIR} \
-logger.log_dir=${OUT}/logs/${RUN} ${WANDB_ARGS} $*"
+logger.log_dir=${OUT}/logs/${RUN} ${WANDB_ARGS} ${ROLLOUT_ARGS} $*"
 
 echo "Checkpoint directory: ${CHECKPOINT_DIR}"
 

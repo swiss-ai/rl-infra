@@ -1,6 +1,13 @@
 # IF-Gym launch defaults, sourced by sites/load.sh for this expert before stack.env.
 : "${IFGYM_ROOT:=$(cd "${EXPERT_DIR}/../../.." && pwd)}"
-: "${RL_DATA_DIR:=${STORE:-/capstor/store/cscs/swissai/infra01}/users/${USER}/datasets}"
+if [[ "${SITE:-}" == alps || "${SITE:-}" == cscs ]]; then
+    : "${RL_DATA_DIR:=${SCRATCH}/datasets}"
+    : "${NEMO_RL_CHECKPOINT_ROOT:=/capstor/scratch/cscs/${USER}/ifgym/checkpoints}"
+    : "${NEMO_RL_ROLLOUT_ROOT:=${OUT:-${SCRATCH}/nemo-rl}/rollouts}"
+    export NEMO_RL_CHECKPOINT_ROOT NEMO_RL_ROLLOUT_ROOT
+else
+    : "${RL_DATA_DIR:=${STORE:-/capstor/store/cscs/swissai/infra01}/users/${USER}/datasets}"
+fi
 : "${CONTAINER_SPEC:=${EXPERT_DIR}/scripts/configs/edf.toml.template}"
 : "${NLTK_DATA:=${HOME}/nltk_data}"
 export IFGYM_ROOT RL_DATA_DIR CONTAINER_SPEC NLTK_DATA

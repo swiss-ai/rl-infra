@@ -15,3 +15,9 @@ class RolloutCheckTests(unittest.TestCase):
         row['response']['output'].pop()
         with self.assertRaisesRegex(ValueError, 'misaligned'):
             inspect_rollout(row, {'episode': 2})
+
+    def test_reasoning_and_final_share_a_turn_and_reasoning_only_still_counts(self):
+        row = {'info': {'sample_id': 'episode', 'turn_rewards': [1, 0], 'turn_details': [{}, {}]},
+               'response': {'output': [{'type': 'reasoning'}, {'role': 'assistant'},
+                                       {'role': 'user'}, {'type': 'reasoning'}]}}
+        self.assertEqual(inspect_rollout(row, {'episode': 2})['turns'], 2)

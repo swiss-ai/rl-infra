@@ -1,5 +1,7 @@
 """CPU-only curriculum planning and checkpoint handoff checks."""
 import argparse
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+import workflow
 from workflow import (PHASES, SOURCE_PHASES, atomic_json, default_output_root, make_plan,
                       require_inactive_jobs, require_scratch_run, staged_apertus_path,
                       validate_resume_order)
@@ -22,7 +25,8 @@ def fixture_plan(root, model="apertus8b", mode="full", dataset=None, validation_
     args = argparse.Namespace(model=model, mode=mode, dataset=dataset or mode, output_root=Path(root),
                               run_id="fixture", dataset_root=Path(root) / "raw", validation_file=validation_file, account="infra01",
                               partition="debug" if mode == "debug" else "preemptable",
-                              site="alps", ordered_curriculum=False)
+                              site="alps", ordered_curriculum=False,
+                              checkpoint_root=Path(root) / "fixture/checkpoints")
     counts = {phase: {split: {"rows": n} for split, n in zip(("train", "val", "test"),
               (160, 20, 20) if args.dataset == "debug" else (32000, 4000, 4000))} for phase in SOURCE_PHASES}
     limits = {"max_nodes": 4 if mode == "debug" else None,
@@ -47,6 +51,98 @@ class InterleavedStreamsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least one"):
                 merge_interleaved_jsonl([], output)
             self.assertEqual(output.read_text().splitlines(), ["a1", "b1", "c1", "a2", "c2", "c3"])
+
+
+class CheckpointStorageTests(unittest.TestCase):
+    def plan(self, root, *, site="alps", explicit=None, saved=None):
+        args = argparse.Namespace(
+            model="apertus8b", mode="full", dataset="full", output_root=Path(root) / "runs",
+            run_id="fixture", dataset_root=Path(root) / "raw", validation_file=None,
+            account="infra01", partition="preemptable", site=site, ordered_curriculum=True,
+            checkpoint_root=explicit,
+        )
+        counts = {phase: {split: {"rows": rows} for split, rows in
+                         zip(("train", "val", "test"), (160, 20, 20))} for phase in SOURCE_PHASES}
+        limits = {"max_nodes": None, "job_seconds": 86400, "source": "fixture"}
+        return make_plan(args, counts, limits, saved_plan=saved)
+
+    def test_new_clariden_plan_keeps_all_checkpoint_paths_on_capstor_scratch(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"USER": "tester", "NEMO_RL_CHECKPOINT_ROOT": ""}), \
+                patch("workflow.Path.glob", return_value=[]):
+            plan = self.plan(directory)
+        root = Path("/capstor/scratch/cscs/tester/ifgym/checkpoints/fixture")
+        self.assertEqual(plan["checkpoint_root"], str(root))
+        self.assertEqual([phase["checkpoint_dir"] for phase in plan["phases"]],
+                         [str(root / "single"), str(root / "multi")])
+        self.assertEqual(plan["phases"][1]["initial_resume_source"], str(root / "single/step_<final>"))
+        self.assertEqual(plan["execution_phase"]["checkpoint_dir"], str(root / "curriculum"))
+        self.assertTrue(plan["run_dir"].startswith(directory))
+
+    def test_clariden_base_override_and_explicit_per_run_directory(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"NEMO_RL_CHECKPOINT_ROOT": str(Path(directory) / "base")}):
+            plan = self.plan(directory)
+            explicit = Path(directory) / "chosen-run-directory"
+            explicit_plan = self.plan(directory, explicit=explicit)
+        self.assertEqual(plan["checkpoint_root"], str(Path(directory) / "base/fixture"))
+        self.assertEqual(explicit_plan["checkpoint_root"], str(explicit))
+        self.assertEqual(explicit_plan["execution_phase"]["checkpoint_dir"], str(explicit / "curriculum"))
+
+    def test_hangang_keeps_checkpoints_under_run_outputs(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"NEMO_RL_CHECKPOINT_ROOT": "/ignored/new-clariden-base"}):
+            plan = self.plan(directory, site="hangang")
+        root = Path(plan["run_dir"]) / "checkpoints"
+        self.assertEqual(plan["checkpoint_root"], str(root))
+        self.assertEqual(plan["execution_phase"]["checkpoint_dir"], str(root / "curriculum"))
+
+    def test_legacy_saved_plan_retains_historical_root_and_saved_phase_directories(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"NEMO_RL_CHECKPOINT_ROOT": str(Path(directory) / "new-base")}):
+            run_dir = Path(directory) / "runs/fixture"
+            saved = {"run_dir": str(run_dir), "phases": []}
+            plan = self.plan(directory, explicit=Path(directory) / "ignored", saved=saved)
+            self.assertEqual(plan["checkpoint_root"], str(run_dir / "checkpoints"))
+            self.assertEqual(plan["phases"][0]["checkpoint_dir"], str(run_dir / "checkpoints/single"))
+            saved["phases"] = [{"name": "single", "checkpoint_dir": str(Path(directory) / "old-single")}]
+            saved["execution_phase"] = {"checkpoint_dir": str(Path(directory) / "old-execution")}
+            plan = self.plan(directory, saved=saved)
+            self.assertEqual(plan["phases"][0]["checkpoint_dir"], saved["phases"][0]["checkpoint_dir"])
+            self.assertEqual(plan["phases"][1]["initial_resume_source"],
+                             str(Path(saved["phases"][0]["checkpoint_dir"]) / "step_<final>"))
+            self.assertEqual(plan["execution_phase"]["checkpoint_dir"],
+                             saved["execution_phase"]["checkpoint_dir"])
+
+    def test_saved_root_and_existing_checkpoint_win_over_new_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = self.plan(directory, explicit=Path(directory) / "original")
+            checkpoint = Path(saved["phases"][0]["checkpoint_dir"]) / "step_7"
+            checkpoint.mkdir(parents=True)
+            with patch.dict(os.environ, {"NEMO_RL_CHECKPOINT_ROOT": str(Path(directory) / "new-base")}):
+                plan = self.plan(directory, explicit=Path(directory) / "ignored", saved=saved)
+            self.assertEqual(plan["checkpoint_root"], saved["checkpoint_root"])
+            self.assertEqual(plan["phases"][0]["current_checkpoint"], str(checkpoint))
+            self.assertEqual(plan["execution_phase"], saved["execution_phase"])
+            self.assertEqual([phase["minimum_steps"] for phase in plan["phases"]],
+                             [phase["minimum_steps"] for phase in saved["phases"]])
+
+    def test_resume_cli_preserves_saved_checkpoint_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = self.plan(directory, explicit=Path(directory) / "original")
+            atomic_json(Path(saved["run_dir"]) / "plan.json", saved)
+            argv = ["workflow.py", "--model", "apertus8b", "--mode", "full", "--run-id", "fixture",
+                    "--output-root", str(Path(directory) / "runs"), "--dataset-root", str(Path(directory) / "raw"),
+                    "--site", "alps", "--resume", "--dry-run", "--cached-limits"]
+            output = io.StringIO()
+            with patch.object(sys, "argv", argv), \
+                    patch.dict(os.environ, {"NEMO_RL_CHECKPOINT_ROOT": str(Path(directory) / "new-base")}), \
+                    patch("workflow.query_limits", return_value=saved["limits"]), \
+                    patch("workflow.planning_inventory", return_value=saved["inventory"]), redirect_stdout(output):
+                workflow.main()
+            plan = json.loads(output.getvalue())
+            self.assertEqual(plan["checkpoint_root"], saved["checkpoint_root"])
+            self.assertEqual(plan["execution_phase"]["checkpoint_dir"], saved["execution_phase"]["checkpoint_dir"])
 
 
 class WorkflowTests(unittest.TestCase):
