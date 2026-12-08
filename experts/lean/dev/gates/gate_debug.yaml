@@ -1,26 +1,35 @@
 # Step-0 DEBUG=1 Verification Gates (#1, #2, #3, #4) for Lean Expert v3 (DESIGN_v3.md §10).
 #
-# Runs 64 train_mixed.v436 prompts x 8 rollouts/step for 4 async steps on 12 nodes (lite: 8+4)
-# with val_at_start=true on minif2f-corrected-x2.v436.jsonl, GATE_AUDIT=1, and per-sequence
-# Gate #3 diagnostics dumped to ${logger.log_dir}/gate3_diag/.
+# Runs full production 512 train_mixed.v436 prompts x 8 rollouts/step (4,096 rollouts/step)
+# for 3 async steps on 12 nodes (lite: 8+4) with val_at_start=true on minif2f-corrected-x2.v436.jsonl,
+# GATE_AUDIT=1, and per-sequence Gate #3 diagnostics dumped to ${logger.log_dir}/gate3_diag/.
 #
-# Launch (CLI overrides bypass run.sh's DEBUG=1 default of 3 steps / val_at_start=false / 2h):
-#   DEBUG=1 JOB_TIME=03:00:00 GATE_AUDIT=1 bash experts/lean/scripts/kimina/run_native_v436.sh \
-#       experts/lean/dev/gates/gate_debug.yaml grpo.max_num_steps=4 grpo.val_at_start=true
+# lr_warmup_iters is set to 0 here (base.yaml keeps 8 for production) because Megatron's
+# OptimizerParamScheduler initializes at num_steps=0 before scheduler.step(): lr_warmup_iters=1
+# would make step 1 a zero-LR no-op, whereas 0 puts step 1 at full 1.0e-5 so steps 2-3 stress
+# async KDA / in-flight weight updates (age=1..2) at real production step size while still
+# verifying lr_decay_iters=200 does not clamp to max_num_steps=3.
+#
+# Launch (grpo.val_at_start=true overrides run.sh's DEBUG=1 default of val_at_start=false):
+#   DEBUG=1 PARTITION=highprio SBATCH_EXTRA="--qos=highprio2" JOB_TIME=04:00:00 GATE_AUDIT=1 \
+#       bash experts/lean/scripts/kimina/run_native_v436.sh \
+#       experts/lean/dev/gates/gate_debug.yaml grpo.val_at_start=true
 defaults: ../../base.yaml
-job_time: "03:00:00"
+job_time: "04:00:00"
 
 grpo:
-  num_prompts_per_step: 64
+  num_prompts_per_step: 512
   num_generations_per_prompt: 8
-  max_num_steps: 4
+  max_num_steps: 3
   val_at_start: true
   val_at_end: false
   val_period: 100
 
 policy:
-  train_global_batch_size: 512
+  train_global_batch_size: 4096
   megatron_cfg:
+    scheduler:
+      lr_warmup_iters: 0
     env_vars:
       GATE_AUDIT: "1"
       NRL_GATE3_DIAG_DIR: ${logger.log_dir}/gate3_diag

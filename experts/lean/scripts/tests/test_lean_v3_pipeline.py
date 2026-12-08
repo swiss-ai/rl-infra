@@ -790,6 +790,15 @@ def test_yaml_configs_match_design_v3():
     assert base["env"]["lean_kimina"]["doom_loop_unverified_weight"] == pytest.approx(0.25)
     assert base["env"]["lean_kimina"]["doom_loop_verified_weight"] == pytest.approx(0.10)
 
+    gate = loaded["gate_debug.yaml"]
+    assert gate["job_time"] == "04:00:00"
+    assert gate["grpo"]["num_prompts_per_step"] == 512
+    assert gate["grpo"]["num_generations_per_prompt"] == 8
+    assert gate["grpo"]["max_num_steps"] == 3
+    assert gate["grpo"]["val_at_start"] is True
+    assert gate["policy"]["train_global_batch_size"] == 4096
+    assert gate["policy"]["megatron_cfg"]["scheduler"]["lr_warmup_iters"] == 0
+
 
 def test_gate3_analyzer_script(tmp_path: Path, capsys):
     analyzer_path = REPO_ROOT / "experts" / "lean" / "scripts" / "gates" / "analyze_gate3.py"
@@ -805,7 +814,18 @@ def test_gate3_analyzer_script(tmp_path: Path, capsys):
 
     old_argv = sys.argv
     try:
-        sys.argv = ["analyze_gate3.py", str(tmp_path)]
+        sys.argv = [
+            "analyze_gate3.py",
+            str(tmp_path),
+            "--t-gen",
+            "2400",
+            "--t-train",
+            "900",
+            "--t-refit",
+            "45",
+            "--t-val",
+            "700",
+        ]
         mod.main()
     finally:
         sys.argv = old_argv
@@ -813,3 +833,14 @@ def test_gate3_analyzer_script(tmp_path: Path, capsys):
     out = capsys.readouterr().out
     assert "Loaded 3 sequence diagnostics from 1 ranks" in out
     assert "<8K" in out and "8K-16K" in out and "16K-32K" in out and "ALL" in out
+    assert "CHEAP saves node-hours" in out
+
+    # Unit-verify node-tier break-even math: gen-bound -> cheap saves node-hours; train-bound -> lite wins.
+    gen_bound = mod.compare_node_tiers(t_gen_lite=2400.0, t_train_lite=900.0, t_refit=45.0, t_val_lite=700.0)
+    assert gen_bound["cheap_saves_node_hours"] is True
+    assert gen_bound["speedup"] > 1.8
+    assert gen_bound["queue_wait_break_even_hours"] > 20.0
+
+    train_bound = mod.compare_node_tiers(t_gen_lite=900.0, t_train_lite=1200.0, t_refit=45.0, t_val_lite=0.0)
+    assert train_bound["cheap_saves_node_hours"] is False
+    assert train_bound["speedup"] == pytest.approx(1.0, abs=0.02)
