@@ -41,7 +41,7 @@ export SCRATCH RL_INFRA_DIR="${ROOT}"
 if [[ " ${RUNS} " == *" w "* ]]; then export HARBOR_ROOT="${HARBOR_ROOT:-${SCRATCH}/osb/swe_lego_v05}"; fi
 # runs OV / PV / HV / CV / CX read the verified tasks (run-agent-v.sh); check one on its own (RUNS=ov, pv, hv, cv, cx)
 AV_RUNS=0
-if [[ " ${RUNS} " == *" ov "* || " ${RUNS} " == *" pv "* || " ${RUNS} " == *" hv "* || " ${RUNS} " == *" cv "* || " ${RUNS} " == *" cx "* ]]; then
+if [[ " ${RUNS} " == *" ov "* || " ${RUNS} " == *" pv "* || " ${RUNS} " == *" hv "* || " ${RUNS} " == *" cv "* || " ${RUNS} " == *" cx "* || " ${RUNS} " == *" oh "* ]]; then
     AV_RUNS=1
     agent_v_defaults || exit 1    # HARBOR_ROOT ($SCRATCH/osb/harbor_verified), CTX, STEPS, PROMPTS, ... (exported)
     long_ctx_summary
@@ -74,7 +74,7 @@ if [[ " ${RUNS} " == *" b "* || " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "*
 fi
 for run in ${RUNS}; do
     case "${run}" in
-        ov|pv|hv|cv|cx) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
+        ov|pv|hv|cv|cx|oh) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
             check_gym_agents "$(agent_v_agent "${run}")"; total=$((total + $?))
             if [[ "${run}" == hv ]]; then
                 # the bundle run-agent-v.sh builds with fetch-hermes.sh (a WARN: the launcher builds it before setup)
@@ -142,7 +142,7 @@ else
         # OV: the recipe's own node count (20 at 24k) and run-agent-v.sh's overrides before the user's
         RUN_ARGS=()
         nodes="${NODES}"
-        if [[ "${run}" == ov || "${run}" == pv || "${run}" == hv || "${run}" == cv || "${run}" == cx ]]; then
+        if [[ "${run}" == ov || "${run}" == pv || "${run}" == hv || "${run}" == cv || "${run}" == cx || "${run}" == oh ]]; then
             nodes="$(awk '/^cluster:/{c=1; next} c && /^[^ ]/{c=0} c && $1 == "num_nodes:" {print $2}' "${AGENT_V_RECIPE}")"
             agent_v_args "${AGENT_V_TRAIN}" "${RL_REGISTRY_CRED_FILE}" "${AGENT_V_JOBS}" || { total=$((total + 1)); continue; }
             RUN_ARGS=("${AGENT_V_ARGS[@]}")

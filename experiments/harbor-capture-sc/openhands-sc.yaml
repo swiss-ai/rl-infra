@@ -1,0 +1,53 @@
+# Task overlay: OpenHands (All-Hands-AI/OpenHands SDK, MIT; the openhands-sdk 1.66.0 bundle
+# fetch-openhands.sh builds) instead of Terminus-2, inside the task sandbox (run-agent-v.sh
+# AGENT=openhands, always together with tunnel-sc.yaml). OpenHands calls the model through the
+# per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model (Gym patches 0016+0017),
+# like codex-sc.yaml.
+#
+# Gym patch 0059 (OpenhandsNemoGym, custom_agents/openhands_nemo_gym.py):
+#   - install: Breithorn mounts no OpenHands; fetch-openhands.sh builds the pinned SDK bundle
+#     (python-build-standalone 3.12.16, uv cross-install of openhands-sdk 1.66.0) into
+#     OPENHANDS_DIR on the login node and the adapter uploads it into every sandbox (the layout
+#     harbor_agent_kwargs.openhands_archive_dir expects); sandboxes need no internet.
+#   - credential: the host LLM_API_KEY check is bypassed in OpenhandsNemoGym (our endpoint
+#     needs no credential; the Gym 0053 precedent).
+#   - capture: raw tool_calls preserved, malformed echoes handled (the
+#     _openhands_malformed_tool_call sentinel, Gym 0061), context overflow propagated
+#     (the propagate_context_overflow_errors knob, the one documented 2026-12-06 but not set
+#     on the other harnesses).
+#
+# Gym patch 0060 (openai_utils): an optional name on ChatCompletion tool messages is allowed
+#   and excluded (their 2050f1c, applies cleanly to our generation).
+# Gym patch 0061 (token_id_capture): the OpenHands malformed-tool-call sentinel recognized
+#   (mapped to _UNPARSEABLE_ARGUMENTS in fingerprint.py).
+#
+# Env (run-agent-v.sh exports them when set):
+#   OPENHANDS_VERSION      default 1.66.0; another version needs a new bundle pin
+#   OPENHANDS_DIR          default $SCRATCH/openhands (run-agent-v.sh runs fetch-openhands.sh into it)
+#   OPENHANDS_TIMEOUT_SEC  default 1740 (run-oh.yaml): OpenHands is ended with exit 124 before
+#                          Harbor's agent timeout
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_name: null
+          harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.openhands_nemo_gym:OpenhandsNemoGym"
+          # the tunnel's sandbox end (tunnel-sc.yaml pod_port); harbor_agent appends /ng-rollout/<id>/...
+          harbor_model_base_url: http://127.0.0.1:8000
+          harbor_agent_kwargs:
+            version: ${oc.env:OPENHANDS_VERSION,1.66.0}
+            openhands_install: upload
+            openhands_archive_dir: ${oc.env:OPENHANDS_DIR,${oc.env:SCRATCH}/openhands}
+            openhands_timeout_sec: ${oc.decode:${oc.env:OPENHANDS_TIMEOUT_SEC,1740}}
+            model_info:
+              max_input_tokens: ${policy.max_total_sequence_length}
+              max_output_tokens: ${policy.generation.max_new_tokens}
+            openhands_config: {}
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          sampling_overrides:
+            temperature: ${policy.generation.temperature}
+            top_p: ${policy.generation.top_p}
+            max_tokens: ${policy.generation.max_new_tokens}

@@ -1,0 +1,16 @@
+# Run OH (run-agent-v.sh AGENT=openhands): OpenHands on the verified tasks. Merged last, after
+# ../harbor-capture-sc/openhands-sc.yaml and run-agent-v.yaml; the counterpart of run-cx.yaml.
+# - Working directory: unset, the task image's WORKDIR (OpenHands's cwd is in its system prompt).
+# - Time: Harbor's agent cap is 1800 s; OpenHands is ended at 1740 s so its exit status and
+#   logs are recorded and the verifier runs. OPENHANDS_TIMEOUT_SEC overrides; at long context
+#   (CTX > 24576) run-agent-v.sh sets it to AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
+# - Install (openhands-sc.yaml): the bundle fetch-openhands.sh builds into OPENHANDS_DIR,
+#   uploaded into every sandbox.
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_kwargs:
+            openhands_workdir: null
+            openhands_timeout_sec: ${oc.decode:${oc.env:OPENHANDS_TIMEOUT_SEC,1740}}

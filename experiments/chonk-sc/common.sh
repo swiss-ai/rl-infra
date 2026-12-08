@@ -212,7 +212,8 @@ agent_v_tag() {
         hermes) echo hv ;;
         copilot) echo cv ;;
         codex) echo cx ;;
-        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV), hermes (run HV), copilot (run CV) or codex (run CX), not '$1'" >&2; return 1 ;;
+        openhands) echo oh ;;
+        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV), hermes (run HV), copilot (run CV), codex (run CX) or openhands (run OH), not '$1'" >&2; return 1 ;;
     esac
 }
 
@@ -224,6 +225,7 @@ agent_v_agent() {
         hv) echo hermes ;;
         cv) echo copilot ;;
         cx) echo codex ;;
+        oh) echo openhands ;;
         *) echo "agent_v_agent: no in-pod agent run '$1'" >&2; return 1 ;;
     esac
 }
@@ -259,9 +261,9 @@ agent_v_defaults() {
     # run-pv.yaml)
     if [[ -n "${AGENT_CAP}" ]]; then
         : "${OPENCODE_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${PI_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
-        : "${HERMES_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${COPILOT_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
+        : "${HERMES_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${COPILOT_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${OPENHANDS_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
         : "${CODEX_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
-        export OPENCODE_TIMEOUT_SEC PI_TIMEOUT_SEC HERMES_TIMEOUT_SEC COPILOT_TIMEOUT_SEC CODEX_TIMEOUT_SEC
+        export OPENCODE_TIMEOUT_SEC PI_TIMEOUT_SEC HERMES_TIMEOUT_SEC COPILOT_TIMEOUT_SEC OPENHANDS_TIMEOUT_SEC CODEX_TIMEOUT_SEC
     fi
     export CTX STEPS PROMPTS SANDBOXES GATEWAY_PROXY MODEL_CALLS HARBOR_ROOT AGENT_V_RECIPE AGENT_V_DP
 }
@@ -284,7 +286,9 @@ agent_v_overlays() {
                     "${HERE}/run-agent-v.yaml" "${HERE}/run-cv.yaml" ;;
         codex) printf '%s\n' "${CAPTURE_SC}/codex-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
                    "${HERE}/run-agent-v.yaml" "${HERE}/run-cx.yaml" ;;
-        *) echo "agent_v_overlays: AGENT must be opencode, pi, hermes, copilot or codex, not $1" >&2; return 1 ;;
+        openhands) printf '%s\n' "${CAPTURE_SC}/openhands-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
+                    "${HERE}/run-agent-v.yaml" "${HERE}/run-oh.yaml" ;;
+        *) echo "agent_v_overlays: AGENT must be opencode, pi, hermes, copilot, codex or openhands, not $1" >&2; return 1 ;;
     esac
 }
 
@@ -350,12 +354,12 @@ compose_cfg() {
            printf '  - %s\n' "$(realpath "${HERE}/run-s-swe-lego.yaml")" >> "$2" ;;
         # OV / PV / HV / CV / CX: run-agent-v.sh AGENT=opencode / pi / hermes / copilot / codex
         # (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs agent_v_defaults first (the recipe follows CTX)
-        ov|pv|hv|cv|cx) local o agent
+        ov|pv|hv|cv|cx|oh) local o agent
            agent="$(agent_v_agent "$1")" || return 1
            verified_task_copy "${2%.yaml}-task.yaml" || return 1
            printf 'defaults:\n  - %s\n  - %s\n' "${AGENT_V_RECIPE}" "$(realpath "${2%.yaml}-task.yaml")" > "$2"
            while read -r o; do printf '  - %s\n' "$(realpath "${o}")" >> "$2"; done < <(agent_v_overlays "${agent}") ;;
-        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv, hv, cv or cx" >&2; return 1 ;;
+        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv, hv, cv, cx or oh" >&2; return 1 ;;
     esac
 }
 

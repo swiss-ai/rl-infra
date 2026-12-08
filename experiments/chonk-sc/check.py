@@ -299,7 +299,7 @@ def expect(name, got, want):
 print("  --- plan")
 # runs OV / PV / HV / CV / CX (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
 # (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
-AV = EXPECT in ("ov", "pv", "hv", "cv", "cx")
+AV = EXPECT in ("ov", "pv", "hv", "cv", "cx", "oh")
 ENV = os.environ
 if AV:
     av_ctx, av_steps, av_prompts = int(ENV["CTX"]), int(ENV["STEPS"]), int(ENV["PROMPTS"])
@@ -491,6 +491,20 @@ else:
             # Gym 0057 (opt-in): Codex CLI always sends Responses-only request fields
             expect("vllm_model ignore_unsupported_responses_fields (Gym 0057, Codex request fields)",
                    vm.get("ignore_unsupported_responses_fields"), True)
+
+        if EXPECT == "oh":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenhandsNemoGym")
+            expect("OpenHands version (Gym 0059: bundle checked against 1.66.0)", kw.get("version"), "1.66.0")
+            expect("OpenHands install / bundle dir (Gym 0059: uploaded, fetch-openhands.sh)",
+                   (kw.get("openhands_install"), kw.get("openhands_archive_dir")),
+                   ("upload", ENV.get("OPENHANDS_DIR") or f"{ENV.get('SCRATCH')}/openhands"))
+            expect("openhands_workdir unset (the task's WORKDIR, run-oh.yaml)", kw.get("openhands_workdir"), None)
+            expect("OpenHands timeout (OPENHANDS_TIMEOUT_SEC, default agent cap - 60)", kw.get("openhands_timeout_sec"),
+                   int(ENV.get("OPENHANDS_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("openhands_timeout_sec") < av_cap else fail)(
+                f"OpenHands timeout {kw.get('openhands_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi / hermes / copilot / codex kwargs",
+                   sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_", "copilot_", "codex_"))), [])
         expect("sampling_overrides = train profile",
                dict(vm.get("sampling_overrides") or {}),
                {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})
@@ -565,6 +579,7 @@ else:
         f"harbor concurrency {conc} >= max_inflight_prompts x generations {a.max_inflight_prompts * gens}")
     print(f"  harbor: max_turns {hcfg['harbor_agent_kwargs']['max_turns']}, agent/verifier max timeout "
           f"{hcfg['harbor_agent_max_timeout']}/{hcfg['harbor_verifier_max_timeout']}, jobs {hcfg['harbor_jobs_dir']}")
+
 
 if failures:
     print(f"  => {len(failures)} failure(s)")

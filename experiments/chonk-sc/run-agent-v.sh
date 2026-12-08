@@ -180,6 +180,12 @@ case "${AGENT}" in
         export CODEX_DIR="${CODEX_DIR:-${SCRATCH}/codex}"
         bash "${APERTUS2_DIR}/fetch-codex.sh" || { echo "ERROR: fetch-codex.sh failed" >&2; exit 1; }
         AGENT_IN_POD="${CODEX_DIR}/${CODEX_VERSION:-0.174.0}/codex-x86_64-unknown-linux-musl.tar.gz (uploaded)" ;;
+    openhands) # OpenHands (All-Hands-AI/OpenHands SDK, MIT): the pinned SDK bundle is built here (login node,
+        # internet; idempotent, the pinned python-build-standalone + uv cross-install) and the adapter
+        # uploads it into each pod (openhands-sc.yaml openhands_archive_dir); sandboxes need no internet
+        export OPENHANDS_DIR="${OPENHANDS_DIR:-${SCRATCH}/openhands}"
+        bash "${APERTUS2_DIR}/fetch-openhands.sh" || { echo "ERROR: fetch-openhands.sh failed" >&2; exit 1; }
+        AGENT_IN_POD="${OPENHANDS_DIR}/${OPENHANDS_VERSION:-1.66.0}/openhands-sdk-1.66.0-linux-x64.tar.gz (uploaded)" ;;
     *) AGENT_IN_POD="/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode (mounted)" ;;
 esac
 echo "== chisel client on the node: ${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64; in the pods (mounted):" \
@@ -200,6 +206,7 @@ AGENT_END="${OPENCODE_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != pi ]] || AGENT_END="${PI_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != hermes ]] || AGENT_END="${HERMES_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != copilot ]] || AGENT_END="${COPILOT_TIMEOUT_SEC:-1740}"
+[[ "${AGENT}" != openhands ]] || AGENT_END="${OPENHANDS_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != codex ]] || AGENT_END="${CODEX_TIMEOUT_SEC:-1740}"
 [[ "${LONG_CTX}" != 1 ]] || echo "== long context: SFT ${SFT_CKPT}, thinking ${THINKING}, CP ${CP} KCP ${KCP}, cap ${CAP:-none}," \
      "${MAX_NEW:-6144} tokens per turn, ${MAX_TURNS:-30} turns, agent cap ${AGENT_CAP:-1800} s, ${AGENT} ends at ${AGENT_END} s," \

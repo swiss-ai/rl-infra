@@ -1,0 +1,566 @@
+diff --git a/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
+new file mode 100644
+index 000000000..c3c17b257
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
+@@ -0,0 +1,367 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Harbor's installed OpenHands SDK agent, pointed at a NeMo Gym model server.
++
++Harbor's own OpenHandsSDK agent installs `uv`, Python 3.12, `openhands-sdk`, and `openhands-tools`
++from the internet inside each task container. This subclass uploads a self-contained x86_64 bundle
++(standalone Python 3.12 + `openhands-sdk` + `openhands-tools` coding dependencies, built once on a
++login node by `fetch-openhands.sh`) into each air-gapped sandbox and points LiteLLM at the rollout's
++`api_base` (the per-sandbox chisel tunnel with the token-capture prefix).
++
++Calls use non-streaming OpenAI Chat Completions (`api_mode="chat"`, `stream=False`, `num_retries=0`)
++so they work directly with worker-owned token capture without SSE/Responses-API translation or
++mid-rollout condenser compaction (Harbor's `openhands_sdk_runner.py` creates `Agent` with no
++condenser).
++"""
++
++import copy
++import json
++import re
++import shlex
++from pathlib import Path
++from typing import Any, Mapping
++
++from harbor.agents.installed import openhands_sdk as harbor_openhands_sdk
++from harbor.agents.installed.base import with_prompt_template
++from harbor.agents.installed.openhands_sdk import OpenHandsSDK
++from harbor.environments.base import BaseEnvironment
++from harbor.models.agent.context import AgentContext
++
++from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    ExecInput,
++    check_mounted_binary,
++    drop_shared_kwargs,
++    install_from_template,
++    kwargs_for_harbor_options,
++    run_commands,
++)
++
++
++DEFAULT_VERSION = "1.66.0"
++DEFAULT_ASSET = "openhands-sdk-linux-x86_64.tar.gz"
++INSTALL_METHODS = ("upload", "mounted")
++BUNDLE_INSTALL_TEMPLATE = Path(__file__).parent / "openhands_pod" / "install-openhands-bundle.sh.j2"
++POD_ARCHIVE = "/installed-agent/openhands-sdk.tar.gz"
++DEFAULT_INSTALL_DIR = "/opt/openhands-sdk"
++OPENHANDS_HOME = "/installed-agent/openhands-home"
++REMOTE_RUNNER_PATH = "/installed-agent/run_agent.py"
++REMOTE_INSTRUCTION_PATH = "/installed-agent/instruction.txt"
++LOG_FILE = "/logs/agent/openhands_sdk.txt"
++TIMEOUT_KILL_AFTER_SEC = 10
++DEFAULT_REQUEST_TIMEOUT_SEC = 1800
++
++_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
++
++# Under gVisor, nproc/sched_getaffinity reports the host CPU count (e.g. 256 CPUs). Restricting CPU
++# affinity to 2 virtual CPUs (when taskset is present) caps runtime thread pools while gVisor still
++# schedules guest threads across host CPUs.
++CPU_AFFINITY_PREFIX = "(command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 $$ >/dev/null 2>&1 || true); "
++
++# Injected into the uploaded runner so ActionEvent.tool_call preserves the exact raw tool_call
++# emitted by the LLM (name + arguments) while still executing the normalized action and tool_name.
++# Without this, OpenHands SDK alias normalization (e.g. str_replace -> file_editor, bash -> terminal)
++# rewrites assistant history between turns and breaks NeMo Gym token-capture parent lineage.
++_RAW_TOOL_CALL_HOOK = """
++def _install_raw_tool_call_preservation():
++    from openhands.sdk.agent.agent import Agent as _OHAgent
++    from openhands.sdk.event import ActionEvent as _OHActionEvent
++
++    _orig_get_action_event = _OHAgent._get_action_event
++
++    def _preserving_get_action_event(self, tool_call, *args, **kwargs):
++        raw_tc = tool_call
++        if "on_event" in kwargs and callable(kwargs["on_event"]):
++            orig_cb = kwargs["on_event"]
++
++            def _cb(ev):
++                if isinstance(ev, _OHActionEvent) and ev.action is not None and ev.tool_call_id == raw_tc.id:
++                    ev = ev.model_copy(update={"tool_call": raw_tc})
++                return orig_cb(ev)
++
++            kwargs["on_event"] = _cb
++        elif len(args) >= 3 and callable(args[2]):
++            orig_cb = args[2]
++
++            def _cb(ev):
++                if isinstance(ev, _OHActionEvent) and ev.action is not None and ev.tool_call_id == raw_tc.id:
++                    ev = ev.model_copy(update={"tool_call": raw_tc})
++                return orig_cb(ev)
++
++            args = args[:2] + (_cb,) + args[3:]
++
++        res = _orig_get_action_event(self, tool_call, *args, **kwargs)
++        if isinstance(res, _OHActionEvent) and res.action is not None and res.tool_call_id == raw_tc.id:
++            res = res.model_copy(update={"tool_call": raw_tc})
++        return res
++
++    _OHAgent._get_action_event = _preserving_get_action_event
++
++
++_install_raw_tool_call_preservation()
++"""
++
++# Connection keys owned by Harbor/NeMo Gym; never allow openhands_llm_config overlays to override them.
++_PROTECTED_LLM_KEYS = frozenset(
++    {
++        "model",
++        "api_key",
++        "base_url",
++        "api_base",
++        "model_name",
++        "model_api_key",
++        "model_base_url",
++        "provider_connection_id",
++        "auth_type",
++        "subscription_vendor",
++        "extra_headers",
++        "ollama_base_url",
++    }
++)
++
++
++def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
++    """`base` updated by `overlay`, recursing into dicts; a None value in `overlay` deletes the key."""
++    merged = copy.deepcopy(base)
++    for key, value in overlay.items():
++        if value is None:
++            merged.pop(key, None)
++        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
++            merged[key] = deep_merge(merged[key], value)
++        else:
++            merged[key] = copy.deepcopy(value)
++    return merged
++
++
++class OpenHandsNemoGym(OpenHandsSDK):
++    @classmethod
++    def check_model_credentials(cls, connection, *, kwargs, env, explicit_env=None):
++        # Credentials and api_base are injected per rollout by harbor_agent (api_key defaults to EMPTY).
++        return None
++
++    @classmethod
++    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
++        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
++
++    def __init__(
++        self,
++        *args: Any,
++        api_base: str | None = None,
++        api_key: str = "EMPTY",
++        responses_create_params: dict[str, Any] | None = None,
++        max_turns: int | None = None,
++        model_info: dict[str, Any] | None = None,
++        openhands_llm_config: dict[str, Any] | None = None,
++        openhands_timeout_sec: int | None = None,
++        openhands_install: str = "upload",
++        openhands_asset: str = DEFAULT_ASSET,
++        openhands_archive_dir: str | None = None,
++        openhands_install_dir: str = DEFAULT_INSTALL_DIR,
++        openhands_workdir: str | None = None,
++        **kwargs: Any,
++    ) -> None:
++        super().__init__(*args, **drop_shared_kwargs(kwargs))
++        if not api_base:
++            raise ValueError("OpenHandsNemoGym needs api_base (harbor_agent passes the model server URL)")
++        if openhands_install not in INSTALL_METHODS:
++            raise ValueError(
++                f"openhands_install must be one of {INSTALL_METHODS}, got {openhands_install!r}"
++            )
++        if openhands_timeout_sec is not None and int(openhands_timeout_sec) <= 0:
++            raise ValueError(f"openhands_timeout_sec must be positive, got {openhands_timeout_sec!r}")
++        if self._version is None:
++            self._version = DEFAULT_VERSION
++        if not _VERSION_RE.match(str(self._version)):
++            raise ValueError(f"Invalid openhands version {self._version!r}")
++        if "/" in openhands_asset or not openhands_asset:
++            raise ValueError(f"openhands_asset must be a plain filename, got {openhands_asset!r}")
++        if openhands_install == "upload" and not openhands_archive_dir:
++            raise ValueError("openhands_install 'upload' requires openhands_archive_dir")
++        if not str(openhands_install_dir).startswith("/"):
++            raise ValueError(
++                f"openhands_install_dir must be an absolute path, got {openhands_install_dir!r}"
++            )
++        if openhands_workdir is not None and not str(openhands_workdir).startswith("/"):
++            raise ValueError(f"openhands_workdir must be an absolute path, got {openhands_workdir!r}")
++
++        self._api_base = api_base
++        self._api_key = api_key
++        self._responses_create_params = responses_create_params or {}
++        self._max_turns = max_turns
++        self._model_info = model_info or {}
++        self._llm_config_overlay = openhands_llm_config or {}
++        self._timeout_sec = int(openhands_timeout_sec) if openhands_timeout_sec is not None else None
++        self._install_method = openhands_install
++        self._asset = openhands_asset
++        self._archive_dir = Path(openhands_archive_dir) if openhands_archive_dir else None
++        self._install_dir = openhands_install_dir.rstrip("/")
++        self._workdir = openhands_workdir
++
++    @staticmethod
++    def name() -> str:
++        return "openhands-nemo-gym"
++
++    @property
++    def _python_bin(self) -> str:
++        return f"{self._install_dir}/python/bin/python3"
++
++    @property
++    def _site_packages(self) -> str:
++        return f"{self._install_dir}/site-packages"
++
++    def get_version_command(self) -> str | None:
++        return (
++            f"PYTHONPATH={shlex.quote(self._site_packages)} "
++            f"{shlex.quote(self._python_bin)} -c "
++            "'import openhands.sdk; print(openhands.sdk.__version__)' 2>/dev/null"
++        )
++
++    def _model_id(self) -> str:
++        if not self.model_name:
++            raise ValueError("OpenHandsNemoGym needs a model name")
++        raw = self.model_name
++        if raw.startswith("openai/"):
++            raw = raw[len("openai/") :]
++        return raw
++
++    def _litellm_model(self) -> str:
++        return f"openai/{self._model_id()}"
++
++    def _local_archive(self) -> Path:
++        assert self._archive_dir is not None
++        path = self._archive_dir / str(self._version) / self._asset
++        if not path.is_file():
++            raise FileNotFoundError(
++                f"OpenHands SDK archive {path} not found (expected openhands_archive_dir/<version>/<asset>)"
++            )
++        return path
++
++    def llm_config(self) -> dict[str, Any]:
++        """Build the `LLM_CONFIG` JSON object consumed by Harbor's `openhands_sdk_runner.py`."""
++        cfg: dict[str, Any] = {
++            "api_mode": "chat",
++            "stream": False,
++            # No retries: a retried call would be an extra captured turn under token capture.
++            "num_retries": 0,
++            "caching_prompt": False,
++            "drop_params": True,
++            "native_tool_calling": True,
++            "timeout": self._timeout_sec or DEFAULT_REQUEST_TIMEOUT_SEC,
++        }
++        for key in ("temperature", "top_p", "max_output_tokens"):
++            val = self._responses_create_params.get(key)
++            if val is not None:
++                cfg[key] = val
++        if self._model_info.get("max_input_tokens") is not None:
++            cfg["max_input_tokens"] = int(self._model_info["max_input_tokens"])
++        if "max_output_tokens" not in cfg and self._model_info.get("max_output_tokens") is not None:
++            cfg["max_output_tokens"] = int(self._model_info["max_output_tokens"])
++        if self._llm_config_overlay:
++            cfg = deep_merge(cfg, self._llm_config_overlay)
++        for protected in _PROTECTED_LLM_KEYS:
++            cfg.pop(protected, None)
++        return cfg
++
++    def _runner_script_path(self) -> Path:
++        return Path(harbor_openhands_sdk.__file__).parent / "openhands_sdk_runner.py"
++
++    @staticmethod
++    def _build_runner_script(runner_source: str) -> str:
++        anchor = "if __name__ == \"__main__\":"
++        if anchor in runner_source:
++            return runner_source.replace(anchor, _RAW_TOOL_CALL_HOOK + "\n" + anchor, 1)
++        return runner_source + "\n" + _RAW_TOOL_CALL_HOOK
++
++    def populate_context_post_run(self, context: AgentContext) -> None:
++        # Tokens come from Gym model-server capture, not from ATIF trajectory conversion.
++        pass
++
++    async def install(self, environment: BaseEnvironment) -> None:
++        if self._install_method == "upload":
++            archive = self._local_archive()
++            await environment.upload_file(source_path=archive, target_path=POD_ARCHIVE)
++            await install_from_template(
++                self,
++                environment,
++                BUNDLE_INSTALL_TEMPLATE,
++                variables={
++                    "install_dir": self._install_dir,
++                    "pod_archive": POD_ARCHIVE,
++                    "openhands_home": OPENHANDS_HOME,
++                },
++            )
++        else:
++            await check_mounted_binary(environment, self._python_bin)
++            await environment.exec(
++                command=f"mkdir -p {shlex.quote(OPENHANDS_HOME)} && chmod 1777 {shlex.quote(OPENHANDS_HOME)}",
++                user="root",
++            )
++
++        runner_src = self._runner_script_path()
++        local_runner = self.logs_dir / "run_agent.py"
++        local_runner.write_text(self._build_runner_script(runner_src.read_text()))
++        await environment.upload_file(source_path=local_runner, target_path=REMOTE_RUNNER_PATH)
++        await environment.exec(command=f"chmod 755 {shlex.quote(REMOTE_RUNNER_PATH)}", user="root")
++
++    def _run_env(self) -> dict[str, str]:
++        env: dict[str, str] = {
++            "LLM_MODEL": self._litellm_model(),
++            "LLM_BASE_URL": self._api_base,
++            "LLM_API_KEY": self._api_key,
++            "LLM_CONFIG": json.dumps(self.llm_config()),
++            "AGENT_LOGS_DIR": "/logs/agent",
++            "TRAJECTORY_PATH": f"/logs/agent/{self._TRAJECTORY_FILENAME}",
++            "LOAD_SKILLS": "0",
++            "HOME": OPENHANDS_HOME,
++            "PYTHONPATH": self._site_packages,
++            # Prevent LiteLLM from attempting outbound GitHub fetches in air-gapped sandboxes.
++            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
++            "OPENHANDS_DISABLE_TELEMETRY": "1",
++            "DO_NOT_TRACK": "1",
++            "POSTHOG_DISABLED": "1",
++            "PYTHONDONTWRITEBYTECODE": "1",
++            "PYTHONUNBUFFERED": "1",
++        }
++        if self._max_turns is not None:
++            env["MAX_ITERATIONS"] = str(int(self._max_turns))
++        return env
++
++    def _run_command(self) -> str:
++        py_cmd = (
++            f"{shlex.quote(self._python_bin)} {shlex.quote(REMOTE_RUNNER_PATH)} "
++            f"--instruction-file={shlex.quote(REMOTE_INSTRUCTION_PATH)} "
++            '--logs-dir="$AGENT_LOGS_DIR" '
++            '--trajectory-path="$TRAJECTORY_PATH"'
++        )
++        if self._timeout_sec is not None:
++            py_cmd = (
++                f"if command -v timeout >/dev/null 2>&1; then "
++                f"timeout -k {TIMEOUT_KILL_AFTER_SEC} {self._timeout_sec} {py_cmd}; "
++                f"else {py_cmd}; fi"
++            )
++        cd_prefix = f"cd {shlex.quote(self._workdir)} && " if self._workdir else ""
++        return f"{cd_prefix}{CPU_AFFINITY_PREFIX}{{ {py_cmd}; }} > {shlex.quote(LOG_FILE)} 2>&1"
++
++    @with_prompt_template
++    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
++        instruction_path = self.logs_dir / "instruction.txt"
++        instruction_path.write_text(instruction)
++        await environment.upload_file(source_path=instruction_path, target_path=REMOTE_INSTRUCTION_PATH)
++        await environment.exec(command=f"chmod 644 {shlex.quote(REMOTE_INSTRUCTION_PATH)}", user="root")
++
++        await run_commands(
++            self,
++            environment,
++            [ExecInput(command=self._run_command(), env=self._run_env())],
++        )
+diff --git a/responses_api_agents/harbor_agent/custom_agents/openhands_pod/install-openhands-bundle.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/openhands_pod/install-openhands-bundle.sh.j2
+new file mode 100644
+index 000000000..63ef9ba01
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/openhands_pod/install-openhands-bundle.sh.j2
+@@ -0,0 +1,21 @@
++#!/bin/sh
++set -eu
++INSTALL_DIR="{{ install_dir }}"
++ARCHIVE="{{ pod_archive }}"
++OPENHANDS_HOME="{{ openhands_home }}"
++
++cleanup() { rm -f "$ARCHIVE"; }
++trap cleanup EXIT
++
++if [ ! -f "$ARCHIVE" ]; then
++    echo "OpenHands SDK bundle archive not found at $ARCHIVE" >&2
++    exit 1
++fi
++
++mkdir -p "$INSTALL_DIR" "$OPENHANDS_HOME"
++tar -xzf "$ARCHIVE" -C "$INSTALL_DIR"
++chmod -R a+rX "$INSTALL_DIR"
++chmod 1777 "$OPENHANDS_HOME"
++
++PYTHONPATH="$INSTALL_DIR/site-packages" "$INSTALL_DIR/python/bin/python3" -c \
++    "import openhands.sdk, openhands.tools.terminal, openhands.tools.file_editor, openhands.tools.task_tracker"
+diff --git a/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
+new file mode 100644
+index 000000000..676c9ccf7
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
+@@ -0,0 +1,160 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Unit tests for OpenHandsNemoGym."""
++
++import json
++from pathlib import Path
++from unittest.mock import AsyncMock, MagicMock
++
++import pytest
++
++from responses_api_agents.harbor_agent.custom_agents.openhands_nemo_gym import (
++    DEFAULT_ASSET,
++    DEFAULT_INSTALL_DIR,
++    DEFAULT_VERSION,
++    OPENHANDS_HOME,
++    POD_ARCHIVE,
++    REMOTE_INSTRUCTION_PATH,
++    REMOTE_RUNNER_PATH,
++    OpenHandsNemoGym,
++)
++
++
++def _make_agent(tmp_path: Path, **overrides):
++    archive_dir = tmp_path / "archives"
++    archive = archive_dir / DEFAULT_VERSION / DEFAULT_ASSET
++    archive.parent.mkdir(parents=True, exist_ok=True)
++    archive.write_bytes(b"fake-tarball")
++
++    kwargs = dict(
++        logs_dir=tmp_path / "logs",
++        model_name="swiss-ai-apertus-8b",
++        api_base="http://127.0.0.1:8000/ng-rollout/abc/v1",
++        api_key="EMPTY",
++        responses_create_params={"temperature": 0.7, "top_p": 0.95, "max_output_tokens": 6144},
++        max_turns=30,
++        model_info={"max_input_tokens": 16384, "max_output_tokens": 6144},
++        openhands_install="upload",
++        openhands_archive_dir=str(archive_dir),
++        openhands_timeout_sec=1740,
++    )
++    kwargs.update(overrides)
++    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
++    return OpenHandsNemoGym(**kwargs)
++
++
++def test_preflight_accepts_nemo_gym_kwargs():
++    OpenHandsNemoGym.preflight(
++        kwargs={
++            "api_base": "http://127.0.0.1:8000/v1",
++            "api_key": "EMPTY",
++            "max_turns": 30,
++            "openhands_install": "upload",
++            "openhands_archive_dir": "/tmp/openhands",
++            "openhands_timeout_sec": 1740,
++            "model_info": {"max_input_tokens": 16384},
++            "openhands_llm_config": {"top_k": 40},
++        }
++    )
++
++
++def test_llm_config_and_env(tmp_path: Path):
++    agent = _make_agent(
++        tmp_path,
++        model_name="openai/swiss-ai-apertus-8b",
++        openhands_llm_config={"api_key": "LEAK", "base_url": "http://bad", "drop_params": True},
++    )
++    assert agent.name() == "openhands-nemo-gym"
++    assert agent._litellm_model() == "openai/swiss-ai-apertus-8b"
++
++    cfg = agent.llm_config()
++    assert cfg["api_mode"] == "chat"
++    assert cfg["stream"] is False
++    assert cfg["num_retries"] == 0
++    assert cfg["caching_prompt"] is False
++    assert cfg["native_tool_calling"] is True
++    assert cfg["temperature"] == 0.7
++    assert cfg["top_p"] == 0.95
++    assert cfg["max_output_tokens"] == 6144
++    assert cfg["max_input_tokens"] == 16384
++    assert cfg["timeout"] == 1740
++    assert "api_key" not in cfg
++    assert "base_url" not in cfg
++
++    env = agent._run_env()
++    assert env["LLM_MODEL"] == "openai/swiss-ai-apertus-8b"
++    assert env["LLM_BASE_URL"] == "http://127.0.0.1:8000/ng-rollout/abc/v1"
++    assert env["LLM_API_KEY"] == "EMPTY"
++    assert env["MAX_ITERATIONS"] == "30"
++    assert env["HOME"] == OPENHANDS_HOME
++    assert env["PYTHONPATH"] == f"{DEFAULT_INSTALL_DIR}/site-packages"
++    assert env["LITELLM_LOCAL_MODEL_COST_MAP"] == "True"
++    assert env["LOAD_SKILLS"] == "0"
++    assert json.loads(env["LLM_CONFIG"]) == cfg
++
++
++def test_validation_errors(tmp_path: Path):
++    with pytest.raises(ValueError, match="api_base"):
++        _make_agent(tmp_path, api_base=None)
++    with pytest.raises(ValueError, match="openhands_install"):
++        _make_agent(tmp_path, openhands_install="pip")
++    with pytest.raises(ValueError, match="openhands_archive_dir"):
++        _make_agent(tmp_path, openhands_archive_dir=None)
++    with pytest.raises(ValueError, match="openhands_timeout_sec"):
++        _make_agent(tmp_path, openhands_timeout_sec=0)
++    with pytest.raises(ValueError, match="openhands_workdir"):
++        _make_agent(tmp_path, openhands_workdir="relative/dir")
++
++
++def test_run_command_with_timeout_and_workdir(tmp_path: Path):
++    agent = _make_agent(tmp_path, openhands_workdir="/workspace")
++    cmd = agent._run_command()
++    assert cmd.startswith("cd /workspace && ")
++    assert "timeout -k 10 1740 " in cmd
++    assert f"{DEFAULT_INSTALL_DIR}/python/bin/python3 {REMOTE_RUNNER_PATH}" in cmd
++    assert f"--instruction-file={REMOTE_INSTRUCTION_PATH}" in cmd
++    assert "/logs/agent/openhands_sdk.txt" in cmd
++
++
++@pytest.mark.asyncio
++async def test_install_upload_and_run(tmp_path: Path, monkeypatch):
++    agent = _make_agent(tmp_path)
++    env = MagicMock()
++    env.upload_file = AsyncMock()
++    exec_result = MagicMock(return_code=0, stdout="", stderr="")
++    env.exec = AsyncMock(return_value=exec_result)
++
++    await agent.install(env)
++
++    uploaded_targets = [call.kwargs["target_path"] for call in env.upload_file.call_args_list]
++    assert POD_ARCHIVE in uploaded_targets
++    assert REMOTE_RUNNER_PATH in uploaded_targets
++
++    context = MagicMock()
++    await agent.run("Fix the bug", env, context)
++    assert (tmp_path / "logs" / "instruction.txt").read_text() == "Fix the bug"
++    assert REMOTE_INSTRUCTION_PATH in [
++        call.kwargs["target_path"] for call in env.upload_file.call_args_list
++    ]
++
++
++def test_check_model_credentials_allows_empty_host_env():
++    assert OpenHandsNemoGym.check_model_credentials(None, kwargs={}, env={}) is None
++
++
++def test_populate_context_post_run_is_noop(tmp_path: Path) -> None:
++    from harbor.models.agent.context import AgentContext
++
++    agent = _make_agent(tmp_path)
++    ctx = AgentContext()
++    agent.populate_context_post_run(ctx)
++    assert ctx.is_empty()
++
++
++def test_build_runner_script_injects_raw_tool_call_hook() -> None:
++    src = "def main():\n    pass\n\nif __name__ == \"__main__\":\n    main()\n"
++    patched = OpenHandsNemoGym._build_runner_script(src)
++    hook_idx = patched.index("_install_raw_tool_call_preservation()")
++    main_idx = patched.index("if __name__ == \"__main__\":")
++    assert hook_idx < main_idx
++    compile(patched, "run_agent.py", "exec")

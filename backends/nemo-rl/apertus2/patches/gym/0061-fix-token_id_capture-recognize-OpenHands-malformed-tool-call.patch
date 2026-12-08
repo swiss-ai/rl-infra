@@ -1,0 +1,71 @@
+diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
+index 0bc6a7c93..ffca5aef1 100644
+--- a/nemo_gym/token_id_capture/fingerprint.py
++++ b/nemo_gym/token_id_capture/fingerprint.py
+@@ -291,6 +291,8 @@ def _tool_identity(call_id: str, name: str, arguments: Any) -> tuple[str, str, s
+         repaired = _repaired_tool_name(arguments)
+         if repaired is not None:
+             return call_id, repaired, _UNPARSEABLE_ARGUMENTS
++    if call_id and _is_openhands_malformed_tool_call(arguments):
++        return call_id, name, _UNPARSEABLE_ARGUMENTS
+     if call_id and isinstance(arguments, str) and not _is_json(arguments):
+         return call_id, name, _UNPARSEABLE_ARGUMENTS
+     return call_id, name, canonicalize_tool_arguments(arguments)
+@@ -311,6 +313,20 @@ def _repaired_tool_name(arguments: Any) -> str | None:
+     return tool
+ 
+ 
++def _is_openhands_malformed_tool_call(arguments: Any) -> bool:
++    """Return True when OpenHands SDK replaced unparseable tool arguments with its error sentinel."""
++    if isinstance(arguments, str):
++        try:
++            arguments = json.loads(arguments)
++        except (TypeError, ValueError):
++            return False
++    return (
++        isinstance(arguments, dict)
++        and arguments.get("_openhands_malformed_tool_call") is True
++        and isinstance(arguments.get("error"), str)
++    )
++
++
+ def _is_json(value: str) -> bool:
+     try:
+         json.loads(value)
+diff --git a/tests/unit_tests/test_conversation_fingerprint.py b/tests/unit_tests/test_conversation_fingerprint.py
+index 2d89a2a0a..f029e5c10 100644
+--- a/tests/unit_tests/test_conversation_fingerprint.py
++++ b/tests/unit_tests/test_conversation_fingerprint.py
+@@ -172,3 +172,32 @@ def test_conversation_digest_ignores_instruction_content_but_not_its_position():
+     assert conversation_digest(day1) != conversation_digest([*day1[:2], dict(day1[2], content="done")])
+     # The assistant fingerprint never looked at instruction items.
+     assert assistant_fingerprint(day1) == assistant_fingerprint(day2)
++
++
++def test_openhands_malformed_tool_call_matches_served_unparseable_arguments():
++    served = {
++        "role": "assistant",
++        "content": None,
++        "tool_calls": [
++            {
++                "id": "chatcmpl-tool-b1c7577218717315",
++                "type": "function",
++                "function": {"name": "task_tracker", "arguments": "{\"command\":\"view\"},{\"extra\":1}"},
++            }
++        ],
++    }
++    echoed = {
++        "role": "assistant",
++        "content": None,
++        "tool_calls": [
++            {
++                "id": "chatcmpl-tool-b1c7577218717315",
++                "type": "function",
++                "function": {
++                    "name": "task_tracker",
++                    "arguments": "{\"_openhands_malformed_tool_call\": true, \"error\": \"Extra data\"}",
++                },
++            }
++        ],
++    }
++    assert assistant_fingerprint([served]) == assistant_fingerprint([echoed])
