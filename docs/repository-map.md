@@ -93,6 +93,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 |---|---|---|
 | `README.md` | doc | What each folder holds |
 | `frames/apertus2-system.json`, `-high.json` | run | System frame of the Apertus 2 format: thinking medium, high |
+| `chat-templates/apertus15-thinking.jinja` | run | Apertus 1.5 SFT training format (linearised thinking; one user turn and its answer), the chat template of `recipes/sft/apertus15-8b.yaml` |
 
 | `judges/llm-judge.yaml` | run | The LLM judge grader (`env.llm_judge`: verdict, scoring, frames), taken in by STEM and the judge-based templates |
 | `judges/judge_stats.py` | tool | Judge load summary after a run (from a server's `stats_path` file) |
@@ -117,7 +118,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `chonk-sftv02.yaml` | run | The active recipe, one file on NeMo-RL's defaults: Chonk SFT v0.2; Megatron trainer (TP1 PP2 EP16, Adam lr 2e-6 constant, optimizer on CPU); vLLM FP8 (EP4 per node); async GRPO (512 x 16, one optimizer step, staleness 4, TIS 2.0) |
 | `megachonk.yaml` | template | MegaChonk pretraining checkpoint: TP4 PP8 EP16, vLLM TP4 EP32 replicas of 8 nodes, 4,096 tokens per GPU; no expert yet |
 | `sft/minichonk.yaml`, `sft/chonk.yaml`, `sft/megachonk.yaml` | run | SFT recipes for the Apertus SFT trainer (`backend: megatron-sft`): base checkpoint and iteration, layout, learning rates, model flags; MiniChonk 41,093 (4 nodes, 16K), Chonk 3,576 (16 nodes, 8K), MegaChonk 96,000 (64 nodes, 16K, its own trainer commit) |
-| `sft/apertus15-8b.yaml`, `sft/apertus15-thinking.jinja` | run | Apertus 1.5 8B base through NeMo-RL SFT (`backend: nemo-rl-sft`), and the v1.5 thinking chat template it trains with |
+| `sft/apertus15-8b.yaml` | run | Apertus 1.5 8B base through NeMo-RL SFT (`backend: nemo-rl-sft`) |
 | `README.md` | doc | What a recipe is, the active ones, how to add a variant |
 | `archive/*.yaml` (34) | history | Recipes of earlier runs as they were (pretraining checkpoint, SFT v0.1 / 19374 / v0.2, MegaChonk, AdamW or Muon, judge-node layouts); archived task files and launchers use them |
 | `archive/chain/*.yaml` (27) | history | The experiment chain they build on (GSM8K -> DAPO -> FP8 -> Apertus 2 format), formerly `experiments/grpo-chonk/`; `README.md` there: the GSM8K -> DAPO comparison (vLLM against Megatron inference, AdamW against Muon) |

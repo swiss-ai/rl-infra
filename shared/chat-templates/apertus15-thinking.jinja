@@ -1,0 +1,19 @@
+{#- Apertus 1.5 SFT training format ("linearised thinking"), the render of the v1.5 SFT mix: an empty system block, a
+    fixed developer block (Deliberation: enabled, Tool Capabilities: disabled), the user turn, then the assistant
+    content as the data gives it, "<think>{reasoning}</think>{reply}". Its token ids equal those of the CPTL-395 SFT
+    renderer (tokenize_sft.py), which reproduces the official v1.5 tokenized mix, without the final </s>. It is not
+    the inference template of the released instruct models (system prompt, tools, thinking blocks). It takes one user
+    turn and its answer: NeMo-RL renders [user], then [user, assistant], to find the tokens of each message; any other
+    conversation stops with an error. Named by recipes/sft/apertus15-8b.yaml (chat_template). -#}
+{%- set roles = messages | map(attribute='role') | list -%}
+{%- if roles != ['user'] and roles != ['user', 'assistant'] -%}
+{{- raise_exception('apertus15-thinking.jinja takes one user turn and its answer, not the roles: '
+                  + (roles | join(', '))) -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- if message['role'] == 'user' -%}
+{{- '<s><|system_start|><|system_end|><|developer_start|>Deliberation: enabled\nTool Capabilities: disabled<|developer_end|><|user_start|>' + message['content'] + '<|user_end|><|assistant_start|>' -}}
+{%- elif message['role'] == 'assistant' -%}
+{{- message['content'] + '<|assistant_end|>' -}}
+{%- endif -%}
+{%- endfor -%}

@@ -1,18 +1,18 @@
 # Apertus 1.5 8B base (pretraining, 256K long context, iteration 7,000; the base of the released v1.5 SFTs) fine-tuned
 # with NeMo-RL's SFT (examples/run_sft.py; DTensor/FSDP2 on the HF checkpoint) in the v1.5 thinking format
-# (apertus15-thinking.jinja). Settings follow the chonk-sft runs (swiss-ai/pretrain apertus-2/sft, branch ap2-sft)
-# where the model allows: one epoch, per-token loss over the whole global batch, 3 % linear warm-up and cosine decay
-# to a tenth of the peak, Adam betas (0.9, 0.95), no weight decay, gradient clipping at 1, seed 42. Not his MD/Muon
-# optimizer: its per-matrix gains need a checkpoint pretrained with them; AdamW at the v1.5 SFT learning rate (6e-5).
-# Batches: 128 conversations per step (~0.46M tokens of math traces), several whole conversations per micro-batch
-# as separate rows up to 16,384 tokens (dynamic batching; each conversation attends only to itself). Conversations
-# longer than 16,384 tokens get zero loss (NeMo-RL's sft_processor); remove them from the data beforehand.
+# (shared/chat-templates/apertus15-thinking.jinja). Settings follow the chonk-sft runs (swiss-ai/pretrain apertus-2/sft,
+# branch ap2-sft) where the model allows: one epoch, per-token loss over the whole global batch, 3 % linear warm-up and
+# cosine decay to a tenth of the peak, Adam betas (0.9, 0.95), no weight decay, gradient clipping at 1, seed 42. Not his
+# MD/Muon optimizer: its per-matrix gains need a checkpoint pretrained with them; AdamW at the v1.5 SFT learning rate
+# (6e-5). Batches: 128 conversations per step (~0.46M tokens of math traces), several whole conversations per
+# micro-batch as separate rows up to 16,384 tokens (dynamic batching; each conversation attends only to itself).
+# Conversations longer than 16,384 tokens get zero loss (NeMo-RL's sft_processor); remove them from the data beforehand.
 # rl-infra keys (removed from the job's copy): backend, nodes, job_time, chat_template, lr_warmup_fraction, min_lr.
 # The launcher sets the scheduler's lengths from the data: steps = conversations // batch x epochs.
 backend: nemo-rl-sft
 nodes: 2
 job_time: "02:00:00"
-chat_template: recipes/sft/apertus15-thinking.jinja
+chat_template: shared/chat-templates/apertus15-thinking.jinja
 lr_warmup_fraction: 0.03
 min_lr: 6.0e-6
 defaults: /opt/nemo-rl/examples/configs/sft.yaml

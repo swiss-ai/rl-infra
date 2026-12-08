@@ -1,7 +1,0 @@
-{%- for message in messages -%}
-{%- if message['role'] == 'user' -%}
-{{- '<s><|system_start|><|system_end|><|developer_start|>Deliberation: enabled\nTool Capabilities: disabled<|developer_end|><|user_start|>' + message['content'] + '<|user_end|><|assistant_start|>' -}}
-{%- elif message['role'] == 'assistant' -%}
-{{- message['content'] + '<|assistant_end|>' -}}
-{%- endif -%}
-{%- endfor -%}
