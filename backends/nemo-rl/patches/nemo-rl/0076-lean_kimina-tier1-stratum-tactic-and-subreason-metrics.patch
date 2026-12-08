@@ -1,0 +1,198 @@
+From 6942058967ec8e7863886fe51eb4888e897f55ed Mon Sep 17 00:00:00 2001
+From: Lean RL v3 <lean-rl@swiss-ai.org>
+Date: Tue, 8 Dec 2026 18:18:10 +0100
+Subject: [PATCH] lean_kimina: add Tier 1 stratum, tactic, paired pass@2
+ metrics and fix sub-reason rates
+
+---
+ .../environments/lean_kimina_environment.py   | 156 +++++++++++++++++-
+ 1 file changed, 151 insertions(+), 5 deletions(-)
+
+diff --git a/nemo_rl/environments/lean_kimina_environment.py b/nemo_rl/environments/lean_kimina_environment.py
+index a6cd86c2f..1784235df 100644
+--- a/nemo_rl/environments/lean_kimina_environment.py
++++ b/nemo_rl/environments/lean_kimina_environment.py
+@@ -81,6 +81,102 @@ HAVE_SPAM_RE = re.compile(r"^([ ]*)have\s+(h[a-zA-Z0-9_₀-₉]*)\s*:\s*([^\n:=]
+ WS_RE = re.compile(r"\s+")
+ DIGITS_RE = re.compile(r"[0-9₀-₉]+")
+ 
++# Fixed enumerations so frame_metrics emits explicit 0.0/1.0 for every sub-reason
++# (Patch 0064 averages frame_metrics over present keys only).
++KNOWN_CONSTRUCTION_REASONS: tuple[str, ...] = (
++    "escape_hatch",
++    "empty_reply",
++    "no_lean_block_in_reply",
++    "duplicate_attempt_block",
++    "empty_final_block",
++    "sorry_or_admit_in_final",
++    "changed_context",
++    "wrong_theorem_name",
++    "missing_target_declaration",
++    "missing_assign",
++    "modified_statement_signature",
++    "empty_proof_body",
++)
++KNOWN_DOOM_LOOP_REASONS: tuple[str, ...] = (
++    "tail_exact",
++    "tail_near",
++    "escaped_verbatim",
++    "lean_deep_indent",
++    "lean_have_spam",
++)
++
++PURE_HAMMER_TACTICS: frozenset[str] = frozenset({
++    "simp", "simp_all", "aesop", "omega", "linarith", "nlinarith",
++    "ring", "ring_nf", "norm_num", "tauto", "decide", "positivity",
++    "polyrith", "field_simp", "rfl", "trivial",
++})
++STRUCTURED_TACTICS: frozenset[str] = frozenset({
++    "have", "induction", "cases", "rcases", "obtain", "calc",
++    "by_contra", "by_cases", "use", "exists", "refine", "suffices",
++})
++OTHER_TRACKED_TACTICS: frozenset[str] = frozenset({
++    "exact", "assumption", "intro", "intros", "constructor", "ext",
++    "funext", "congr", "rw", "rewrite", "apply", "specialize", "match",
++    "contradiction", "exfalso", "push_neg", "contrapose", "split_ifs",
++    "gcongr", "trans", "norm_cast", "push_cast", "fin_cases", "interval_cases",
++})
++LEAN_TACTIC_RE = re.compile(
++    r"\b("
++    + "|".join(
++        sorted(
++            PURE_HAMMER_TACTICS | STRUCTURED_TACTICS | OTHER_TRACKED_TACTICS,
++            key=len,
++            reverse=True,
++        )
++    )
++    + r")\b"
++)
++
++
++def classify_theorem_stratum(theorem_name: str) -> str:
++    """Map a training theorem_name to a coarse dataset family for M7 stratum telemetry."""
++    low = (theorem_name or "").strip().lower()
++    if low.startswith("omr_problem"):
++        return "omr"
++    if low.startswith("lean_workbook_plus"):
++        return "workbook_plus"
++    if low.startswith("lean_workbook"):
++        return "workbook"
++    if low.startswith(
++        ("mathd_", "algebra_", "numbertheory_", "amc", "aime", "imo", "induction_")
++    ):
++        return "mathd_algebra_nt"
++    if low.startswith(("theorem_", "exercise_")):
++        return "theorem_exercise"
++    return "other"
++
++
++def analyze_lean_tactics(final_block_code: str) -> dict[str, Any]:
++    """Classify Lean 4 tactic-family usage and proof line count for M8 telemetry."""
++    if not final_block_code:
++        return {
++            "hammer_only": False,
++            "uses_structured": False,
++            "unique_tactics_count": 0,
++            "proof_lines": 0,
++        }
++    clean = strip_lean_comments(final_block_code)
++    assign_idx = find_top_level_assign(clean, 0)
++    body = clean[assign_idx + 2 :] if assign_idx != -1 else clean
++    proof_lines = sum(1 for ln in body.splitlines() if ln.strip())
++    tactics = LEAN_TACTIC_RE.findall(body)
++    uniq = set(tactics)
++    uses_structured = bool(uniq & STRUCTURED_TACTICS)
++    hammer_only = (
++        bool(uniq) and (not uses_structured) and uniq.issubset(PURE_HAMMER_TACTICS)
++    )
++    return {
++        "hammer_only": hammer_only,
++        "uses_structured": uses_structured,
++        "unique_tactics_count": len(uniq),
++        "proof_lines": proof_lines,
++    }
++
+ 
+ @dataclass
+ class FencedBlock:
+@@ -1159,15 +1255,40 @@ class LeanKiminaEnvironment(EnvironmentInterface):
+             fm[f"lean/penalty/{pname}_rate"] = 1.0 if w > 0.0 else 0.0
+             fm[f"lean/penalty/{pname}_mean"] = float(w)
+ 
+-        for reason in outcome.construction_reasons:
+-            rkey = reason.split(":", 1)[0]
+-            fm[f"lean/penalty/construction_reason/{rkey}_rate"] = 1.0
+-        for reason in outcome.doom_loop_reasons:
+-            fm[f"lean/penalty/doom_loop_reason/{reason}_rate"] = 1.0
++        # Emit explicit 0.0/1.0 for every known sub-reason so Patch 0064 present-key
++        # aggregation computes true batch rates instead of averaging 1.0-only entries.
++        active_cr = {r.split(":", 1)[0] for r in outcome.construction_reasons}
++        for rkey in KNOWN_CONSTRUCTION_REASONS:
++            fm[f"lean/penalty/construction_reason/{rkey}_rate"] = (
++                1.0 if rkey in active_cr else 0.0
++            )
++        active_dl = set(outcome.doom_loop_reasons)
++        for rkey in KNOWN_DOOM_LOOP_REASONS:
++            fm[f"lean/penalty/doom_loop_reason/{rkey}_rate"] = (
++                1.0 if rkey in active_dl else 0.0
++            )
++
++        # Tier 1 M8: Lean 4 tactic-family & proof-structure metrics (verified proofs only)
++        if outcome.verified:
++            tac_info = analyze_lean_tactics(extracted.final_block_code)
++            fm["lean/tactic/hammer_only_verified_rate"] = (
++                1.0 if tac_info["hammer_only"] else 0.0
++            )
++            fm["lean/tactic/uses_structured_tactic_verified"] = (
++                1.0 if tac_info["uses_structured"] else 0.0
++            )
++            fm["lean/tactic/unique_tactics_verified"] = float(
++                tac_info["unique_tactics_count"]
++            )
++            fm["lean/proof_lines_verified"] = float(tac_info["proof_lines"])
+ 
+         split = gt["split"]
+         if split in ("valid", "test"):
+             fm[f"lean/val_{split}_verified"] = 1.0 if outcome.verified else 0.0
++        else:
++            # Tier 1 M7: per-theorem-family conditional verified rate (via Patch 0064)
++            family = classify_theorem_stratum(gt["theorem_name"])
++            fm[f"lean/stratum/{family}_verified"] = 1.0 if outcome.verified else 0.0
+ 
+         self._total_graded += 1
+         self._total_verified += int(outcome.verified)
+@@ -1239,6 +1360,31 @@ class LeanKiminaEnvironment(EnvironmentInterface):
+                 lengths[verified].float().mean().item() if verified.any() else 0.0
+             ),
+         }
++        # Online M13: paired pass@2 & pair agreement across repeated val rows (e.g. minif2f x2).
++        group_keys: list[str] | None = None
++        if "extra_env_info" in batch:
++            keys_cand = []
++            for info in batch["extra_env_info"]:
++                gt = _parse_ground_truth(info) if isinstance(info, dict) else {}
++                keys_cand.append(gt.get("uuid") or gt.get("theorem_name") or "")
++            if any(keys_cand):
++                group_keys = keys_cand
++        elif "text" in batch:
++            group_keys = [str(t) for t in batch["text"]]
++        if group_keys is not None and len(group_keys) == len(verified):
++            by_key: dict[str, list[bool]] = {}
++            for k, v in zip(group_keys, verified.tolist()):
++                if k:
++                    by_key.setdefault(k, []).append(bool(v))
++            multi = [vs for vs in by_key.values() if len(vs) >= 2]
++            if multi:
++                solved = [vs for vs in multi if any(vs)]
++                metrics["lean/val_pass_at_2"] = float(len(solved)) / float(len(multi))
++                metrics["lean/val_pair_verified_agreement"] = (
++                    float(sum(1 for vs in solved if all(vs))) / float(len(solved))
++                    if solved
++                    else 0.0
++                )
+         return batch, metrics
+ 
+     async def shutdown(self) -> None:
+-- 
+2.43.0
+

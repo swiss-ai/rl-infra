@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Lean Expert RL Pipeline v3 (Patches 0072–0075 + configs + Gate #3).
+"""Unit tests for Lean Expert RL Pipeline v3 (Patches 0072–0076 + configs + Gate #3).
 
 Runs both:
   1. Inside the Clariden NeMo-RL container (PYTHONPATH=/opt/nemo-rl pytest ...)
@@ -957,3 +957,360 @@ def test_kimina_pin_preserves_repl_tag_override():
         text=True,
     )
     assert out_override == "v4.36.0"
+
+
+# ===========================================================================
+# 5. Tier 1 Diversity & Entropy Mechanism Logging Additions (M1-M13)
+# ===========================================================================
+
+
+def test_tier1_patch0073_entropy_finalization_and_passk_metrics():
+    """Verify M1-M4 exact global entropy finalization and M5-M6 pass@k / active-group metrics."""
+    adv_mod = _import_advantage_estimator()
+    cfg = adv_mod.AdvEstimatorConfig(
+        normalize_rewards="batch",
+        use_leave_one_out_baseline=False,
+        zero_verified_circuit_breaker_cap=0.20,
+    )
+    est = adv_mod.GRPOAdvantageEstimator(cfg, {})
+
+    # 4 groups x 8 rollouts:
+    # g0: 4/8 verified (mixed & intermediate) -> p=0.5, pass@1=0.5, pass@2=1-C(4,2)/C(8,2)=1-6/28=11/14
+    # g1: 8/8 verified (saturated) -> p=1.0, active=False
+    # g2: 1/8 verified (mixed, not in 2..6 intermediate) -> p=0.125
+    # g3: 0/8 verified (unsolved) -> p=0.0
+    prompt_ids = torch.tensor([0]*8 + [1]*8 + [2]*8 + [3]*8).unsqueeze(-1)
+    verif_list = [1]*4 + [0]*4 + [1]*8 + [1] + [0]*7 + [0]*8
+    rewards = torch.tensor(verif_list, dtype=torch.float32)
+    verified = torch.tensor(verif_list, dtype=torch.float32)
+    mask = torch.ones((32, 8), dtype=torch.float32)
+
+    est.compute_advantage(
+        prompt_ids=prompt_ids,
+        rewards=rewards,
+        mask=mask,
+        repeated_batch={"lean_verified": verified},
+    )
+    m = est.last_metrics
+    assert m["lean/active_verified_prompt_count"] == pytest.approx(2.0)  # g0, g2
+    assert m["lean/active_verified_group_frac"] == pytest.approx(0.50)
+    assert m["lean/intermediate_difficulty_frac"] == pytest.approx(0.25)  # g0 only
+    assert m["lean/train_pass_at_8"] == pytest.approx(0.75)  # g0, g1, g2
+    assert m["lean/train_pass_at_1"] == pytest.approx((0.5 + 1.0 + 0.125 + 0.0) / 4.0)
+    assert m["lean/train_pass_at_2"] > m["lean/train_pass_at_1"]
+    assert m["lean/train_pass_at_4"] > m["lean/train_pass_at_2"]
+    assert m["lean/train_pass8_minus_pass1"] == pytest.approx(
+        m["lean/train_pass_at_8"] - m["lean/train_pass_at_1"]
+    )
+    assert m["lean/train_cond_pass_rate_given_solved"] == pytest.approx((0.5 + 1.0 + 0.125) / 3.0)
+    assert m["lean/expected_active_prompts_u8"] > 1.0
+
+    # Verify M1-M4 exact multi-microbatch global covariance & pos/neg NLL finalization in grpo.py
+    grpo_src = (NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "grpo.py").read_text()
+    lf_src = (NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "loss" / "loss_functions.py").read_text()
+    for key in (
+        "is_oob_ratio_icepop_05_20",
+        "entropy/mc_nll_unweighted",
+        "entropy/low_entropy_tok_frac",
+        "entropy/high_cov_tok_frac",
+        "_ent_adv_mean",
+        "_ent_lp_adv_mean",
+        "_ent_pos_nll_contrib",
+        "_ent_pos_tok_frac",
+        "_ent_neg_nll_contrib",
+        "_ent_neg_tok_frac",
+    ):
+        assert f'"{key}": MetricNormalizer.TOKENS' in lf_src
+
+    import ast
+
+    tree = ast.parse(grpo_src)
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_finalize_entropy_metrics"
+    )
+    ns: dict[str, Any] = {"Any": Any}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "grpo.py", "exec"), ns)
+    _finalize_entropy_metrics = ns["_finalize_entropy_metrics"]
+
+    # 4 tokens across 2 microbatches: lp=[-0.1, -0.3, -1.0, -2.0], adv=[+1.0, +1.0, -1.0, -1.0]
+    lps = [-0.1, -0.3, -1.0, -2.0]
+    advs = [1.0, 1.0, -1.0, -1.0]
+    n_tok = 4.0
+    agg = {
+        "entropy/mc_nll_unweighted": sum(-x for x in lps) / n_tok,
+        "_ent_adv_mean": sum(advs) / n_tok,
+        "_ent_lp_adv_mean": sum(x * a for x, a in zip(lps, advs)) / n_tok,
+        "_ent_pos_nll_contrib": sum(-x for x, a in zip(lps, advs) if a > 0) / n_tok,
+        "_ent_pos_tok_frac": sum(1.0 for a in advs if a > 0) / n_tok,
+        "_ent_neg_nll_contrib": sum(-x for x, a in zip(lps, advs) if a < 0) / n_tok,
+        "_ent_neg_tok_frac": sum(1.0 for a in advs if a < 0) / n_tok,
+    }
+    _finalize_entropy_metrics(agg)
+    assert "_ent_adv_mean" not in agg  # temp keys cleanly popped
+    assert agg["entropy/mc_nll_pos_adv"] == pytest.approx(0.20)
+    assert agg["entropy/mc_nll_neg_adv"] == pytest.approx(1.50)
+    assert agg["entropy/neg_minus_pos_nll_gap"] == pytest.approx(1.30)
+    expected_cov = sum(x * a for x, a in zip(lps, advs)) / n_tok - (sum(lps) / n_tok) * (
+        sum(advs) / n_tok
+    )
+    assert agg["entropy/logprob_adv_cov"] == pytest.approx(expected_cov)
+
+
+def test_tier1_patch0074_stratum_tactics_and_subreason_fix():
+    """Verify M7 stratum classification, M8 tactic analysis, and Patch 0074 explicit 0.0/1.0 sub-reasons."""
+    env = _import_lean_env()
+
+    # M7: stratum classification
+    assert env.classify_theorem_stratum("OMR_problem_12345") == "omr"
+    assert env.classify_theorem_stratum("lean_workbook_plus_999") == "workbook_plus"
+    assert env.classify_theorem_stratum("lean_workbook_123") == "workbook"
+    assert env.classify_theorem_stratum("mathd_algebra_142") == "mathd_algebra_nt"
+    assert env.classify_theorem_stratum("exercise_1_1") == "theorem_exercise"
+    assert env.classify_theorem_stratum("custom_lemma") == "other"
+
+    # M8: tactic classification
+    hammer_code = "theorem t (n : Nat) : n + 0 = n := by\n  omega\n"
+    h_info = env.analyze_lean_tactics(hammer_code)
+    assert h_info["hammer_only"] is True
+    assert h_info["uses_structured"] is False
+    assert h_info["unique_tactics_count"] == 1
+    assert h_info["proof_lines"] >= 1
+
+    struct_code = (
+        "theorem t (n : Nat) : n + 0 = n := by\n"
+        "  induction n with\n"
+        "  | zero => rfl\n"
+        "  | succ k ih =>\n"
+        "    have h : k + 0 = k := ih\n"
+        "    omega\n"
+    )
+    s_info = env.analyze_lean_tactics(struct_code)
+    assert s_info["hammer_only"] is False
+    assert s_info["uses_structured"] is True
+    assert s_info["unique_tactics_count"] >= 3
+    assert s_info["proof_lines"] >= 5
+
+    # Sub-reason 0.0/1.0 fix + M7/M8 emitted cleanly by _grade_one
+    assert "sorry_or_admit_in_final" in env.KNOWN_CONSTRUCTION_REASONS
+    assert "tail_exact" in env.KNOWN_DOOM_LOOP_REASONS
+
+    # Exercise global_post_process_and_metrics paired val_pass_at_2 (online M13)
+    inst = env.LeanKiminaEnvironment.__new__(env.LeanKiminaEnvironment)
+    batch = {
+        "rewards": torch.tensor([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]),
+        "lean_verified": torch.tensor([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]),
+        "is_end": torch.ones(6),
+        "generation_lengths": torch.tensor([100] * 6),
+        "prompt_lengths": torch.tensor([20] * 6),
+        "text": ["p0", "p0", "p1", "p1", "p2", "p2"],
+        "extra_env_info": [
+            {"uuid": "u0"}, {"uuid": "u0"},
+            {"uuid": "u1"}, {"uuid": "u1"},
+            {"uuid": "u2"}, {"uuid": "u2"},
+        ],
+    }
+    _, val_m = inst.global_post_process_and_metrics(batch)
+    # 2 of 3 unique problems solved (u0, u1); 1 of 2 solved pairs had full agreement (u1)
+    assert val_m["lean/val_pass_at_2"] == pytest.approx(2.0 / 3.0)
+    assert val_m["lean/val_pair_verified_agreement"] == pytest.approx(0.5)
+
+
+def test_tier1_monitor_diversity_script(tmp_path: Path):
+    """Verify M9-M12 Vendi Score, think Distinct-4, tactic entropy, and Epoch-2 revisit tracking."""
+    import numpy as np
+
+    mon_path = REPO_ROOT / "experts" / "lean" / "scripts" / "monitor_diversity.py"
+    mod = _load_module_from_file("monitor_diversity", mon_path)
+
+    # Exact Vendi Score boundary properties: identical => 1.0, orthogonal => n.
+    v_same = mod.vendi_score_from_vectors([np.array([1.0, 0.0, 0.0])] * 4)
+    assert v_same == pytest.approx(1.0, abs=1e-5)
+    v_orth = mod.vendi_score_from_vectors(
+        [np.eye(4)[i] for i in range(4)]
+    )
+    assert v_orth == pytest.approx(4.0, abs=1e-5)
+
+    # Build 2 steps: Step 1 (diverse) -> Step 2 (revisited prompt_idx=0 with identical collapsed proofs)
+    mon = mod.DiversityMonitor()
+    step1_rows = [
+        {
+            "prompt_group": 0,
+            "prompt_idx": 100,
+            "rewards": 1.0,
+            "sample_loss_mask": 1.0,
+            "content": "<|out|>think<|hdr|>Try induction on natural numbers with base case zero.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem t : True := by\n  induction n\n  have h := rfl\n  omega\n```",
+        },
+        {
+            "prompt_group": 0,
+            "prompt_idx": 100,
+            "rewards": 1.0,
+            "sample_loss_mask": 1.0,
+            "content": "<|out|>think<|hdr|>Use algebraic ring simplification and linear arithmetic directly.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem t : True := by\n  ring_nf\n  linarith\n```",
+        },
+        {
+            "prompt_group": 1,
+            "prompt_idx": 101,
+            "rewards": 0.0,
+            "sample_loss_mask": 1.0,
+            "content": "<|out|>think<|hdr|>Consider contradiction assuming the negation holds here.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem s : True := by\n  by_contra h\n  aesop\n```",
+        },
+        {
+            "prompt_group": 1,
+            "prompt_idx": 101,
+            "rewards": 0.0,
+            "sample_loss_mask": 1.0,
+            "content": "<|out|>think<|hdr|>Split into cases and apply norm_num for arithmetic.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem s : True := by\n  cases x\n  norm_num\n```",
+        },
+    ]
+    m1, _ = mon.process_rows(step1_rows, step=1)
+    assert m1["diversity/within_group_proof_vendi"] > 1.8
+    assert m1["diversity/within_group_verified_proof_vendi"] > 1.8
+    assert m1["diversity/within_group_think_vendi"] > 1.8
+    assert m1["diversity/within_group_think_distinct4"] > 0.8
+    assert m1["diversity/batch_tactic_eff_count"] > 3.5
+    assert m1["memorization/revisited_prompt_frac"] == pytest.approx(0.0)
+
+    # Step 2: prompt_idx=100 revisited with IDENTICAL proof (memorized!) + fresh prompt_idx=200 (0/2)
+    step2_rows = [
+        dict(step1_rows[0], prompt_group=0),
+        dict(step1_rows[0], prompt_group=0),  # exact duplicate of prior proof & think!
+        {
+            "prompt_group": 1,
+            "prompt_idx": 200,
+            "rewards": 0.0,
+            "sample_loss_mask": 1.0,
+            "content": "<|out|>think<|hdr|>Fresh unseen problem attempt one.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem u : True := by\n  simp\n```",
+        },
+        {
+            "prompt_group": 1,
+            "prompt_idx": 200,
+            "rewards": 0.0,
+            "sample_loss_mask": 1.0,
+            "content": "<|out|>think<|hdr|>Fresh unseen problem attempt two.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem u : True := by\n  simp\n```",
+        },
+    ]
+    m2, alarms2 = mon.process_rows(step2_rows, step=2)
+    assert m2["diversity/within_group_proof_vendi"] == pytest.approx(1.0, abs=1e-4)
+    assert m2["memorization/revisited_prompt_frac"] == pytest.approx(0.5)
+    assert m2["memorization/revisited_vs_fresh_pass_gap"] == pytest.approx(1.0)
+    assert m2["memorization/exact_proof_hash_repeat_rate"] == pytest.approx(1.0)
+    assert any("M9_PROOF_VENDI_LOW" in a for a in alarms2)
+    assert any("M12_REVISIT_PASS_GAP" in a for a in alarms2)
+    assert any("M12_PROOF_HASH_REPEAT" in a for a in alarms2)
+
+    # Verify list[str] with trailing env observation ("completed" / "compile_error") is skipped cleanly
+    row_flat = {
+        "content": [
+            "system prompt",
+            "user theorem prompt",
+            "<|out|>think<|hdr|>reasoning<|/out|><|out|>reply<|hdr|>```lean4\ntheorem t : True := by omega\n```",
+            "completed",
+        ]
+    }
+    extracted_txt = mod.extract_assistant_text(row_flat)
+    assert "omega" in extracted_txt and extracted_txt != "completed"
+
+
+def test_tier1_patch0073_wandb_wired_diversity_and_val_pass2():
+    """Verify M9-M12 (diversity_metrics.py) and Online M13 (_compute_val_paired_pass_metrics) are wired into grpo.py W&B logging."""
+    if NEMO_RL_ROOT is None:
+        pytest.skip("Patched NeMo-RL root not found")
+
+    # 1. Load nemo_rl/algorithms/diversity_metrics.py directly from patched NeMo-RL
+    dm_path = NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "diversity_metrics.py"
+    assert dm_path.is_file(), f"Missing {dm_path}"
+    dm = _load_module_from_file("nemo_rl.algorithms.diversity_metrics", dm_path)
+
+    mon = dm.DiversityMonitor()
+    contents = [
+        [
+            "sys",
+            "user p0",
+            "<|out|>think<|hdr|>Use induction with base zero and inductive step.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem t : True := by\n  induction n\n  have h := rfl\n  omega\n```",
+            "completed",
+        ],
+        [
+            "sys",
+            "user p0",
+            "<|out|>think<|hdr|>Apply ring normalization and linear arithmetic directly.<|/out|><|out|>reply<|hdr|>```lean4\ntheorem t : True := by\n  ring_nf\n  linarith\n```",
+            "completed",
+        ],
+    ]
+    roles = [["system", "user", "assistant", "environment"]] * 2
+    m1, alarms1 = mon.process_batch(
+        contents=contents,
+        roles=roles,
+        rewards=[1.0, 1.0],
+        sample_loss_mask=[1.0, 1.0],
+        prompt_groups=[0, 0],
+        prompt_idxs=[42, 42],
+        lean_verified=[1.0, 1.0],
+        step=1,
+    )
+    assert not alarms1
+    assert m1["diversity/within_group_proof_vendi"] > 1.8
+    assert m1["diversity/within_group_verified_proof_vendi"] > 1.8
+    assert m1["diversity/within_group_think_vendi"] > 1.8
+    assert m1["diversity/batch_tactic_eff_count"] >= 4.0
+    assert m1["memorization/revisited_prompt_frac"] == pytest.approx(0.0)
+
+    # Step 2: revisit prompt_idx=42 with identical collapsed proof -> repeat rate == 1.0
+    m2, alarms2 = mon.process_batch(
+        contents=[contents[0], contents[0]],
+        roles=None,  # also test role-less env-obs skipping!
+        rewards=[1.0, 1.0],
+        sample_loss_mask=[1.0, 1.0],
+        prompt_groups=[0, 0],
+        prompt_idxs=[42, 42],
+        lean_verified=[1.0, 1.0],
+        step=2,
+    )
+    assert m2["diversity/within_group_proof_vendi"] == pytest.approx(1.0, abs=1e-4)
+    assert m2["memorization/revisited_prompt_frac"] == pytest.approx(1.0)
+    assert m2["memorization/exact_proof_hash_repeat_rate"] == pytest.approx(1.0)
+    assert any("M12_PROOF_HASH_REPEAT" in a for a in alarms2)
+
+    # 2. Extract and execute _compute_val_paired_pass_metrics from patched grpo.py
+    grpo_src = (NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "grpo.py").read_text()
+    import ast
+
+    tree = ast.parse(grpo_src)
+    fn_node = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_compute_val_paired_pass_metrics"
+    )
+    ns: dict[str, Any] = {"Any": Any}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "grpo.py", "exec"), ns)
+    _compute_val_paired_pass_metrics = ns["_compute_val_paired_pass_metrics"]
+
+    all_msgs = [
+        [{"role": "user", "content": "prob_A"}, {"role": "assistant", "content": "a1"}],
+        [{"role": "user", "content": "prob_A"}, {"role": "assistant", "content": "a2"}],
+        [{"role": "user", "content": "prob_B"}, {"role": "assistant", "content": "b1"}],
+        [{"role": "user", "content": "prob_B"}, {"role": "assistant", "content": "b2"}],
+        [{"role": "user", "content": "prob_C"}, {"role": "assistant", "content": "c1"}],
+        [{"role": "user", "content": "prob_C"}, {"role": "assistant", "content": "c2"}],
+    ]
+    rewards = [0.85, -0.25, 1.0, 1.0, 0.0, -0.40]
+    fms = [
+        {"lean/verified_rate": 1.0},
+        {"lean/verified_rate": 0.0},
+        {"lean/verified_rate": 1.0},
+        {"lean/verified_rate": 1.0},
+        {"lean/verified_rate": 0.0},
+        {"lean/verified_rate": 0.0},
+    ]
+    vm = _compute_val_paired_pass_metrics(all_msgs, rewards, fms)
+    assert vm["lean/val_pass_at_2"] == pytest.approx(2.0 / 3.0)
+    assert vm["lean/val_pair_verified_agreement"] == pytest.approx(0.5)
+
+    # 3. Verify W&B ordering invariants in grpo.py (metrics updated BEFORE logger.log_metrics!)
+    assert grpo_src.count("diversity_monitor.process_batch(") == 2
+    assert "_compute_val_paired_pass_metrics(" in grpo_src
+    async_div_pos = grpo_src.rfind("diversity_monitor.process_batch(")
+    async_log_pos = grpo_src.rfind('logger.log_metrics(metrics, step + 1, prefix="train")')
+    assert 0 < async_div_pos < async_log_pos
+    sync_div_pos = grpo_src.find("diversity_monitor.process_batch(")
+    sync_log_pos = grpo_src.find('logger.log_metrics(metrics, total_steps + 1, prefix="train")')
+    assert 0 < sync_div_pos < sync_log_pos

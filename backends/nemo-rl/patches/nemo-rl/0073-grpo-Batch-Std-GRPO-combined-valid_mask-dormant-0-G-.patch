@@ -1,25 +1,35 @@
-From cdebed3a7e75b74d82c6d0dc156943067adfd075 Mon Sep 17 00:00:00 2001
+From 129a3ba194e0ef2aa1c789bebe7e399185f6cd92 Mon Sep 17 00:00:00 2001
 From: Lean RL v3 <lean-rl@swiss-ai.org>
 Date: Tue, 8 Dec 2026 00:45:45 +0100
-Subject: [PATCH 73/74] grpo: Batch-Std GRPO, combined valid_mask, dormant 0/G
+Subject: [PATCH] grpo: Batch-Std GRPO, combined valid_mask, dormant 0/G
  circuit breaker and gate diagnostics
 
 ---
- nemo_rl/algorithms/advantage_estimator.py     | 186 ++++++++++++++++--
+ nemo_rl/algorithms/advantage_estimator.py     | 253 ++++++++++-
  .../async_utils/trajectory_collector.py       |   5 +
- nemo_rl/algorithms/grpo.py                    | 112 ++++++++---
+ nemo_rl/algorithms/diversity_metrics.py       | 430 ++++++++++++++++++
+ nemo_rl/algorithms/grpo.py                    | 237 +++++++++-
  nemo_rl/algorithms/grpo_sync.py               |   2 +
- nemo_rl/algorithms/loss/loss_functions.py     |  73 +++++++
+ nemo_rl/algorithms/loss/loss_functions.py     | 144 ++++++
  nemo_rl/experience/rollouts.py                |   9 +-
- .../models/generation/vllm/vllm_backend.py    |  32 +++
- .../policy/workers/megatron_policy_worker.py  |  22 +++
- 8 files changed, 399 insertions(+), 42 deletions(-)
+ .../models/generation/vllm/vllm_backend.py    |  32 ++
+ .../policy/workers/megatron_policy_worker.py  |  23 +
+ 9 files changed, 1093 insertions(+), 42 deletions(-)
+ create mode 100644 nemo_rl/algorithms/diversity_metrics.py
 
 diff --git a/nemo_rl/algorithms/advantage_estimator.py b/nemo_rl/algorithms/advantage_estimator.py
-index 49e124d13..85f65944c 100644
+index 49e124d13..076beaa67 100644
 --- a/nemo_rl/algorithms/advantage_estimator.py
 +++ b/nemo_rl/algorithms/advantage_estimator.py
-@@ -53,9 +53,14 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
+@@ -34,6 +34,7 @@ Reference papers:
+ - MOPD: https://arxiv.org/abs/2601.02780
+ """
+ 
++import math
+ from typing import Literal, Optional
+ 
+ import torch
+@@ -53,9 +54,14 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
      """Configuration for advantage estimator (GRPO, GDPO, OPD, or Reinforce++)."""
  
      name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
@@ -36,7 +46,23 @@ index 49e124d13..85f65944c 100644
      # GDPO specific: optional per-component weights w_n for the aggregation.
      reward_weights: list[float] | None = None
      # Reinforce++ specific
-@@ -87,6 +92,10 @@ class GRPOAdvantageEstimator:
+@@ -76,6 +82,15 @@ class GAEConfig(BaseModel, extra="allow"):
+     length_adaptive_alpha: float = 0.0
+ 
+ 
++def _unbiased_pass_at_k(n: int, c: int, k: int) -> float:
++    """Chen et al. (2021) unbiased pass@k estimator for n samples with c passes."""
++    if n <= 0 or k <= 0 or c <= 0:
++        return 0.0
++    if n - c < k:
++        return 1.0
++    return 1.0 - (math.comb(n - c, k) / math.comb(n, k))
++
++
+ class GRPOAdvantageEstimator:
+     """GRPO-style advantage estimator with leave-one-out baseline.
+ 
+@@ -87,6 +102,10 @@ class GRPOAdvantageEstimator:
      ):
          self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
          self.normalize_rewards = estimator_config.normalize_rewards
@@ -47,7 +73,7 @@ index 49e124d13..85f65944c 100644
  
      def compute_advantage(self, prompt_ids, rewards, mask, valid_mask=None, **kwargs):
          """Compute GRPO advantages.
-@@ -96,17 +105,24 @@ class GRPOAdvantageEstimator:
+@@ -96,17 +115,24 @@ class GRPOAdvantageEstimator:
                  rollout groups; GRPO callers supply explicit ids with k=1.
              rewards: Tensor of shape [batch_size] containing reward for each sample.
              mask: Response token mask of shape [batch_size, seq_len], 1 for valid response tokens, 0 for padding.
@@ -77,7 +103,7 @@ index 49e124d13..85f65944c 100644
          (
              baseline,
              std,
-@@ -114,20 +130,156 @@ class GRPOAdvantageEstimator:
+@@ -114,20 +140,213 @@ class GRPOAdvantageEstimator:
          ) = calculate_baseline_and_std_per_prompt(
              prompt_ids,
              rewards,
@@ -205,8 +231,65 @@ index 49e124d13..85f65944c 100644
 +
 +                valid_groups = int((group_valid_counts > 0).sum().item())
 +                denom_groups = max(valid_groups, 1)
-+                self.last_metrics["lean/train_pass_at_8"] = 1.0 - (
++                train_pass_at_8 = 1.0 - (
 +                    float(zero_verif_groups.sum().item()) / denom_groups
++                )
++                self.last_metrics["lean/train_pass_at_8"] = train_pass_at_8
++                # Tier 1 effective batch size (M5) & unbiased pass@k curve (M6)
++                c_list = group_verif_counts.tolist()
++                g_list = group_valid_counts.tolist()
++                active_verif_cnt = 0
++                interm_cnt = 0
++                u8_sum = 0.0
++                p1_vals: list[float] = []
++                p2_vals: list[float] = []
++                p4_vals: list[float] = []
++                cond_vals: list[float] = []
++                for c_g, g_g in zip(c_list, g_list):
++                    if g_g <= 0:
++                        continue
++                    p_g = float(c_g) / float(g_g)
++                    p1_vals.append(p_g)
++                    if g_g >= 2:
++                        p2_vals.append(_unbiased_pass_at_k(g_g, c_g, 2))
++                    if g_g >= 4:
++                        p4_vals.append(_unbiased_pass_at_k(g_g, c_g, 4))
++                    if c_g >= 1:
++                        cond_vals.append(p_g)
++                    if 1 <= c_g < g_g:
++                        active_verif_cnt += 1
++                    if (g_g >= 4 and 2 <= c_g <= min(6, g_g - 1)) or (
++                        g_g < 4 and 1 <= c_g < g_g
++                    ):
++                        interm_cnt += 1
++                    u8_sum += 1.0 - (p_g**8) - ((1.0 - p_g) ** 8)
++                train_pass_at_1 = (
++                    sum(p1_vals) / len(p1_vals) if p1_vals else 0.0
++                )
++                self.last_metrics["lean/active_verified_prompt_count"] = float(
++                    active_verif_cnt
++                )
++                self.last_metrics["lean/active_verified_group_frac"] = (
++                    float(active_verif_cnt) / denom_groups
++                )
++                self.last_metrics["lean/intermediate_difficulty_frac"] = (
++                    float(interm_cnt) / denom_groups
++                )
++                self.last_metrics["lean/expected_active_prompts_u8"] = u8_sum
++                self.last_metrics["lean/train_pass_at_1"] = train_pass_at_1
++                if p2_vals:
++                    self.last_metrics["lean/train_pass_at_2"] = sum(p2_vals) / len(
++                        p2_vals
++                    )
++                if p4_vals:
++                    self.last_metrics["lean/train_pass_at_4"] = sum(p4_vals) / len(
++                        p4_vals
++                    )
++                self.last_metrics["lean/train_pass8_minus_pass1"] = (
++                    train_pass_at_8 - train_pass_at_1
++                )
++                self.last_metrics["lean/train_cond_pass_rate_given_solved"] = (
++                    sum(cond_vals) / len(cond_vals) if cond_vals else 0.0
 +                )
 +                self.last_metrics["lean/zero_verified_penalty_group_fraction"] = (
 +                    float(zero_verif_pen_groups.sum().item()) / denom_groups
@@ -264,8 +347,444 @@ index 27168a6fa..9567700c8 100644
          }
          group_task_index = rollout_result.task_index
          if group_task_index is None:
+diff --git a/nemo_rl/algorithms/diversity_metrics.py b/nemo_rl/algorithms/diversity_metrics.py
+new file mode 100644
+index 000000000..3cb7dbedb
+--- /dev/null
++++ b/nemo_rl/algorithms/diversity_metrics.py
+@@ -0,0 +1,430 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Lightweight CPU-only diversity & Epoch-2 memorization diagnostics for GRPO (M9-M12).
++
++Computes within-group Vendi Scores (arXiv:2210.02410), ``<think>`` Distinct-4,
++across-batch Lean 4 tactic effective count ``exp(H_tactic)``, and cross-epoch
++prompt revisit / exact proof-hash repeat metrics directly inside the training step
++so all metrics log cleanly to the trainer's single W&B session (~50-70 ms/step CPU,
++0 ms GPU overhead).
++"""
++
++from __future__ import annotations
++
++import hashlib
++import math
++import re
++from collections import Counter, defaultdict
++from typing import Any
++
++import numpy as np
++
++THINK_BLOCK_RE = re.compile(
++    r"<\|out\|>think<\|hdr\|>(.*?)(?:<\|/out\|>|<\|out\|>)", re.DOTALL
++)
++REPLY_BLOCK_RE = re.compile(
++    r"<\|out\|>reply<\|hdr\|>(.*?)(?:<\|/out\|>|$)", re.DOTALL
++)
++FENCE_RE = re.compile(r"```(?:lean4?|)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
++LINE_COMMENT_RE = re.compile(r"--[^\n]*")
++BLOCK_COMMENT_RE = re.compile(r"/-.*?-/", re.DOTALL)
++WORD_RE = re.compile(r"[A-Za-z0-9_]+")
++WS_RE = re.compile(r"\s+")
++
++CANONICAL_LEAN_TACTICS: tuple[str, ...] = (
++    "simp_all",
++    "simp",
++    "aesop",
++    "omega",
++    "linarith",
++    "nlinarith",
++    "ring_nf",
++    "ring",
++    "norm_num",
++    "tauto",
++    "decide",
++    "positivity",
++    "polyrith",
++    "field_simp",
++    "rfl",
++    "trivial",
++    "exact",
++    "assumption",
++    "have",
++    "induction",
++    "rcases",
++    "cases",
++    "obtain",
++    "calc",
++    "by_contra",
++    "by_cases",
++    "use",
++    "exists",
++    "refine",
++    "suffices",
++    "intros",
++    "intro",
++    "constructor",
++    "funext",
++    "ext",
++    "congr",
++    "rewrite",
++    "rw",
++    "apply",
++    "specialize",
++    "match",
++    "contradiction",
++    "exfalso",
++    "push_neg",
++    "contrapose",
++    "split_ifs",
++    "gcongr",
++    "trans",
++    "norm_cast",
++    "push_cast",
++    "fin_cases",
++    "interval_cases",
++)
++
++_TACTIC_PATTERN = re.compile(
++    r"\b(" + "|".join(sorted(CANONICAL_LEAN_TACTICS, key=len, reverse=True)) + r")\b"
++)
++
++
++def extract_assistant_text(content: Any, roles: Any = None) -> str:
++    """Extract the assistant generation string from flat or chat message content."""
++    if isinstance(content, str):
++        return content
++    if isinstance(content, list) and content:
++        if len(content) == 1 and isinstance(content[0], list):
++            content = content[0]
++        if isinstance(content[0], dict):
++            for msg in reversed(content):
++                if isinstance(msg, dict) and msg.get("role") == "assistant":
++                    return str(msg.get("content") or "")
++            for msg in reversed(content):
++                if isinstance(msg, dict) and "content" in msg:
++                    return str(msg.get("content") or "")
++        if isinstance(content[0], str):
++            if isinstance(roles, list) and len(roles) == len(content):
++                for r, c in zip(reversed(roles), reversed(content)):
++                    if r == "assistant":
++                        return str(c or "")
++            for c in reversed(content):
++                if isinstance(c, str) and "<|out|>" in c:
++                    return c
++            if (
++                len(content) >= 3
++                and isinstance(content[-1], str)
++                and len(content[-1]) < 80
++                and "\n" not in content[-1]
++            ):
++                return str(content[-2] or "")
++            return str(content[-1] or "")
++    return ""
++
++
++def _split_think_and_reply(text: str) -> tuple[str, str]:
++    if not text:
++        return "", ""
++    m_think = THINK_BLOCK_RE.search(text)
++    m_reply = REPLY_BLOCK_RE.search(text)
++    think = m_think.group(1) if m_think else ""
++    reply = m_reply.group(1) if m_reply else ("" if m_think else text)
++    return think, reply
++
++
++def _extract_final_lean_body(reply: str) -> str:
++    if not reply:
++        return ""
++    blocks = FENCE_RE.findall(reply)
++    code = blocks[-1] if blocks else reply
++    code = BLOCK_COMMENT_RE.sub(" ", code)
++    code = LINE_COMMENT_RE.sub("", code)
++    assign_idx = code.find(":=")
++    if assign_idx != -1:
++        code = code[assign_idx + 2 :]
++    return code.strip()
++
++
++def _extract_tactic_sequence(proof_body: str) -> list[str]:
++    return _TACTIC_PATTERN.findall(proof_body) if proof_body else []
++
++
++def _normalize_proof_skeleton(proof_body: str) -> str:
++    tactics = _extract_tactic_sequence(proof_body)
++    if tactics:
++        return " ".join(tactics)
++    return WS_RE.sub(" ", proof_body).strip()
++
++
++def _normalized_proof_hash(proof_body: str) -> str:
++    norm = WS_RE.sub(" ", proof_body).strip()
++    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
++
++
++def vendi_score_from_vectors(vectors: list[np.ndarray]) -> float:
++    """Cosine-kernel Vendi Score in ``[1, n]`` (Friedman & Dieng, arXiv:2210.02410)."""
++    n = len(vectors)
++    if n <= 1:
++        return 1.0
++    mat = np.stack(vectors, axis=0).astype(np.float64)
++    norms = np.linalg.norm(mat, axis=1, keepdims=True)
++    valid = norms[:, 0] > 1e-12
++    normed = np.zeros_like(mat)
++    normed[valid] = mat[valid] / norms[valid]
++    k_mat = normed @ normed.T
++    np.clip(k_mat, 0.0, 1.0, out=k_mat)
++    np.fill_diagonal(k_mat, 1.0)
++    eigvals = np.linalg.eigvalsh(k_mat / float(n))
++    eigvals = eigvals[eigvals > 1e-12]
++    if eigvals.size == 0:
++        return 1.0
++    entropy = -float(np.sum(eigvals * np.log(eigvals)))
++    return float(math.exp(entropy))
++
++
++def _tactic_bigram_vector(tactics: list[str], dim: int = 256) -> np.ndarray:
++    vec = np.zeros(dim, dtype=np.float32)
++    if not tactics:
++        return vec
++    for t in tactics:
++        idx = int(hashlib.blake2b(t.encode("utf-8"), digest_size=4).hexdigest(), 16) % dim
++        vec[idx] += 1.0
++    for a, b in zip(tactics, tactics[1:]):
++        bg = f"{a}>{b}".encode("utf-8")
++        idx = int(hashlib.blake2b(bg, digest_size=4).hexdigest(), 16) % dim
++        vec[idx] += 1.0
++    return vec
++
++
++def _hashed_4gram_vector(text: str, dim: int = 2048, max_tokens: int = 2000) -> np.ndarray:
++    vec = np.zeros(dim, dtype=np.float32)
++    if not text:
++        return vec
++    words = WORD_RE.findall(text.lower())[:max_tokens]
++    if len(words) < 4:
++        for w in words:
++            idx = int(hashlib.blake2b(w.encode("utf-8"), digest_size=4).hexdigest(), 16) % dim
++            vec[idx] += 1.0
++        return vec
++    for i in range(len(words) - 3):
++        gram = " ".join(words[i : i + 4]).encode("utf-8")
++        idx = int(hashlib.blake2b(gram, digest_size=4).hexdigest(), 16) % dim
++        vec[idx] += 1.0
++    return vec
++
++
++def _within_group_distinct_n(texts: list[str], n: int = 4, max_tokens: int = 2000) -> float:
++    total = 0
++    unique: set[tuple[str, ...]] = set()
++    for t in texts:
++        words = WORD_RE.findall(t.lower())[:max_tokens]
++        if len(words) < n:
++            continue
++        for i in range(len(words) - n + 1):
++            unique.add(tuple(words[i : i + n]))
++            total += 1
++    if total == 0:
++        return 0.0
++    return float(len(unique)) / float(total)
++
++
++class DiversityMonitor:
++    """Stateful per-step M9-M12 diversity & Epoch-2 memorization tracker."""
++
++    def __init__(self) -> None:
++        self.prompt_seen_count: Counter[int] = Counter()
++        self.prompt_verified_hashes: dict[int, set[str]] = defaultdict(set)
++        self.baseline_step1: dict[str, float] | None = None
++
++    def process_batch(
++        self,
++        *,
++        contents: list[Any],
++        rewards: list[float],
++        sample_loss_mask: list[float] | None = None,
++        roles: list[Any] | None = None,
++        prompt_groups: list[Any] | None = None,
++        prompt_idxs: list[Any] | None = None,
++        lean_verified: list[float] | None = None,
++        num_generations_per_prompt: int = 8,
++        step: int = 1,
++    ) -> tuple[dict[str, float], list[str]]:
++        n_rows = len(contents)
++        if n_rows == 0:
++            return {}, []
++
++        g_size = max(1, int(num_generations_per_prompt))
++        groups: dict[Any, list[int]] = defaultdict(list)
++        for i in range(n_rows):
++            if prompt_groups is not None and i < len(prompt_groups):
++                gid = prompt_groups[i]
++            elif prompt_idxs is not None and i < len(prompt_idxs):
++                gid = prompt_idxs[i]
++            else:
++                gid = i // g_size
++            groups[gid].append(i)
++
++        proof_vendis: list[float] = []
++        verif_proof_vendis: list[float] = []
++        think_vendis: list[float] = []
++        think_distinct4s: list[float] = []
++
++        batch_tactic_counts: Counter[str] = Counter()
++        batch_verif_skeletons: list[str] = []
++
++        revisited_groups = 0
++        fresh_groups = 0
++        revisited_pass_rates: list[float] = []
++        fresh_pass_rates: list[float] = []
++        revisited_verif_total = 0
++        revisited_verif_hash_repeats = 0
++
++        for _gid, idxs in groups.items():
++            if sample_loss_mask is not None:
++                valid_idxs = [
++                    i for i in idxs if i < len(sample_loss_mask) and float(sample_loss_mask[i]) > 0.5
++                ]
++            else:
++                valid_idxs = idxs
++            if not valid_idxs:
++                valid_idxs = idxs
++
++            proof_vecs: list[np.ndarray] = []
++            verif_proof_vecs: list[np.ndarray] = []
++            think_vecs: list[np.ndarray] = []
++            think_texts: list[str] = []
++
++            group_verif_count = 0
++            group_verif_hashes: list[str] = []
++
++            for i in valid_idxs:
++                row_roles = roles[i] if roles is not None and i < len(roles) else None
++                text = extract_assistant_text(contents[i], row_roles)
++                think, reply = _split_think_and_reply(text)
++                body = _extract_final_lean_body(reply)
++                tactics = _extract_tactic_sequence(body)
++                if lean_verified is not None and i < len(lean_verified):
++                    is_verif = float(lean_verified[i]) > 0.5
++                else:
++                    is_verif = float(rewards[i]) > 0.0 if i < len(rewards) else False
++
++                pvec = _tactic_bigram_vector(tactics)
++                proof_vecs.append(pvec)
++                if think.strip():
++                    think_texts.append(think)
++                    think_vecs.append(_hashed_4gram_vector(think))
++
++                if is_verif:
++                    group_verif_count += 1
++                    verif_proof_vecs.append(pvec)
++                    batch_tactic_counts.update(tactics)
++                    skel = _normalize_proof_skeleton(body)
++                    if skel:
++                        batch_verif_skeletons.append(skel)
++                    if body:
++                        group_verif_hashes.append(_normalized_proof_hash(body))
++
++            if len(proof_vecs) >= 2:
++                proof_vendis.append(vendi_score_from_vectors(proof_vecs))
++            if len(verif_proof_vecs) >= 2:
++                verif_proof_vendis.append(vendi_score_from_vectors(verif_proof_vecs))
++            if len(think_vecs) >= 2:
++                think_vendis.append(vendi_score_from_vectors(think_vecs))
++                think_distinct4s.append(_within_group_distinct_n(think_texts, n=4))
++
++            if prompt_idxs is not None and idxs[0] < len(prompt_idxs) and prompt_idxs[idxs[0]] is not None:
++                pidx = int(prompt_idxs[idxs[0]])
++                g_pass = float(group_verif_count) / float(max(len(valid_idxs), 1))
++                if self.prompt_seen_count[pidx] > 0:
++                    revisited_groups += 1
++                    revisited_pass_rates.append(g_pass)
++                    prior_hashes = self.prompt_verified_hashes[pidx]
++                    for h in group_verif_hashes:
++                        revisited_verif_total += 1
++                        if h in prior_hashes:
++                            revisited_verif_hash_repeats += 1
++                else:
++                    fresh_groups += 1
++                    fresh_pass_rates.append(g_pass)
++                self.prompt_seen_count[pidx] += 1
++                self.prompt_verified_hashes[pidx].update(group_verif_hashes)
++
++        total_tac = sum(batch_tactic_counts.values())
++        if total_tac > 0:
++            probs = [c / total_tac for c in batch_tactic_counts.values()]
++            tac_entropy = -sum(p * math.log(p) for p in probs if p > 0.0)
++            batch_tactic_eff_count = float(math.exp(tac_entropy))
++        else:
++            batch_tactic_eff_count = 0.0
++
++        unique_skel_ratio = (
++            float(len(set(batch_verif_skeletons))) / float(len(batch_verif_skeletons))
++            if batch_verif_skeletons
++            else 0.0
++        )
++
++        metrics: dict[str, float] = {
++            "diversity/within_group_proof_vendi": (
++                float(np.mean(proof_vendis)) if proof_vendis else 0.0
++            ),
++            "diversity/within_group_verified_proof_vendi": (
++                float(np.mean(verif_proof_vendis)) if verif_proof_vendis else 0.0
++            ),
++            "diversity/within_group_think_vendi": (
++                float(np.mean(think_vendis)) if think_vendis else 0.0
++            ),
++            "diversity/within_group_think_distinct4": (
++                float(np.mean(think_distinct4s)) if think_distinct4s else 0.0
++            ),
++            "diversity/batch_tactic_eff_count": batch_tactic_eff_count,
++            "diversity/batch_unique_proof_skeleton_ratio": unique_skel_ratio,
++        }
++
++        total_tracked = revisited_groups + fresh_groups
++        if total_tracked > 0:
++            metrics["memorization/revisited_prompt_frac"] = (
++                float(revisited_groups) / float(total_tracked)
++            )
++            if revisited_pass_rates and fresh_pass_rates:
++                metrics["memorization/revisited_vs_fresh_pass_gap"] = float(
++                    np.mean(revisited_pass_rates) - np.mean(fresh_pass_rates)
++                )
++            if revisited_verif_total > 0:
++                metrics["memorization/exact_proof_hash_repeat_rate"] = (
++                    float(revisited_verif_hash_repeats) / float(revisited_verif_total)
++                )
++
++        if self.baseline_step1 is None:
++            self.baseline_step1 = dict(metrics)
++
++        alarms: list[str] = []
++        base = self.baseline_step1 or {}
++        if 0.0 < metrics["diversity/within_group_proof_vendi"] < 1.8:
++            alarms.append(f"M9_PROOF_VENDI_LOW({metrics['diversity/within_group_proof_vendi']:.2f}<1.8)")
++        if 0.0 < metrics["diversity/within_group_verified_proof_vendi"] < 1.3:
++            alarms.append(f"M9_VERIF_PROOF_VENDI_LOW({metrics['diversity/within_group_verified_proof_vendi']:.2f}<1.3)")
++        if 0.0 < metrics["diversity/within_group_think_vendi"] < 2.0:
++            alarms.append(f"M10_THINK_VENDI_LOW({metrics['diversity/within_group_think_vendi']:.2f}<2.0)")
++        if 0.0 < metrics["diversity/within_group_think_distinct4"] < 0.35:
++            alarms.append(f"M10_THINK_DISTINCT4_LOW({metrics['diversity/within_group_think_distinct4']:.3f}<0.35)")
++        base_tac = base.get("diversity/batch_tactic_eff_count", 0.0)
++        if step > 1 and base_tac > 0 and metrics["diversity/batch_tactic_eff_count"] < 0.65 * base_tac:
++            alarms.append(f"M11_TACTIC_MONOCULTURE({metrics['diversity/batch_tactic_eff_count']:.2f}<0.65*{base_tac:.2f})")
++        if metrics.get("memorization/revisited_vs_fresh_pass_gap", 0.0) > 0.08:
++            alarms.append(f"M12_REVISIT_PASS_GAP({metrics['memorization/revisited_vs_fresh_pass_gap']:+.3f}>+0.08)")
++        if metrics.get("memorization/exact_proof_hash_repeat_rate", 0.0) > 0.35:
++            alarms.append(f"M12_PROOF_HASH_REPEAT({metrics['memorization/exact_proof_hash_repeat_rate']:.3f}>0.35)")
++        return metrics, alarms
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index fadc119e1..2d063624f 100644
+index fadc119e1..2beed1240 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
 @@ -20,7 +20,7 @@ from collections.abc import Mapping
@@ -286,10 +805,74 @@ index fadc119e1..2d063624f 100644
      # Clipping bounds for normalized advantages to prevent extreme values
      # When set, advantages are clipped to [advantage_clip_low, advantage_clip_high] after normalization
      # Default: null (no clipping)
-@@ -2470,29 +2470,53 @@ def _build_async_grpo_train_data(
+@@ -2470,29 +2470,117 @@ def _build_async_grpo_train_data(
      return train_data
  
  
++def _compute_val_paired_pass_metrics(
++    all_message_logs: list[Any],
++    total_rewards: list[float],
++    all_frame_metrics: list[Any],
++) -> dict[str, float]:
++    """Online M13: paired pass@2 & pair verified agreement across repeated val rows (e.g. minif2f x2)."""
++    if not all_message_logs or len(all_message_logs) != len(total_rewards):
++        return {}
++    by_prompt: dict[str, list[bool]] = {}
++    for i, msgs in enumerate(all_message_logs):
++        prompt = ""
++        if isinstance(msgs, list):
++            for m in msgs:
++                if isinstance(m, dict) and m.get("role") == "user":
++                    prompt = str(m.get("content") or "")
++                    break
++        if not prompt:
++            continue
++        fm = all_frame_metrics[i] if i < len(all_frame_metrics) and isinstance(all_frame_metrics[i], dict) else None
++        if fm is not None and "lean/verified_rate" in fm:
++            is_verif = float(fm["lean/verified_rate"]) > 0.5
++        else:
++            is_verif = float(total_rewards[i]) > 0.0
++        by_prompt.setdefault(prompt, []).append(is_verif)
++    multi = [vs for vs in by_prompt.values() if len(vs) >= 2]
++    if not multi:
++        return {}
++    solved = [vs for vs in multi if any(vs)]
++    return {
++        "lean/val_pass_at_2": float(len(solved)) / float(len(multi)),
++        "lean/val_pair_verified_agreement": (
++            float(sum(1 for vs in solved if all(vs))) / float(len(solved))
++            if solved
++            else 0.0
++        ),
++    }
++
++
++def _finalize_entropy_metrics(metrics: dict[str, Any]) -> None:
++    """Finalize exact global entropy covariance & pos/neg-advantage NLL from token-normalized sums."""
++    adv_mean = metrics.pop("_ent_adv_mean", None)
++    lp_adv_mean = metrics.pop("_ent_lp_adv_mean", None)
++    pos_nll = metrics.pop("_ent_pos_nll_contrib", None)
++    pos_frac = metrics.pop("_ent_pos_tok_frac", None)
++    neg_nll = metrics.pop("_ent_neg_nll_contrib", None)
++    neg_frac = metrics.pop("_ent_neg_tok_frac", None)
++    mc_nll = metrics.get("entropy/mc_nll_unweighted")
++    if mc_nll is not None and adv_mean is not None and lp_adv_mean is not None:
++        # E[lp] = -mc_nll => Cov(lp, A) = E[lp * A] - E[lp] * E[A]
++        metrics["entropy/logprob_adv_cov"] = float(lp_adv_mean) + float(mc_nll) * float(
++            adv_mean
++        )
++    pos_val = None
++    if pos_nll is not None and pos_frac is not None and float(pos_frac) > 1e-12:
++        pos_val = float(pos_nll) / float(pos_frac)
++        metrics["entropy/mc_nll_pos_adv"] = pos_val
++    neg_val = None
++    if neg_nll is not None and neg_frac is not None and float(neg_frac) > 1e-12:
++        neg_val = float(neg_nll) / float(neg_frac)
++        metrics["entropy/mc_nll_neg_adv"] = neg_val
++    if pos_val is not None and neg_val is not None:
++        metrics["entropy/neg_minus_pos_nll_gap"] = neg_val - pos_val
++
++
 +def _combined_valid_mask(
 +    sample_mask: torch.Tensor, repeated_batch: Any
 +) -> torch.Tensor:
@@ -348,7 +931,16 @@ index fadc119e1..2d063624f 100644
      rows = torch.nonzero(has_signal).flatten()
      padding = (-rows.numel()) % multiple if rows.numel() else multiple
      if padding:
-@@ -3822,13 +3846,9 @@ def _grpo_train_impl(
+@@ -3164,6 +3252,8 @@ def _grpo_train_impl(
+     timeout.start_iterations()
+     memory_tracker = MemoryTracker()
+ 
++    from nemo_rl.algorithms.diversity_metrics import DiversityMonitor
++    diversity_monitor = DiversityMonitor()
+     kv_scales_cache = None  # Cache reused for computed kv scales
+ 
+     assert policy_generation is not None
+@@ -3822,13 +3912,9 @@ def _grpo_train_impl(
                      sample_mask = train_data["sample_mask"]
                      mask = token_mask * sample_mask.unsqueeze(-1)
  
@@ -365,7 +957,68 @@ index fadc119e1..2d063624f 100644
                      train_data["advantages"] = adv_estimator.compute_advantage(
                          prompt_ids=prompt_ids_for_adv,
                          rewards=rewards,
-@@ -5612,6 +5632,9 @@ def async_grpo_train(
+@@ -4039,6 +4125,7 @@ def _grpo_train_impl(
+                     else:
+                         print(f"Skipping aggregation for {k} ({type(v)})")
+ 
++                _finalize_entropy_metrics(metrics)
+                 metrics.update(rollout_metrics)
+                 metrics["generation_logger_metrics"] = generation_logger_metrics
+                 total_valid_tokens += metrics["global_valid_toks"]
+@@ -4205,6 +4292,27 @@ def _grpo_train_impl(
+                     ].tolist()
+                     log_data["prev_logprobs"] = train_data["prev_logprobs"].tolist()
+ 
++                try:
++                    _lv = repeated_batch["lean_verified"] if "lean_verified" in repeated_batch else None
++                    _div_m, _div_alarms = diversity_monitor.process_batch(
++                        contents=log_data["content"],
++                        roles=flat_messages.get("role", None),
++                        rewards=log_data["rewards"],
++                        sample_loss_mask=log_data["sample_loss_mask"],
++                        prompt_idxs=(
++                            repeated_batch["idx"].tolist()
++                            if "idx" in repeated_batch and hasattr(repeated_batch["idx"], "tolist")
++                            else (list(repeated_batch["idx"]) if "idx" in repeated_batch else None)
++                        ),
++                        lean_verified=_lv.tolist() if hasattr(_lv, "tolist") else _lv,
++                        num_generations_per_prompt=master_config.grpo.num_generations_per_prompt,
++                        step=total_steps + 1,
++                    )
++                    metrics.update(_div_m)
++                    if _div_alarms:
++                        print(f"[diversity step={total_steps + 1}] ALARMS: {', '.join(_div_alarms)}", flush=True)
++                except Exception as _div_err:
++                    print(f"diversity metrics skipped ({_div_err!r})", flush=True)
+                 logger.log_batched_dict_as_jsonl(
+                     log_data, f"train_data_step{total_steps + 1}.jsonl"
+                 )
+@@ -4623,6 +4731,14 @@ def validate(
+                 frame_values.setdefault(name, []).append(value)
+         for name, values in frame_values.items():
+             val_metrics[f"frames/{name}"] = sum(values) / len(values)
++        try:
++            val_metrics.update(
++                _compute_val_paired_pass_metrics(
++                    all_message_logs, total_rewards, all_frame_metrics
++                )
++            )
++        except Exception as _val_pair_err:
++            print(f"val paired pass@2 metrics skipped ({_val_pair_err!r})", flush=True)
+ 
+         # Print sample conversations only once at the end of validation
+         try:
+@@ -5074,6 +5190,9 @@ def async_grpo_train(
+     # enabled (per_step omits it) — see docs/observability/span-groups.md.
+     _tc_trace_carrier = current_trace_carrier()
+ 
++    from nemo_rl.algorithms.diversity_metrics import DiversityMonitor
++    diversity_monitor = DiversityMonitor()
++
+     # Initialize trajectory collector with synchronized collection
+     trajectory_collector = AsyncTrajectoryCollector.options(
+         runtime_env=_tc_runtime_env
+@@ -5612,6 +5731,9 @@ def async_grpo_train(
                              * policy.sharding_annotations.get_axis_size(
                                  "data_parallel"
                              ),
@@ -375,7 +1028,7 @@ index fadc119e1..2d063624f 100644
                          ).tolist()
                          rollout_metrics["zero_advantage_rows_skipped"] = (
                              train_data.size - len(train_rows)
-@@ -5734,13 +5757,9 @@ def async_grpo_train(
+@@ -5734,13 +5856,9 @@ def async_grpo_train(
                      sample_mask = train_data["sample_mask"]
                      mask = token_mask * sample_mask.unsqueeze(-1)
  
@@ -392,14 +1045,19 @@ index fadc119e1..2d063624f 100644
                      train_data["advantages"] = adv_estimator.compute_advantage(
                          prompt_ids=prompt_ids_for_adv,
                          rewards=rewards,
-@@ -5764,6 +5783,51 @@ def async_grpo_train(
+@@ -5764,6 +5882,56 @@ def async_grpo_train(
                          and adv_estimator.last_metrics
                      ):
                          rollout_metrics.update(adv_estimator.last_metrics)
 +                    # Gate #3 async staleness & refits_crossed summary metrics
-+                    if trajectory_versions:
++                    _traj_versions = (
++                        sample_result.get("trajectory_versions")
++                        if isinstance(sample_result, dict)
++                        else None
++                    )
++                    if _traj_versions:
 +                        ages = [
-+                            max(0, int(step) - int(v)) for v in trajectory_versions
++                            max(0, int(step) - int(v)) for v in _traj_versions
 +                        ]
 +                        rollout_metrics["async/avg_trajectory_age"] = sum(ages) / len(
 +                            ages
@@ -444,6 +1102,54 @@ index fadc119e1..2d063624f 100644
                      del prompt_ids_for_adv
  
                      # Log advantages stats
+@@ -6048,6 +6216,7 @@ def async_grpo_train(
+                 flat_token_mask = flat_messages["token_loss_mask"]
+                 # Save content for logging before deleting flat_messages
+                 flat_messages_content = flat_messages.get("content", [])
++                flat_messages_roles = flat_messages.get("role", [])
+                 del flat_messages
+ 
+                 # Filter advantages using token mask (only valid response tokens)
+@@ -6109,6 +6278,7 @@ def async_grpo_train(
+                         metrics[k] = np.mean(v).item()
+                     else:
+                         metrics[k] = np.sum(v).item()
++                _finalize_entropy_metrics(metrics)
+                 metrics.update(rollout_metrics)
+                 if generation_logger_metrics is not None:
+                     metrics["generation_logger_metrics"] = generation_logger_metrics
+@@ -6342,12 +6512,31 @@ def async_grpo_train(
+                         "generation_logprobs"
+                     ].tolist()
+                     log_data["prev_logprobs"] = train_data["prev_logprobs"].tolist()
++                try:
++                    _lv = repeated_batch["lean_verified"] if "lean_verified" in repeated_batch else None
++                    _div_m, _div_alarms = diversity_monitor.process_batch(
++                        contents=log_data["content"],
++                        roles=flat_messages_roles,
++                        rewards=log_data["rewards"],
++                        sample_loss_mask=log_data["sample_loss_mask"],
++                        prompt_groups=log_data.get("prompt_group"),
++                        prompt_idxs=log_data.get("prompt_idx"),
++                        lean_verified=_lv.tolist() if hasattr(_lv, "tolist") else _lv,
++                        num_generations_per_prompt=master_config.grpo.num_generations_per_prompt,
++                        step=step + 1,
++                    )
++                    metrics.update(_div_m)
++                    if _div_alarms:
++                        print(f"[diversity step={step + 1}] ALARMS: {', '.join(_div_alarms)}", flush=True)
++                except Exception as _div_err:
++                    print(f"diversity metrics skipped ({_div_err!r})", flush=True)
+                 logger.log_batched_dict_as_jsonl(
+                     log_data, f"train_data_step{step + 1}.jsonl"
+                 )
+                 del log_data
+             del train_data
+             del flat_messages_content
++            del flat_messages_roles
+ 
+             timing_metrics: dict[str, float] = timer.get_timing_metrics(
+                 reduction_op="sum"
 diff --git a/nemo_rl/algorithms/grpo_sync.py b/nemo_rl/algorithms/grpo_sync.py
 index 39347e07e..d2ab71f6e 100644
 --- a/nemo_rl/algorithms/grpo_sync.py
@@ -462,7 +1168,7 @@ index 39347e07e..d2ab71f6e 100644
                          logprobs_policy=prev_logprobs,
                          logprobs_reference=reference_policy_logprobs,
 diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
-index 95c1b429c..b45d4bf0a 100755
+index 95c1b429c..d3a4168fe 100755
 --- a/nemo_rl/algorithms/loss/loss_functions.py
 +++ b/nemo_rl/algorithms/loss/loss_functions.py
 @@ -12,7 +12,9 @@
@@ -475,7 +1181,28 @@ index 95c1b429c..b45d4bf0a 100755
  import warnings
  from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, TypeVar
  
-@@ -738,6 +740,76 @@ class ClippedPGLossFn(LossFunction):
+@@ -414,6 +416,20 @@ class ClippedPGLossFn(LossFunction):
+             "policy_kl_error": MetricNormalizer.TOKENS,
+             "js_divergence_error": MetricNormalizer.TOKENS,
+             "approx_entropy": MetricNormalizer.TOKENS,
++            # Lean v3 Gate #3 IS-tail & entropy-mechanism diagnostics (all token-normalized
++            # so summing across microbatches / DP / CP ranks recovers exact global expectations).
++            "is_oob_ratio_icepop_05_20": MetricNormalizer.TOKENS,
++            "is_ratio_gt2_frac": MetricNormalizer.TOKENS,
++            "is_ratio_lt05_frac": MetricNormalizer.TOKENS,
++            "entropy/mc_nll_unweighted": MetricNormalizer.TOKENS,
++            "entropy/low_entropy_tok_frac": MetricNormalizer.TOKENS,
++            "entropy/high_cov_tok_frac": MetricNormalizer.TOKENS,
++            "_ent_adv_mean": MetricNormalizer.TOKENS,
++            "_ent_lp_adv_mean": MetricNormalizer.TOKENS,
++            "_ent_pos_nll_contrib": MetricNormalizer.TOKENS,
++            "_ent_pos_tok_frac": MetricNormalizer.TOKENS,
++            "_ent_neg_nll_contrib": MetricNormalizer.TOKENS,
++            "_ent_neg_tok_frac": MetricNormalizer.TOKENS,
+             # Keyed on sequence_level_importance_ratios, NOT loss_type.
+             "sampling_importance_ratio": (
+                 MetricNormalizer.SEQUENCES
+@@ -738,6 +754,132 @@ class ClippedPGLossFn(LossFunction):
          # whose importance weight falls outside the truncation bounds. Each microbatch
          # contributes its out-of-bounds count divided by the *global* valid token/seq
          # count, so the np.sum aggregation in grpo.py recovers the correct global fraction.
@@ -497,6 +1224,62 @@ index 95c1b429c..b45d4bf0a 100755
 +                ).item(),
 +                "is_ratio_lt05_frac": masked_mean(
 +                    (_raw_is_diag < 0.5).float(),
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++            }
++            # Tier 1 entropy-mechanism diagnostics (M1-M4: arXiv:2505.22617, arXiv:2511.05993).
++            _curr_lp_diag = torch.nan_to_num(
++                curr_logprobs.detach().float(), nan=0.0, posinf=0.0, neginf=0.0
++            )
++            _adv_diag = torch.nan_to_num(
++                advantages.detach().float(), nan=0.0, posinf=0.0, neginf=0.0
++            )
++            _pos_adv_ind = (_adv_diag > 0.0).float()
++            _neg_adv_ind = (_adv_diag < 0.0).float()
++            _entropy_diag_metrics = {
++                "entropy/mc_nll_unweighted": masked_mean(
++                    -_curr_lp_diag,
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "entropy/low_entropy_tok_frac": masked_mean(
++                    (_curr_lp_diag > -0.05).float(),
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "entropy/high_cov_tok_frac": masked_mean(
++                    ((_curr_lp_diag > -0.10) & (_adv_diag > 0.0)).float(),
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "_ent_adv_mean": masked_mean(
++                    _adv_diag,
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "_ent_lp_adv_mean": masked_mean(
++                    _curr_lp_diag * _adv_diag,
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "_ent_pos_nll_contrib": masked_mean(
++                    (-_curr_lp_diag) * _pos_adv_ind,
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "_ent_pos_tok_frac": masked_mean(
++                    _pos_adv_ind,
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "_ent_neg_nll_contrib": masked_mean(
++                    (-_curr_lp_diag) * _neg_adv_ind,
++                    mask,
++                    global_normalization_factor=global_valid_toks,
++                ).item(),
++                "_ent_neg_tok_frac": masked_mean(
++                    _neg_adv_ind,
 +                    mask,
 +                    global_normalization_factor=global_valid_toks,
 +                ).item(),
@@ -552,11 +1335,12 @@ index 95c1b429c..b45d4bf0a 100755
          if self.truncated_importance_sampling_ratio is not None:
              if self.truncated_importance_sampling_type == "tis":
                  tis_min = self.truncated_importance_sampling_ratio_min
-@@ -939,6 +1011,7 @@ class ClippedPGLossFn(LossFunction):
+@@ -939,6 +1081,8 @@ class ClippedPGLossFn(LossFunction):
                  "num_valid_samples": sample_mask.sum().item(),
                  "approx_entropy": seq_entropy_approx.item(),
                  **_is_filter_metrics,
 +                **_is_tail_metrics,
++                **_entropy_diag_metrics,
                  "positive_nll_loss": nll_loss.item(),
              },
          )
@@ -639,10 +1423,10 @@ index d42f71129..338511cef 100644
              return False
          return bind_to_gpu_numa(gpu_id)
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index 6170a4994..05a404fd1 100644
+index 6170a4994..44e3f15c8 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -755,6 +755,28 @@ class MegatronPolicyWorkerImpl(
+@@ -755,6 +755,29 @@ class MegatronPolicyWorkerImpl(
          log_gpu_memory_diagnostics(
              label="after_model_setup", worker_type="MegatronPolicyWorker"
          )
@@ -654,12 +1438,13 @@ index 6170a4994..05a404fd1 100644
 +                    if "output_layer" in n or "lm_head" in n
 +                ]
 +                if _lm_head or self.rank == 0:
-+                    opt_cfg = self.megatron_cfg.get("optimizer", {})
-+                    sched_cfg = self.megatron_cfg.get("scheduler", {})
++                    mcfg = self.cfg.get("megatron_cfg", {}) if isinstance(getattr(self, "cfg", None), dict) else {}
++                    opt_cfg = mcfg.get("optimizer", {}) if isinstance(mcfg, dict) else {}
++                    sched_cfg = mcfg.get("scheduler", {}) if isinstance(mcfg, dict) else {}
 +                    print(
 +                        f"[GATE2/4][Megatron rank={self.rank}] lm_head={_lm_head} "
-+                        f"defer_fp32_logits={self.megatron_cfg.get('defer_fp32_logits')} "
-+                        f"fp32_lm_head={self.megatron_cfg.get('fp32_lm_head')} "
++                        f"defer_fp32_logits={mcfg.get('defer_fp32_logits')} "
++                        f"fp32_lm_head={mcfg.get('fp32_lm_head')} "
 +                        f"lr={opt_cfg.get('lr')} min_lr={opt_cfg.get('min_lr')} "
 +                        f"warmup={sched_cfg.get('lr_warmup_iters')} "
 +                        f"decay_iters={sched_cfg.get('lr_decay_iters')} "
@@ -672,5 +1457,5 @@ index 6170a4994..05a404fd1 100644
          # Set the param sync function for the model if needed
          if param_sync_func is not None:
 -- 
-2.37.1 (Apple Git-137.1)
+2.43.0
 
