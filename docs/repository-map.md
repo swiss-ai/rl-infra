@@ -85,7 +85,11 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `chat/scripts/check_rubric_judge.sh`, `.py` | check | The rubric judge model on one GPU, scored with Gym's rubric_judge prompts, before a run |
 | `tool-use/archive/workplace-assistant-sft.yaml` | history | Tool calls on Gym's workplace assistant (27 simulated tools) |
 | `lean/archive/lean-sft.yaml` | history | Lean 4 proving with Gym math_formal_lean |
-| `medical/`, `safety/`, `knowledge/`, `translation/` `base.yaml` | template | Placeholders: medical multiple choice; safety, knowledge and translation graded by the shared judge |
+| `knowledge/base.yaml` | run | Knowledge expert (factuality, calibration, QA) official run: Chonk SFT v0.3 at 128K, the factuality grader on Gym with the Qwen3.8-27B judge pool, its mix's `task.yaml` from the store in `defaults` |
+| `knowledge/dev/port-16k-budget.yaml`, `long-128k.yaml` | run | The port check (run 3's mix at 16K, budget size) and the long-context smoke (long MuSiQue at 128K) |
+| `knowledge/scripts/mix_task.py`, `stage_judge.sh` | setup | A mix's `task.yaml` from its folder in the store (with checks of its rows); the judge model into the store |
+| `knowledge/README.md` | doc | The knowledge expert's files, its store and how a run is put together |
+| `medical/`, `safety/`, `translation/` `base.yaml` | template | Placeholders: medical multiple choice; safety and translation graded by the shared judge |
 
 ## `shared/` (pieces the task files take in; not experts)
 
@@ -161,9 +165,9 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `diagnostics/check_env.sh`, `check_env_job.sh` | check | Stack sanity check on one GPU node; `check_env_job.sh` runs it, the others here or a repository script as a one-node job |
 | `setup/download_model.sh` | setup | Downloads an HF repository from a compute node |
 | `patches/ray-sub/` (2) | run | NeMo-RL's `ray.sub` for the Alps container engine / pyxis, applied first |
-| `patches/nemo-rl/0001-0067` (59) | run | Our NeMo-RL changes on top of the pin, applied in order |
+| `patches/nemo-rl/0001-0071` (63), `0100-0103` | run | Our NeMo-RL changes on top of the pin, applied in order; 0100-0103 are the knowledge expert's (the numbers of the factuality fork, after everyone else's) |
 | `patches/megatron/` (7) | run | Megatron-LM-MoE: optimizer and checkpoint fixes, 0007 = KCP context parallelism for the KDA layers |
-| `patches/gym/` (15), `automodel/` (2), `vllm/` (1) | run / setup | Changes to Gym, Automodel, the vLLM Apertus 2 model |
+| `patches/gym/` (17), `automodel/` (2), `vllm/` (1) | run / setup | Changes to Gym (0100: the knowledge expert's factuality server), Automodel, the vLLM Apertus 2 model |
 
 ## Still out of place (next cleanup steps)
 

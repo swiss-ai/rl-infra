@@ -1,0 +1,8 @@
+# Long context at 128K: base.yaml's run on a smoke mix with long MuSiQue rows up to 122,880 prompt tokens (unprobed,
+# every rung, multi-hop at thinking high and hops at low) next to run 3's tasks, on 8 trainer + 8 vLLM + 2 judge
+# nodes (CP 16 with KCP). It measures step time and memory at 128K and whether the longest prompts generate, grade
+# and train. How the smoke mix is built: ../README.md.
+#   DEBUG=1 bash run.sh experts/knowledge/dev/long-128k.yaml grpo.max_num_steps=4
+defaults:
+  - ../base.yaml
+  - /capstor/store/cscs/swissai/infra01/datasets/factuality-expert/rl/mixes/smoke-long/v1/task.yaml

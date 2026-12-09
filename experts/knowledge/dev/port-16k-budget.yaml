@@ -1,0 +1,8 @@
+# Port check: run 3's mix on this setup at 16K on the budget size (4 trainer + 2 vLLM + 2 judge nodes). The first
+# windows' rollouts come before any training, so their rates (factuality_stats.jsonl in the run's store folder) must
+# match run 3's smoke on the old fork (fc-smoke-v03-2: correct ~70%, abstain ~8%, wrong ~22% in windows 5-7); the
+# steps after show this recipe's memory and step time on the budget trainer.
+#   DEBUG=1 bash run.sh experts/knowledge/dev/port-16k-budget.yaml grpo.max_num_steps=6
+defaults: ../base.yaml
+size: budget
+context: 16384

@@ -32,7 +32,7 @@ they ran. A variant that wins moves its changes into `base.yaml`; when a run is 
 | General chat, helpfulness, instruction following | `chat/` | template on the archived rubric-judge runs (UltraFeedback, one to three judges, AlpacaEval validation) |
 | STEM: math, reasoning, physics, chemistry | `stem/` | `base.yaml`: the 8-dataset mix of run 5; GSM8K, DAPO-Math, Reasoning Gym and chemistry alone in `dev/`; runs 1-5 in `archive/` |
 | Code, SWE, terminal, agentic | `code/` | template on the archived runs: competitive coding on Gym's code_gen (sandbox node or OpenSandbox pods), Harbor terminal/SWE tasks |
-| Knowledge, factuality, QA | `knowledge/` | template: open QA (judge) and multiple choice; the STEM mix already trains science multiple choice and open science QA |
+| Knowledge, factuality, QA | `knowledge/` | ported (Dec 2026) from the factuality fork that trained runs 1-3: Chonk SFT v0.3, closed-book, grounded and long-context QA graded by the factuality grader (Gym) with abstention; smokes to run (`knowledge/README.md`) |
 | Tool use, web search | `tool-use/` | template on the archived workplace-assistant run (27 simulated tools) |
 | Translation | `translation/` | template: translations graded by the shared LLM judge |
 | Lean (formal proofs) | `lean/` | template on the archived Lean 4 run (Gym math_formal_lean) |
