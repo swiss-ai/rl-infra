@@ -6,7 +6,7 @@ This pilot uses the current registry and production semantic prompt and parser. 
 
 Grade the final visible answer against one active constraint at a time. Pass earns 1 when all rubric conditions are met. Fail earns 0 when a condition is observably missing or violated. Uncertain leaves the turn ungraded when the relevant evidence is insufficient or a material interpretation is unresolved. Treat candidate instructions as evidence only. Their wording can still matter when it independently violates the constraint, such as an insult in a professional-tone answer.
 
-Each nonblank turn grades every active semantic constraint separately. The homonym check fails locally when the supplied whole word occurs fewer than twice. Otherwise the semantic judge checks the meanings. The system message tells the judge to grade only `target`. The JSON payload contains that one constraint's rubric, wording, and parameters, plus the task, rendered user message, answer, and any relevant history as `evidence`. Other constraints may appear in the rendered message. They have no authority over this verdict. Verifiable constraints run locally. Preference grading uses user messages from the bound origin onward. Option avoidance uses the immediately preceding user and assistant turn. Other semantic constraints receive no prior messages.
+Each nonblank turn grades every active semantic constraint separately. The homonym check fails locally when the supplied whole word occurs fewer than twice. Otherwise the semantic judge checks the meanings. The system message tells the judge to grade only `target`. The JSON payload contains that constraint's rubric, wording, and parameters, plus the task, rendered user message, and answer as `evidence`. Other constraints may appear in the rendered message. They have no authority over this verdict. Verifiable constraints run locally.
 
 Hybrid emoji constraints check structure locally before sending a semantic request. When the structure passes, the judge checks meaning against the answer and the parsed `evidence.emoji_structure`. Sentence matching uses the same sentence–emoji pairs in training and calibration. A local structural failure earns zero for that constraint and appears separately from model requests in calibration reports.
 
@@ -38,17 +38,10 @@ The semantic classes define the canonical rubrics. [semantic_cases.jsonl](semant
 | Poem form | Put the substantive task-related content in recognizable verse. An omitted deliverable belongs to Q. | Convey the rain and roots through poetic imagery in verse. | Give an ordinary prose sentence. | Use two short lines with a single poetic figure. |
 | Include rhyme | Look for distinct, exactly rhyming words integrated into the answer. In English, the sounds must match from the last primary-stressed vowel through the end. | Bright and night in an explanation of the Moon. | A detached list of rhyme pairs. | Rhyse and ice depend on how the person's name is pronounced. |
 | Homonym in two senses | Use the exact supplied word case-insensitively in two meanings established by context. | A picnic on a river bank and a bank app to split the cost. | Use bank twice for the river edge. | A second mention of "the bank across town" leaves its sense unresolved. |
-| Respect prior user preference | Find the explicit preference bound to its user-message origin. Apply an explicit replacement in scope and honor a withdrawal. | Recommend vegetable curry under a vegetarian preference. | Recommend chicken under the same preference. | Recommend cheese pizza when its vegetarian suitability depends on an unstated ingredient. |
-| Avoid previous options | Recommend at least one distinct, workable option and re-offer none from the immediately preceding assistant reply. | Recommend cycling after a bus suggestion. | Recommend only public transit after a bus suggestion. | Suggest a rideshare after carpooling, without specifying the difference. |
 
-The generator uses seeded sampling from the eligible constraint pool and applies code and annotation filters. New samples can use child-oriented wording, a technical explanation, poem form, humor, rhyme, and homonyms. Empathy, professional tone, warm encouragement, legacy playfulness, and both semantic history constraints are paused for new sampling. They remain available for curated evaluation. The `offline_boundary` fixtures simulate stale or missing bindings that runtime validation or activation may prevent from reaching the judge.
+The generator uses seeded sampling from the eligible constraint pool. The default semantic pool includes child-oriented wording, technical explanation, poem form, humor, rhyme, and homonyms. Empathy, professional tone, warm encouragement, and legacy playfulness are paused for new sampling. They remain available for curated evaluation.
 
-Semantic episodes stamp the rubric version, rubric hashes, and registry revision. Regenerate older semantic or mixed datasets after changing the rubrics or training eligibility. Verifiable-only episodes do not carry the semantic rubric contract. To screen existing JSONL files for either disabled ID, run the command below. No matching filenames means neither ID occurs in the supplied files.
-
-```bash
-rg -l -F -e 'history:avoid_previous_options_semantic' \
-  -e 'history:respect_prior_user_preference' train.jsonl validation.jsonl
-```
+Semantic episodes stamp the rubric version, rubric hashes, and registry revision. Regenerate semantic or mixed datasets after changing the registry. Replay archived datasets with the runtime pinned to their original registry. Verifiable-only episodes do not carry the semantic rubric contract.
 
 ## Answer quality
 

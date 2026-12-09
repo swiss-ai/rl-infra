@@ -31,7 +31,6 @@ from resources_servers.ifgym.judge import (
 from resources_servers.ifgym.judge_prompts import CONSTRAINT_SYSTEM_PROMPT, QUALITY_SYSTEM_PROMPT
 
 HERE = Path(__file__).resolve().parent
-PREFERENCE = "history:respect_prior_user_preference"
 DEFAULT_ADEQUACY_MIN_QUALITY = 0.75
 VERDICTS = {"pass", "fail", "uncertain"}
 REQUEST_OPTIONS = {"max_tokens", "max_completion_tokens", "reasoning_effort", "chat_template_kwargs"}
@@ -61,14 +60,7 @@ def semantic_context(case):
         "parameters": kwargs,
         "instruction_as_shown": case.get("instruction_as_shown", shown),
     }
-    if cid == PREFERENCE:
-        target["preference_binding"] = case["preference_binding"]
-        start = target["preference_binding"]["origin_turn"]
-        history = [m for m in messages if m["turn"] >= start and m["role"] == "user"]
-    elif cid.startswith("history:"):
-        history = messages[-2:]
-    else:
-        history = []
+    history = messages[-2:] if cid.startswith("history:") else []
     return {
         "target": target,
         "evidence": {
@@ -77,7 +69,6 @@ def semantic_context(case):
             "current_user_message": case.get("rendered_prompt", case["task"] + "\n" + shown),
             "candidate_response": case["answer"],
             "relevant_history": history,
-            "binding_evidence": [],
         },
     }
 

@@ -7,8 +7,8 @@ Updated 2026-12-08. Read this before changing training, rewards or judge setup. 
 - Parent checkout: `/users/emma_anastassova/if-gym`. `clariden-rl-infra-restructure` was created from `non-verifiable-if`; Emma then requested that `non-verifiable-if` be fast-forwarded to the same integration. Both contain this setup. Check the active branch before working and continue on the branch Emma selects. Leave `emma` as an archive; no rebase is needed to preserve this work.
 - Submodule: `rl-infra`, branch **`ifgym`**, upstream `swiss-ai/rl-infra`. This branch contains the restructure integration and IF additions. Do not push to upstream `restructure` or `main`.
 - Gym submodule: `Gym`, IF branch `non-verifiable-if`, fork `nutemmax/Gym`, upstream NVIDIA-NeMo/Gym.
-- Commit small, targeted changes with short lowercase messages. Push `rl-infra/ifgym` first, then commit and push its pin on the parent branch. Do not introduce new branch names containing `codex`.
-- The obsolete local RLI branch `codex/ifgym-integration-20261107` was fully contained in `ifgym` and removed. Its old tip was `dd293815e69f2974ae069a10faef1a997c6fc81f`; no matching remote branch remained at inspection.
+- Commit small, targeted changes with short lowercase messages. Push `rl-infra/ifgym` first, then commit and push its pin on the parent branch.
+- The obsolete integration branch was fully contained in ifgym and removed. Its old tip was dd293815e69f2974ae069a10faef1a997c6fc81f.
 
 **Within rl-infra, edit only `experts/instruction-following/`, except necessary backend patches.** Do not change common code, shared Markdown, other experts or other authors' patches. In particular, do not add IF sections to `docs/repository-map.md`, the root README or `experts/README.md`. Emma's restriction overrides general instructions asking for shared registry documentation. Document IF work here instead.
 
@@ -186,7 +186,7 @@ The code already has a semantic-constraint implementation. Inspect it before rep
 | `Gym/resources_servers/ifgym/episode.py` | Combines deterministic and semantic grades per turn |
 | `Gym/responses_api_agents/ifgym_agent/app.py` | Scalar episode aggregation and turn-reward reporting |
 
-There are 11 registered semantic types, 10 training-eligible by default: professional, warm, empathetic and playful tone; explaining for a child; technical explanation; poem form; rhyme; two senses of a homonym; respect for prior user preferences; and semantic avoidance of prior options. The last type is currently marked training-ineligible. Confirm actual registry IDs before editing datasets.
+The instruction registry is the source of truth for judge-graded constraints and training eligibility. The default semantic pool includes child-oriented wording, technical explanation, poem form, humor, rhyme, and homonyms. Calibration-only constraints require an explicit opt-in when generating data.
 
 ### Required reward
 
