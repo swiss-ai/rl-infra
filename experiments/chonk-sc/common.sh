@@ -655,7 +655,7 @@ check_gym_agents() {
                 && ok "Gym patch 0056: CODEX_HOME outside /logs/agent (/installed-agent/codex-home)" \
                 || bad "Gym patch 0056 missing (CODEX_HOME in custom_agents/codex_nemo_gym.py)" ;;
         openhands)
-            [[ -f "${ca}/openhands_pod/install-openhands-bundle.sh.j2" ]] && grep -q "class OpenhandsNemoGym" "${ca}/openhands_nemo_gym.py" 2>/dev/null \
+            [[ -f "${ca}/openhands_pod/install-openhands-bundle.sh.j2" ]] && grep -q "class OpenHandsNemoGym" "${ca}/openhands_nemo_gym.py" 2>/dev/null \
                 && ok "Gym patch 0059: OpenhandsNemoGym (uploaded SDK bundle from fetch-openhands.sh, BYOK at policy_model)" \
                 || bad "Gym patch 0059 missing (OpenhandsNemoGym, custom_agents/openhands_pod/install-openhands-bundle.sh.j2)"
             # capture: the OpenHands malformed-tool-call sentinel recognized in the fingerprint
