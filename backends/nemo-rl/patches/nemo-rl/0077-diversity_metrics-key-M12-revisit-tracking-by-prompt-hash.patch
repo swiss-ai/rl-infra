@@ -1,0 +1,118 @@
+From ef9231bf5af2653927cce66bb0f52e266bc55c12 Mon Sep 17 00:00:00 2001
+From: Lean RL v3 <lean-rl@swiss-ai.org>
+Date: Wed, 9 Dec 2026 18:24:15 +0100
+Subject: [PATCH] diversity_metrics: key M12 revisit tracking by user prompt
+ hash
+
+---
+ nemo_rl/algorithms/diversity_metrics.py | 40 ++++++++++++++++++++-----
+ nemo_rl/algorithms/grpo.py              | 10 ++-----
+ 2 files changed, 36 insertions(+), 14 deletions(-)
+
+diff --git a/nemo_rl/algorithms/diversity_metrics.py b/nemo_rl/algorithms/diversity_metrics.py
+index 3cb7dbedb..23b2b3129 100644
+--- a/nemo_rl/algorithms/diversity_metrics.py
++++ b/nemo_rl/algorithms/diversity_metrics.py
+@@ -135,6 +135,25 @@ def extract_assistant_text(content: Any, roles: Any = None) -> str:
+     return ""
+ 
+ 
++def extract_user_prompt_text(content: Any, roles: Any = None) -> str:
++    """Extract the user prompt string from flat or chat message content."""
++    if isinstance(content, list) and content:
++        if len(content) == 1 and isinstance(content[0], list):
++            content = content[0]
++        if isinstance(content[0], dict):
++            for msg in content:
++                if isinstance(msg, dict) and msg.get("role") == "user":
++                    return str(msg.get("content") or "")
++            return str(content[0].get("content") or "")
++        if isinstance(content[0], str):
++            if isinstance(roles, list) and len(roles) == len(content):
++                for r, c in zip(roles, content):
++                    if r == "user":
++                        return str(c or "")
++            return str(content[0] or "")
++    return ""
++
++
+ def _split_think_and_reply(text: str) -> tuple[str, str]:
+     if not text:
+         return "", ""
+@@ -245,8 +264,8 @@ class DiversityMonitor:
+     """Stateful per-step M9-M12 diversity & Epoch-2 memorization tracker."""
+ 
+     def __init__(self) -> None:
+-        self.prompt_seen_count: Counter[int] = Counter()
+-        self.prompt_verified_hashes: dict[int, set[str]] = defaultdict(set)
++        self.prompt_seen_count: Counter[str] = Counter()
++        self.prompt_verified_hashes: dict[str, set[str]] = defaultdict(set)
+         self.baseline_step1: dict[str, float] | None = None
+ 
+     def process_batch(
+@@ -345,13 +364,20 @@ class DiversityMonitor:
+                 think_vendis.append(vendi_score_from_vectors(think_vecs))
+                 think_distinct4s.append(_within_group_distinct_n(think_texts, n=4))
+ 
++            p_key: str | None = None
+             if prompt_idxs is not None and idxs[0] < len(prompt_idxs) and prompt_idxs[idxs[0]] is not None:
+-                pidx = int(prompt_idxs[idxs[0]])
++                p_key = str(prompt_idxs[idxs[0]])
++            else:
++                row_roles0 = roles[idxs[0]] if roles is not None and idxs[0] < len(roles) else None
++                u_txt = extract_user_prompt_text(contents[idxs[0]], row_roles0).strip()
++                if u_txt:
++                    p_key = hashlib.sha1(u_txt.encode("utf-8")).hexdigest()[:16]
++            if p_key is not None:
+                 g_pass = float(group_verif_count) / float(max(len(valid_idxs), 1))
+-                if self.prompt_seen_count[pidx] > 0:
++                if self.prompt_seen_count[p_key] > 0:
+                     revisited_groups += 1
+                     revisited_pass_rates.append(g_pass)
+-                    prior_hashes = self.prompt_verified_hashes[pidx]
++                    prior_hashes = self.prompt_verified_hashes[p_key]
+                     for h in group_verif_hashes:
+                         revisited_verif_total += 1
+                         if h in prior_hashes:
+@@ -359,8 +385,8 @@ class DiversityMonitor:
+                 else:
+                     fresh_groups += 1
+                     fresh_pass_rates.append(g_pass)
+-                self.prompt_seen_count[pidx] += 1
+-                self.prompt_verified_hashes[pidx].update(group_verif_hashes)
++                self.prompt_seen_count[p_key] += 1
++                self.prompt_verified_hashes[p_key].update(group_verif_hashes)
+ 
+         total_tac = sum(batch_tactic_counts.values())
+         if total_tac > 0:
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 2beed1240..c0d4fbade 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -4299,11 +4299,7 @@ def _grpo_train_impl(
+                         roles=flat_messages.get("role", None),
+                         rewards=log_data["rewards"],
+                         sample_loss_mask=log_data["sample_loss_mask"],
+-                        prompt_idxs=(
+-                            repeated_batch["idx"].tolist()
+-                            if "idx" in repeated_batch and hasattr(repeated_batch["idx"], "tolist")
+-                            else (list(repeated_batch["idx"]) if "idx" in repeated_batch else None)
+-                        ),
++                        prompt_idxs=None,
+                         lean_verified=_lv.tolist() if hasattr(_lv, "tolist") else _lv,
+                         num_generations_per_prompt=master_config.grpo.num_generations_per_prompt,
+                         step=total_steps + 1,
+@@ -6519,8 +6515,8 @@ def async_grpo_train(
+                         roles=flat_messages_roles,
+                         rewards=log_data["rewards"],
+                         sample_loss_mask=log_data["sample_loss_mask"],
+-                        prompt_groups=log_data.get("prompt_group"),
+-                        prompt_idxs=log_data.get("prompt_idx"),
++                        prompt_groups=log_data.get("prompt_group") or log_data.get("prompt_ordinal"),
++                        prompt_idxs=None,
+                         lean_verified=_lv.tolist() if hasattr(_lv, "tolist") else _lv,
+                         num_generations_per_prompt=master_config.grpo.num_generations_per_prompt,
+                         step=step + 1,
+-- 
+2.43.0
+

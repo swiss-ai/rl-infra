@@ -1426,3 +1426,52 @@ def test_multikimina_ray_sub_and_shell_scripts():
     # Hydra-safe quoting around $(... endpoint.sh url) so commas never trigger ChoiceSweep
     assert """kimina_url=\\"'\\$(""" in launcher
 
+
+def test_patch0077_m12_prompt_hash_revisit_tracking():
+    dm = _load_module_from_file(
+        "diversity_metrics_p77",
+        NEMO_RL_ROOT / "nemo_rl" / "algorithms" / "diversity_metrics.py",
+    )
+    mon = dm.DiversityMonitor()
+
+    def row(prompt: str, proof: str):
+        return [prompt, f"<|out|>think<|hdr|>plan<|/out|><|out|>reply<|hdr|>```lean4\ntheorem t : True := by\n  {proof}\n```<|/out|><|wait|>", "completed"]
+
+    # Step 1: fresh prompts A, B
+    m1, _ = mon.process_batch(
+        contents=[row("Complete P_A", "trivial"), row("Complete P_A", "simp"), row("Complete P_B", "trivial"), row("Complete P_B", "simp")],
+        rewards=[1.0, 0.0, 1.0, 0.0],
+        sample_loss_mask=[1.0, 1.0, 1.0, 1.0],
+        prompt_idxs=None,
+        lean_verified=[1.0, 0.0, 1.0, 0.0],
+        num_generations_per_prompt=2,
+        step=1,
+    )
+    assert m1["memorization/revisited_prompt_frac"] == pytest.approx(0.0)
+
+    # Step 2: fresh prompts C, D -> MUST stay 0.0 (not 1.0 from within-batch idx!)
+    m2, _ = mon.process_batch(
+        contents=[row("Complete P_C", "trivial"), row("Complete P_C", "simp"), row("Complete P_D", "trivial"), row("Complete P_D", "simp")],
+        rewards=[1.0, 0.0, 1.0, 0.0],
+        sample_loss_mask=[1.0, 1.0, 1.0, 1.0],
+        prompt_idxs=None,
+        lean_verified=[1.0, 0.0, 1.0, 0.0],
+        num_generations_per_prompt=2,
+        step=2,
+    )
+    assert m2["memorization/revisited_prompt_frac"] == pytest.approx(0.0)
+
+    # Step 3: revisit P_A with exact same verified proof + fresh P_E -> 0.5 revisited, 1.0 hash repeat
+    m3, _ = mon.process_batch(
+        contents=[row("Complete P_A", "trivial"), row("Complete P_A", "trivial"), row("Complete P_E", "trivial"), row("Complete P_E", "simp")],
+        rewards=[1.0, 1.0, 1.0, 0.0],
+        sample_loss_mask=[1.0, 1.0, 1.0, 1.0],
+        prompt_idxs=None,
+        lean_verified=[1.0, 1.0, 1.0, 0.0],
+        num_generations_per_prompt=2,
+        step=3,
+    )
+    assert m3["memorization/revisited_prompt_frac"] == pytest.approx(0.5)
+    assert m3["memorization/exact_proof_hash_repeat_rate"] == pytest.approx(1.0)
+
+
