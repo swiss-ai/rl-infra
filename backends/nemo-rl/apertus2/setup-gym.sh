@@ -26,21 +26,23 @@ git -C "${GYM_DIR}" remote set-url --push origin no_push
 
 # Our Gym patches go on the working tree (HEAD stays at the pin, so the check above holds). When
 # they changed, the tree goes back to the pin first: new files of an older version would block them.
+# Always apply: the stamp can lie (a partially-modified tree with a valid-looking stamp --
+# run 110841: the 0060/0061 content present, the 0059 files absent, the stamp matching).
+# The forced checkout+clean+re-apply is idempotent and cheap (~seconds); the no-op path
+# saved nothing worth the risk of a silently stale tree.
 stamp="$(cat "${APERTUS2_DIR}"/patches/gym/*.patch | git hash-object --stdin)"
-if [[ "$(cat "${GYM_DIR}/.git/rl-infra-patches" 2>/dev/null)" != "${stamp}" ]]; then
-    git -C "${GYM_DIR}" checkout --quiet --force "${GYM_COMMIT}"
+git -C "${GYM_DIR}" checkout --quiet --force "${GYM_COMMIT}"
     # every file a patch creates (any version of it): untracked at the pin, so the checkout leaves it
     added="$(cat "${APERTUS2_DIR}"/patches/gym/*.patch | git -C "${GYM_DIR}" apply --summary 2>/dev/null | awk '$1 == "create" {print $4}' | sort -u)"
     [[ -z "${added}" ]] || git -C "${GYM_DIR}" clean -fdxq -- ${added}
     git -C "${GYM_DIR}" clean -fdxq resources_servers/rubric_judge resources_servers/code_gen/opensandbox_pods.py \
         responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml \
         responses_api_agents/harbor_agent/overrides.txt
-    for p in "${APERTUS2_DIR}"/patches/gym/*.patch; do
-        git -C "${GYM_DIR}" apply "${p}"
-        echo "== Gym: applied $(basename "${p}")"
-    done
-    echo "${stamp}" > "${GYM_DIR}/.git/rl-infra-patches"
-fi
+for p in "${APERTUS2_DIR}"/patches/gym/*.patch; do
+    git -C "${GYM_DIR}" apply "${p}"
+    echo "== Gym: applied $(basename "${p}")"
+done
+echo "${stamp}" > "${GYM_DIR}/.git/rl-infra-patches"
 
 # Gym declares Python 3.13, but builds every server venv with the driver's Python, which is the
 # image's 3.12 (Ray needs the same version on both sides). The code runs on 3.12; without this the
