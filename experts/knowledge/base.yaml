@@ -32,7 +32,7 @@ grpo:
 policy:
   # All rollouts of a step (128 x 16 with run 3's mix): one optimizer step for each GRPO step, as the recipe's loss
   # needs (force_on_policy_ratio). Run 3 took 4 optimizer steps of 512 on the old recipe.
-  train_global_batch_size: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
+  train_global_batch_size: 2048  # prompts per step x 16; a number, so that the preflight checks it
   generation:
     # Caps the think frame so the reply has room (NeMo-RL patch 0026); run 3's value, the eval cap at `low`.
     thinking_token_budget: 4096
