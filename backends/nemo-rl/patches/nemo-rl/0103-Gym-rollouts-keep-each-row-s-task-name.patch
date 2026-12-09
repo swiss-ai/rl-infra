@@ -1,0 +1,41 @@
+From 1e5c757617d89ad304f83073fbbe0d2d2347e7bd Mon Sep 17 00:00:00 2001
+From: Oscar Wohlfahrt <oscarjhw@gmail.com>
+Date: Fri, 13 Nov 2026 00:23:59 +0100
+Subject: [PATCH 103/103] Gym rollouts: keep each row's task name
+
+GRPO with several dataloaders (patch 0028) logs reward_<task> from the rollout
+batch's task_name, but the NeMo Gym rollout path builds its batch without it,
+so async GRPO stopped with KeyError 'task_name' at the first step. Each group's
+batch now carries the task names of its input rows, in input order (as
+loss_multiplier); single-dataset runs carry one name throughout. For swiss-ai
+#1011 (factuality RL: several tasks per step).
+---
+ nemo_rl/experience/rollouts.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
+index 0f2ad7fb..0fc067b8 100644
+--- a/nemo_rl/experience/rollouts.py
++++ b/nemo_rl/experience/rollouts.py
+@@ -3298,7 +3298,6 @@ def _postprocess_single_nemo_gym_group(
+             # Unnecessary parts of the DatumSpec unused by the GRPO algorithm
+             # extra_env_info: dict[str, Any]
+             # idx: int
+-            # task_name: NotRequired[str]
+             # stop_strings: NotRequired[list[str]]  # Optional stop strings for generation
+             # Extra information not in the DatumSpec used by the GRPO algorithm
+             "total_reward": torch.tensor([r["full_result"]["reward"] for r in results]),
+@@ -3308,6 +3307,10 @@ def _postprocess_single_nemo_gym_group(
+             ),
+         }
+     )
++    # The dataset each row came from, in input order like loss_multiplier: GRPO with
++    # several dataloaders logs reward_<task> from it.
++    if "task_name" in input_batch:
++        final_batch["task_name"] = list(input_batch["task_name"])
+     # Carry the raw env/agent flag downstream; the advantage stage composes it
+     # into sample_mask. env.should_mask_flagged_samples=false skips this.
+     if mask_env_flagged_samples:
+-- 
+2.43.0
+

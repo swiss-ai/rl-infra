@@ -1,0 +1,36 @@
+From 248c13acc11d308ed320b08106e27419d338fa23 Mon Sep 17 00:00:00 2001
+From: Oscar Wohlfahrt <oscarjhw@gmail.com>
+Date: Wed, 11 Nov 2026 17:25:20 +0100
+Subject: [PATCH 101/103] Gym entry point: multiple dataloaders with async GRPO
+
+Patch 0028 (a share of each step per dataset) lets async GRPO take several
+dataloaders and removed the check that refused them from examples/run_grpo.py,
+but the NeMo Gym entry point kept it. Gym rollouts always go to the nemo_gym
+environment, whatever a row's task name, so nothing else changes; each training
+file is its own task (named after its path) with its own share of a step, and
+NeMo-RL logs reward_<task> and accuracy_<task>. For swiss-ai #1011 (factuality
+RL: closed-book, single-passage and multi-hop questions in every step).
+---
+ examples/nemo_gym/run_grpo_nemo_gym.py | 6 ------
+ 1 file changed, 6 deletions(-)
+
+diff --git a/examples/nemo_gym/run_grpo_nemo_gym.py b/examples/nemo_gym/run_grpo_nemo_gym.py
+index a285751f..3c481ade 100644
+--- a/examples/nemo_gym/run_grpo_nemo_gym.py
++++ b/examples/nemo_gym/run_grpo_nemo_gym.py
+@@ -302,12 +302,6 @@ The validation set you pass in will directly be used for validation with no addi
+                     "reward_shaping is not supported with async GRPO"
+                 )
+ 
+-            # Async GRPO does not support multiple dataloaders
+-            if config.data["use_multiple_dataloader"]:
+-                raise NotImplementedError(
+-                    "use_multiple_dataloader is not supported with async GRPO"
+-                )
+-
+             from nemo_rl.algorithms.grpo import async_grpo_train
+ 
+             print("🚀 Running async GRPO training")
+-- 
+2.43.0
+

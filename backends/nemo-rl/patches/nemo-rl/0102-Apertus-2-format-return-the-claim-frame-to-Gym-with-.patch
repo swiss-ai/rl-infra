@@ -1,0 +1,122 @@
+From ce612b09ec22f910bae310c02a18fe6c3cf06315 Mon Sep 17 00:00:00 2001
+From: Oscar Wohlfahrt <oscarjhw@gmail.com>
+Date: Wed, 11 Nov 2026 17:44:34 +0100
+Subject: [PATCH 102/103] Apertus 2 format: return the claim frame to Gym with
+ the reasoning
+
+The chat endpoint returned the reply as content and the think frames as
+reasoning, so a claim frame (verifiable_answer) never reached a Gym resources
+server: Gym's chat-to-responses conversion keeps only content and reasoning.
+The claim now follows the think frames in the reasoning, between
+<verifiable_answer> tags; a server that grades claims cuts it out again, and
+servers that ignore reasoning are unaffected. Training uses the generated
+token IDs, not this text. A stopgap until Gym carries claims itself. For
+swiss-ai #1011 (factuality RL: the reward grades the claim, as the evals do).
+---
+ nemo_rl/data/apertus2_format.py               | 21 ++++++++++
+ nemo_rl/models/generation/vllm/utils.py       |  4 +-
+ .../data/test_apertus2_claim_transport.py     | 38 +++++++++++++++++++
+ 3 files changed, 61 insertions(+), 2 deletions(-)
+ create mode 100644 tests/unit/data/test_apertus2_claim_transport.py
+
+diff --git a/nemo_rl/data/apertus2_format.py b/nemo_rl/data/apertus2_format.py
+index 21283588..fe7caa5f 100644
+--- a/nemo_rl/data/apertus2_format.py
++++ b/nemo_rl/data/apertus2_format.py
+@@ -29,6 +29,27 @@ LONG_CLAIM_CHARS = 40
+ # How a think frame opens and closes, which vLLM needs to enforce a thinking budget.
+ APERTUS2_THINK_START = "<|out|>think<|hdr|>"
+ APERTUS2_THINK_END = "<|/out|>"
++# The claim frame on the chat endpoint: Gym's chat-to-responses conversion keeps only the content and the
++# reasoning of a message, so the claim travels at the end of the reasoning, between these tags. A Gym
++# server that grades claims cuts it out again; training uses the generated token IDs, not this text.
++APERTUS2_CLAIM_OPEN = "<verifiable_answer>"
++APERTUS2_CLAIM_CLOSE = "</verifiable_answer>"
++
++
++def reasoning_with_claim(think: str | None, claim: str | None) -> str | None:
++    """The reasoning text for the chat endpoint: the think frames, then the claim between its tags.
++
++    Args:
++        think: The joined think frames, or None.
++        claim: The last claim frame's payload, or None.
++
++    Returns:
++        The reasoning, or None when there is neither a think nor a claim.
++    """
++    if claim is None:
++        return think or None
++    tagged = f"{APERTUS2_CLAIM_OPEN}{claim}{APERTUS2_CLAIM_CLOSE}"
++    return f"{think}\n{tagged}" if think else tagged
+ 
+ 
+ @dataclass
+diff --git a/nemo_rl/models/generation/vllm/utils.py b/nemo_rl/models/generation/vllm/utils.py
+index 999a2f9d..47577d73 100644
+--- a/nemo_rl/models/generation/vllm/utils.py
++++ b/nemo_rl/models/generation/vllm/utils.py
+@@ -17,7 +17,7 @@ from typing import Any, Optional
+ 
+ import torch
+ 
+-from nemo_rl.data.apertus2_format import parse_output
++from nemo_rl.data.apertus2_format import parse_output, reasoning_with_claim
+ from nemo_rl.data.multimodal_utils import (
+     VLLM_CONTENT_KEY,
+     VLLM_MULTI_MODAL_DATA_KEY,
+@@ -444,7 +444,7 @@ def apply_apertus2_output_to_chat_response_choices(
+             truncated=choice.finish_reason == "length",
+         )
+         choice.message.content = output.reply or ""
+-        choice.message.reasoning = output.think or None
++        choice.message.reasoning = reasoning_with_claim(output.think, output.claim)
+         if tools_declared and output.calls and not output.truncated:
+             choice.message.tool_calls = [
+                 ToolCall(
+diff --git a/tests/unit/data/test_apertus2_claim_transport.py b/tests/unit/data/test_apertus2_claim_transport.py
+new file mode 100644
+index 00000000..88accf0c
+--- /dev/null
++++ b/tests/unit/data/test_apertus2_claim_transport.py
+@@ -0,0 +1,38 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""The claim frame travels to Gym at the end of the reasoning, between tags."""
++
++import pytest
++
++from nemo_rl.data.apertus2_format import (
++    APERTUS2_CLAIM_CLOSE,
++    APERTUS2_CLAIM_OPEN,
++    reasoning_with_claim,
++)
++
++
++@pytest.mark.parametrize(
++    "think, claim, expected",
++    [
++        (None, None, None),
++        ("", None, None),
++        ("Paris is the capital.", None, "Paris is the capital."),
++        (None, "Paris", f"{APERTUS2_CLAIM_OPEN}Paris{APERTUS2_CLAIM_CLOSE}"),
++        ("", "[IDK]", f"{APERTUS2_CLAIM_OPEN}[IDK]{APERTUS2_CLAIM_CLOSE}"),
++        ("Hm.", "Paris", f"Hm.\n{APERTUS2_CLAIM_OPEN}Paris{APERTUS2_CLAIM_CLOSE}"),
++        ("Hm.", "", f"Hm.\n{APERTUS2_CLAIM_OPEN}{APERTUS2_CLAIM_CLOSE}"),
++    ],
++)
++def test_reasoning_with_claim(think, claim, expected):
++    assert reasoning_with_claim(think, claim) == expected
+-- 
+2.43.0
+

@@ -1,0 +1,221 @@
+From b9f8d0c289641c281853c0deb2dede6395cca1e8 Mon Sep 17 00:00:00 2001
+From: Oscar Wohlfahrt <oscarjhw@gmail.com>
+Date: Thu, 5 Nov 2026 11:47:48 +0100
+Subject: [PATCH 100/103] Apertus 2 format: a request can carry its native
+ conversation
+
+OpenAI chat messages cannot hold Apertus 2 documents or per-request system
+settings, so grounded prompts could not reach the model on the chat endpoint.
+A request whose chat_template_kwargs has apertus2_conversation (an
+apertus-common Conversation: system prompt and input items) is encoded from
+it instead of from its messages. Gym sends it per row through
+responses_create_params.metadata.chat_template_kwargs. Requests without it
+are unchanged. For swiss-ai #1011 (factuality RL, grounded QA).
+---
+ nemo_rl/data/apertus2_format.py               |  36 ++++++
+ .../generation/vllm/vllm_worker_async.py      |  18 ++-
+ .../unit/data/test_apertus2_native_prompt.py  | 105 ++++++++++++++++++
+ 3 files changed, 158 insertions(+), 1 deletion(-)
+ create mode 100644 tests/unit/data/test_apertus2_native_prompt.py
+
+diff --git a/nemo_rl/data/apertus2_format.py b/nemo_rl/data/apertus2_format.py
+index a92d3c0e..21283588 100644
+--- a/nemo_rl/data/apertus2_format.py
++++ b/nemo_rl/data/apertus2_format.py
+@@ -160,6 +160,42 @@ def encode_chat_prompt(
+     return _get_encoding(tokenizer_path).encode_conversation(mapped.value)
+ 
+ 
++# A chat request may carry its whole input conversation in this chat_template_kwargs key
++# (Gym: responses_create_params.metadata.chat_template_kwargs, a JSON string). OpenAI
++# messages cannot hold Apertus 2 documents, per-request system settings or hosts, so such
++# a request is encoded from the native conversation; its messages only satisfy vLLM.
++APERTUS2_CONVERSATION_KWARG = "apertus2_conversation"
++
++
++def encode_native_prompt(
++    tokenizer_path: str, *, conversation: dict[str, Any] | str
++) -> list[int]:
++    """Encode a native Apertus 2 input conversation, ending at ``<|/in|>``.
++
++    Args:
++        tokenizer_path: Directory of the Apertus 2 tokenizer.
++        conversation: apertus-common ``Conversation`` JSON (or its string): a system
++            prompt and input items only (user, document, host, ...), as for a new turn.
++
++    Returns:
++        The prompt's token IDs.
++    """
++    # apertus-common is an optional dependency, needed only by this format.
++    from apertus_common import Conversation, InputMessage
++
++    if isinstance(conversation, str):
++        conversation = json.loads(conversation)
++    native = Conversation.model_validate(conversation)
++    if native.system is None:
++        raise ValueError("An Apertus 2 conversation prompt needs a system prompt.")
++    if not native.items or not all(isinstance(item, InputMessage) for item in native.items):
++        raise ValueError(
++            "An Apertus 2 conversation prompt holds input items only: the model writes the "
++            "first output itself."
++        )
++    return _get_encoding(tokenizer_path).encode_conversation(native)
++
++
+ def _message_text(message: dict[str, Any]) -> str:
+     content = message["content"]
+     if isinstance(content, str):
+diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+index 04251c25..85ac77d8 100644
+--- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
++++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+@@ -30,10 +30,12 @@ import uvicorn
+ from fastapi import FastAPI
+ 
+ from nemo_rl.data.apertus2_format import (
++    APERTUS2_CONVERSATION_KWARG,
+     APERTUS2_THINK_END,
+     APERTUS2_THINK_START,
+     TruncatedBurstError,
+     encode_chat_prompt,
++    encode_native_prompt,
+     extend_chat_prompt,
+ )
+ from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
+@@ -974,7 +976,21 @@ class VllmAsyncGenerationWorkerImpl(
+                     not hasattr(request, "required_prefix_token_ids")
+                     or request.required_prefix_token_ids is None
+                 ):
+-                    if worker_self.is_apertus2:
++                    native_conversation = (
++                        getattr(request, "chat_template_kwargs", None) or {}
++                    ).get(APERTUS2_CONVERSATION_KWARG)
++                    if worker_self.is_apertus2 and native_conversation is not None:
++                        # The request carries its native conversation (documents, its own
++                        # system settings): encode that, not the messages.
++                        try:
++                            res[1][0]["prompt_token_ids"] = encode_native_prompt(
++                                worker_self.model_name, conversation=native_conversation
++                            )
++                        except ValueError as error:
++                            raise _invalid_apertus2_history(
++                                "cannot be encoded as an Apertus 2 prompt", error
++                            ) from error
++                    elif worker_self.is_apertus2:
+                         try:
+                             res[1][0]["prompt_token_ids"] = encode_chat_prompt(
+                                 worker_self.model_name,
+diff --git a/tests/unit/data/test_apertus2_native_prompt.py b/tests/unit/data/test_apertus2_native_prompt.py
+new file mode 100644
+index 00000000..730e298c
+--- /dev/null
++++ b/tests/unit/data/test_apertus2_native_prompt.py
+@@ -0,0 +1,105 @@
++# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Native Apertus 2 conversations on the chat endpoint (documents, per-request system).
++
++Set NRL_APERTUS2_TOKENIZER to a directory with the Apertus_2_instruct tokenizer.
++"""
++
++import json
++import os
++
++import pytest
++
++apertus_common = pytest.importorskip("apertus_common")
++
++from apertus_common import (  # noqa: E402
++    Conversation,
++    Document,
++    Reply,
++    SystemPrompt,
++    User,
++    load_encoding,
++)
++
++from nemo_rl.data.apertus2_format import (  # noqa: E402
++    encode_chat_prompt,
++    encode_native_prompt,
++)
++
++TOKENIZER = os.environ.get("NRL_APERTUS2_TOKENIZER")
++pytestmark = pytest.mark.skipif(
++    not TOKENIZER, reason="NRL_APERTUS2_TOKENIZER is not set"
++)
++FRAME = {
++    "identity": "You are Apertus 2, an AI assistant.",
++    "thinking": "medium",
++    "tools": [],
++}
++
++
++def _json(conversation: Conversation) -> dict:
++    return json.loads(conversation.model_dump_json(by_alias=True, exclude_none=True))
++
++
++def test_a_closed_book_conversation_matches_the_chat_messages():
++    question = "Who wrote Peer Gynt?"
++    native = Conversation(
++        system=SystemPrompt.model_validate(FRAME), items=[User(payload=question)]
++    )
++    assert encode_native_prompt(TOKENIZER, conversation=_json(native)) == (
++        encode_chat_prompt(
++            TOKENIZER,
++            system_prompt=json.dumps(FRAME),
++            messages=[{"role": "user", "content": question}],
++            tools=None,
++        )
++    )
++
++
++def test_documents_are_encoded_as_documents():
++    native = Conversation(
++        system=SystemPrompt.model_validate(FRAME),
++        items=[
++            Document(from_="user", id="a1", payload="Ibsen wrote Peer Gynt in 1867."),
++            User(payload="Answer from the document. Who wrote Peer Gynt?"),
++        ],
++    )
++    ids = encode_native_prompt(TOKENIZER, conversation=json.dumps(_json(native)))
++    assert ids == load_encoding(TOKENIZER).encode_conversation(native)
++    inline = encode_chat_prompt(
++        TOKENIZER,
++        system_prompt=json.dumps(FRAME),
++        messages=[
++            {
++                "role": "user",
++                "content": "Ibsen wrote Peer Gynt in 1867.\n\nAnswer from the document. "
++                "Who wrote Peer Gynt?",
++            }
++        ],
++        tools=None,
++    )
++    assert ids != inline
++
++
++def test_a_conversation_prompt_needs_a_system_prompt_and_only_inputs():
++    with pytest.raises(ValueError):
++        encode_native_prompt(
++            TOKENIZER, conversation={"items": [{"type": "user", "payload": "Hi"}]}
++        )
++    with_output = Conversation(
++        system=SystemPrompt.model_validate(FRAME),
++        items=[User(payload="Hi"), Reply(payload="Hello")],
++    )
++    with pytest.raises(ValueError):
++        encode_native_prompt(TOKENIZER, conversation=_json(with_output))
+-- 
+2.43.0
+
