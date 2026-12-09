@@ -18,7 +18,7 @@ from ifgym.instructions.instructions_registry import (
     history_instruction_kwargs,
 )
 from ifgym.instructions.non_verifiable import INSTRUCTION_CLASSES
-from ifgym.instructions.response_limits import resolve_response_limits
+from ifgym.instructions.response_limits import resolve_response_limits, usable_response_limits
 from resources_servers.ifgym.judge import (
     QUALITY_SCORES,
     UnresolvedGradeError,
@@ -81,11 +81,12 @@ def quality_request(case):
             message for message in case["history"] if message["role"] == "assistant"
         ]
     previous = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), None)
+    constraints = case.get("active_constraints", ())
+    limits = case["response_limits"] if "response_limits" in case else resolve_response_limits(constraints, previous)
     context = {
-        "task": effective_quality_task(case["task"], case.get("active_constraints", ())),
+        "task": effective_quality_task(case["task"], constraints),
         "prior_conversation": history,
-        "response_limits": case["response_limits"] if "response_limits" in case
-        else resolve_response_limits(case.get("active_constraints", ()), previous),
+        "response_limits": usable_response_limits(limits, constraints),
         "candidate_answer": case["answer"],
     }
     return quality_chat_request(context)

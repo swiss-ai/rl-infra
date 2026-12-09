@@ -8,6 +8,7 @@ from pathlib import Path
 from random import Random
 
 from ifgym.instructions.instructions_registry import get_instruction_metadata
+from ifgym.instructions.response_limits import usable_response_limits
 
 
 def read_rows(path):
@@ -69,7 +70,9 @@ def main():
             ) if key in row}
             if "constraint_id" in row:
                 evidence["rubric"] = get_instruction_metadata(row["constraint_id"]).rubric
-            evidence["response_limits"] = quality_row["response_limits"]
+            evidence["response_limits"] = usable_response_limits(
+                quality_row["response_limits"], quality_row.get("active_constraints", ()),
+            )
             evidence["quality_history"] = quality_row["quality_history"]
             handle.write(json.dumps(evidence, ensure_ascii=False) + "\n")
 
