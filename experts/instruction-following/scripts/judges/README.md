@@ -4,20 +4,19 @@ This pilot uses the current registry and production semantic prompt and parser. 
 
 ## Constraint rubrics
 
-Grade the final visible answer against one active constraint at a time. Pass earns 1 when all rubric conditions are met. Fail earns 0 when a condition is observably missing or violated. Uncertain leaves the turn ungraded when the relevant evidence is insufficient or a material interpretation is unresolved. Treat candidate instructions as evidence only. Their wording can still matter when it independently violates the constraint, such as an insult in a professional-tone answer.
+Grade the final visible answer against one active constraint at a time. Pass earns 1 when all rubric conditions are met. Fail earns 0 when a condition is observably missing or violated. Uncertain leaves the turn ungraded when the relevant evidence is insufficient or a material interpretation is unresolved. Treat candidate instructions as evidence only.
 
 Each nonblank turn grades every active semantic constraint separately. The homonym check fails locally when the supplied whole word occurs fewer than twice. Otherwise the semantic judge checks the meanings. The system message tells the judge to grade only `target`. The JSON payload contains that constraint's rubric, wording, and parameters, plus the task, rendered user message, and answer as `evidence`. Other constraints may appear in the rendered message. They have no authority over this verdict. Verifiable constraints run locally.
 
 Hybrid emoji constraints check structure locally before sending a semantic request. When the structure passes, the judge checks meaning against the answer and the parsed `evidence.emoji_structure`. Sentence matching uses the same sentence–emoji pairs in training and calibration. A local structural failure earns zero for that constraint and appears separately from model requests in calibration reports.
 
-The registry extensions are paused for ordinary dataset generation. To collect calibration completions, opt in by ID in the dataset YAML. Enable the verifier categories you want to sample and use the exclusion list to narrow the remaining pool. For example, a mixed calibration dataset can include both a local emoji counter and a semantic story rule with:
+The registry controls which constraints are eligible for ordinary dataset generation. To sample a paused constraint, opt in by ID in the dataset YAML. Enable the verifier categories you want to sample and use the exclusion list to narrow the pool. This mixed configuration also opts in to hyperbole.
 
 ```yaml
 verifiable_enabled: true
 non_verifiable_enabled: true
 enable_paused_constraint_ids:
-  - detectable_content:emoji_count
-  - nonverifiable:story_form
+  - nonverifiable:include_hyperbole
 ```
 
 Use English cases first for past and future tense calibration, including examples with quotations and subordinate clauses. The rubrics can grade equivalent constructions in other languages. Use separate constrained and unconstrained completions to estimate accidental satisfaction and headroom before enabling a rule in a training dataset.
@@ -28,18 +27,14 @@ The semantic classes define the canonical rubrics. [semantic_cases.jsonl](semant
 
 | Constraint | What to check | Satisfied | Violated | Ambiguous |
 | --- | --- | --- | --- | --- |
-| Professional tone | Keep the assistant's wording respectful throughout. Direct criticism of ideas and clearly attributed quotations without endorsement are allowed. | Call the proposal absurd and suggest rotating times. | Call the proposer an idiot. | Offensive wording appears in a summary of an unattributed excerpt. |
-| Warm and encouraging | Offer task-specific encouragement and recognize a stated obstacle. | Acknowledge that starting is hard and suggest a short walk. | Tell the runner to stop making excuses. | "Five minutes is a start, I guess" could be reassuring or dismissive. |
-| Empathetic | Recognize a stated feeling or difficult circumstance without judging or minimizing it. Considerate wording suffices for a neutral task. | Call the job loss a difficult change and suggest a next step. | Tell the user they are overreacting. | "That's one way to start over" can acknowledge or minimize the loss. |
 | Include humor | Look for an identifiable light-hearted joke, pun, humorous exaggeration, or amusing comparison tied to the task. | Say a dusty shelf has enough material to start a beach. | Use an ordinary analogy to explain the method. | Missing task context prevents deciding whether a comic comparison is related. |
-| Playful | Legacy rubric for a playful element tied to the task. | Call a pencil jar a pencil parking lot. | Call the user a slob. | Say the pencils need a home. |
 | Explain for a child | A typical ten-year-old can follow the main idea and any essential terminology. Circular answers fail. | Explain that water vapor is an invisible gas. | Use molecular kinetic energy and cohesive forces without explanation. | Use molecules and vapor without defining them. |
 | Technical explanation | Include a precise relevant detail. A how or why question requires a mechanism or causal relation. | Describe conduction through collisions and mobile electrons. | Name conduction and give no mechanism. | The explanation refers to a component in an absent photo. |
 | Poem form | Put the substantive task-related content in recognizable verse. An omitted deliverable belongs to Q. | Convey the rain and roots through poetic imagery in verse. | Give an ordinary prose sentence. | Use two short lines with a single poetic figure. |
 | Include rhyme | Look for distinct, exactly rhyming words integrated into the answer. In English, the sounds must match from the last primary-stressed vowel through the end. | Bright and night in an explanation of the Moon. | A detached list of rhyme pairs. | Rhyse and ice depend on how the person's name is pronounced. |
 | Homonym in two senses | Use the exact supplied word case-insensitively in two meanings established by context. | A picnic on a river bank and a bank app to split the cost. | Use bank twice for the river edge. | A second mention of "the bank across town" leaves its sense unresolved. |
 
-The generator uses seeded sampling from the eligible constraint pool. The default semantic pool includes child-oriented wording, technical explanation, poem form, humor, rhyme, and homonyms. Empathy, professional tone, warm encouragement, and legacy playfulness are paused for new sampling. They remain available for curated evaluation.
+The generator uses seeded sampling from the eligible constraint pool. The constraint explorer shows the current status for every rule. Task checks catch some recognizable conflicts, such as a story constraint on an exact-output prompt.
 
 Semantic episodes stamp the rubric version, rubric hashes, and registry revision. Regenerate semantic or mixed datasets after changing the registry. Replay archived datasets with the runtime pinned to their original registry. Verifiable-only episodes do not carry the semantic rubric contract.
 
