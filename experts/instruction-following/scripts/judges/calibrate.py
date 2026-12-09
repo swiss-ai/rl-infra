@@ -23,6 +23,7 @@ from resources_servers.ifgym.judge import (
     QUALITY_SCORES,
     UnresolvedGradeError,
     chat_request,
+    effective_quality_task,
     parse_quality_response,
     parse_verdict_response,
     quality_chat_request,
@@ -81,7 +82,7 @@ def quality_request(case):
         ]
     previous = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), None)
     context = {
-        "task": case["task"],
+        "task": effective_quality_task(case["task"], case.get("active_constraints", ())),
         "prior_conversation": history,
         "response_limits": case["response_limits"] if "response_limits" in case
         else resolve_response_limits(case.get("active_constraints", ()), previous),
