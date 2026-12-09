@@ -12,6 +12,7 @@ from ifgym.instructions.instructions_registry import (
     get_verifier_type,
     history_instruction_kwargs,
 )
+from resources_servers.ifgym.judge import homonym_score_components
 
 
 def prepare_constraints(cases):
@@ -25,24 +26,24 @@ def prepare_constraints(cases):
         if len(previous) != case['turn_idx'] - 1:
             raise ValueError(f'Incomplete assistant history for {turn_id}')
         constraints = case['active_constraints']
+        semantic = {
+            f"{turn_id}:{constraint['handle']}": constraint
+            for constraint in constraints
+            if get_verifier_type(constraint['constraint_id']) == 'llm_judge'
+        }
         if 'deterministic_checks' in case:
-            semantic = [
-                f"{turn_id}:{constraint['handle']}" for constraint in constraints
-                if get_verifier_type(constraint['constraint_id']) == 'llm_judge'
-            ]
             checks = case['deterministic_checks']
             if len(checks) + len(semantic) != len(constraints):
                 raise ValueError(f'Incomplete deterministic checks for {turn_id}')
             errors = [check['error'] for check in checks if check['error']]
             failures.update(errors)
             passed = None if errors else sum(check['passed'] for check in checks)
-            turns[turn_id] = (len(constraints), passed, semantic, bool(response.strip()))
+            turns[turn_id] = (len(constraints), passed, semantic, response)
             continue
-        checked, passed, semantic = 0, 0, []
+        checked, passed = 0, 0
         for constraint in constraints:
             cid = constraint['constraint_id']
             if get_verifier_type(cid) == 'llm_judge':
-                semantic.append(f"{turn_id}:{constraint['handle']}")
                 continue
             try:
                 checker = INSTRUCTION_DICT[cid](cid)
@@ -57,7 +58,7 @@ def prepare_constraints(cases):
             except Exception as error:
                 failures[f'{cid}:{type(error).__name__}'] += 1
         deterministic = passed if checked + len(semantic) == len(constraints) else None
-        turns[turn_id] = (len(constraints), deterministic, semantic, bool(response.strip()))
+        turns[turn_id] = (len(constraints), deterministic, semantic, response)
     return turns, failures
 
 
@@ -73,11 +74,19 @@ def load_report(path, mode, expected, case_hash):
 
 def summarize(turns, semantic, quality, cutoff):
     constraint_scores = []
-    for total, deterministic, targets, nonblank in turns.values():
-        outcomes = [semantic[target]['actual'] for target in targets] if nonblank else []
-        if deterministic is None or any(outcome not in ('pass', 'fail') for outcome in outcomes):
+    for total, deterministic, targets, response in turns.values():
+        outcomes = {target: semantic[target]['actual'] for target in targets} if response.strip() else {}
+        if deterministic is None or any(outcome not in ('pass', 'fail') for outcome in outcomes.values()):
             continue
-        constraint_scores.append((deterministic + outcomes.count('pass')) / total if total else 0.0)
+        credit = deterministic
+        for target, outcome in outcomes.items():
+            constraint = targets[target]
+            if constraint['constraint_id'] == 'nonverifiable:homonym_two_senses':
+                components = homonym_score_components(constraint.get('kwargs') or {}, response, outcome == 'pass')
+                credit += sum(components.values())
+            else:
+                credit += outcome == 'pass'
+        constraint_scores.append(credit / total if total else 0.0)
 
     quality_scores = [row['quality'] for row in quality.values() if row['quality'] is not None]
     return {
