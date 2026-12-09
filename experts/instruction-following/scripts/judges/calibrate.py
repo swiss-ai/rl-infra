@@ -83,10 +83,8 @@ def quality_request(case):
     context = {
         "task": case["task"],
         "prior_conversation": history,
-        "response_limits": {
-            **case.get("response_limits", {}),
-            **resolve_response_limits(case.get("active_constraints", ()), previous),
-        },
+        "response_limits": case["response_limits"] if "response_limits" in case
+        else resolve_response_limits(case.get("active_constraints", ()), previous),
         "candidate_answer": case["answer"],
     }
     return quality_chat_request(context)

@@ -25,6 +25,19 @@ def prepare_constraints(cases):
         if len(previous) != case['turn_idx'] - 1:
             raise ValueError(f'Incomplete assistant history for {turn_id}')
         constraints = case['active_constraints']
+        if 'deterministic_checks' in case:
+            semantic = [
+                f"{turn_id}:{constraint['handle']}" for constraint in constraints
+                if get_verifier_type(constraint['constraint_id']) == 'llm_judge'
+            ]
+            checks = case['deterministic_checks']
+            if len(checks) + len(semantic) != len(constraints):
+                raise ValueError(f'Incomplete deterministic checks for {turn_id}')
+            errors = [check['error'] for check in checks if check['error']]
+            failures.update(errors)
+            passed = None if errors else sum(check['passed'] for check in checks)
+            turns[turn_id] = (len(constraints), passed, semantic, bool(response.strip()))
+            continue
         checked, passed, semantic = 0, 0, []
         for constraint in constraints:
             cid = constraint['constraint_id']

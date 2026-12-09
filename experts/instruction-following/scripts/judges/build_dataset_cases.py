@@ -9,6 +9,7 @@ from pathlib import Path
 import random
 import urllib.request
 
+from ifgym.instructions.deterministic_scoring import score_deterministic_turn
 from ifgym.instructions.response_limits import resolve_response_limits
 
 
@@ -46,6 +47,7 @@ def select(episodes, count, max_turns, seed):
 
 def generate(episode, args):
     history, quality_history, semantic_cases, quality_cases = [], [], [], []
+    answers, counting_answers = [], []
     instructions = episode['metadata']['non_verifiable']['constraints_by_handle']
     task = ''
     for turn in episode['turns']:
@@ -71,10 +73,20 @@ def generate(episode, args):
             'history': history, 'active_constraints': turn['active_constraints'],
             'candidate_finish_reason': finish,
         }
-        previous_answer = quality_history[-1]['content'] if quality_history else None
-        limits = resolve_response_limits(turn['active_constraints'], previous_answer)
-        quality_cases.append(base | {'quality_history': quality_history, 'response_limits': limits})
-        for constraint in semantic(turn):
+        previous = answers[-1] if answers else None
+        previous_counting = counting_answers[-1] if counting_answers else None
+        limits = resolve_response_limits(turn['active_constraints'], previous_counting)
+        judged = semantic(turn)
+        deterministic = [c for c in turn['active_constraints'] if c not in judged]
+        counting_answer, grades = score_deterministic_turn(answer, deterministic, previous, answers, counting_answers)
+        checks = [
+            {'passed': grade.passed, 'error': type(grade.error).__name__ if grade.error else None}
+            for grade in grades
+        ]
+        quality_cases.append(base | {
+            'quality_history': quality_history, 'response_limits': limits, 'deterministic_checks': checks,
+        })
+        for constraint in judged:
             handle = constraint['handle']
             case = base | {
                 'id': base['id'] + ':' + handle, 'constraint_id': constraint['constraint_id'],
@@ -87,6 +99,8 @@ def generate(episode, args):
             {'role': 'user', 'content': turn.get('task_text') or ''},
             {'role': 'assistant', 'content': answer},
         ]
+        answers.append(answer)
+        counting_answers.append(counting_answer)
     return semantic_cases, quality_cases
 
 
