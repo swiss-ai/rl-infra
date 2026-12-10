@@ -875,6 +875,7 @@ def test_yaml_configs_match_design_v3():
     assert base["policy"]["megatron_cfg"]["optimizer"]["adam_beta2"] == pytest.approx(0.999)
     assert base["policy"]["megatron_cfg"]["scheduler"]["lr_decay_iters"] == 200
     assert base["policy"]["megatron_cfg"]["scheduler"]["lr_warmup_iters"] == 8
+    assert base["policy"]["megatron_cfg"]["scheduler"]["lr_warmup_init"] == pytest.approx(1e-6)
     assert base["env"]["lean_kimina"]["selective_overlong_masking"] is True
     assert base["env"]["lean_kimina"]["construction_weight"] == pytest.approx(0.10)
     assert base["env"]["lean_kimina"]["no_termination_weight"] == pytest.approx(0.15)

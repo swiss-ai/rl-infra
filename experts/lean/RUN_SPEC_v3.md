@@ -38,6 +38,7 @@ Built from `formalmathatepfl/rl_data` (`question` field only; `40,932` raw rows)
    - **Stage 1:** Multi-signal candidate retrieval (8-gram overlap + TF-IDF top-$k$ + canonical formal statement + rare-number overlap) → `1,447` candidate pairs (`1,268` unique training rows)
    - **Stage 2:** LLM semantic equivalence judge (`deepseek-v4-pro`) + parallel deterministic Lean `v4.36.0` `BEq+` cross-check (`100%` agreement on genuine formal duplicates) → **`41` exact duplicates + `66` near-variants dropped**, protecting `35` unique miniF2F `test` and `37` unique `valid` problems
 - **Header homogeneity:** `100.0%` (`36,888 / 36,888`) share a single Kimina prewarm header (`import Mathlib\nimport Aesop`)
+- **Exact duplicate prompts retained for Stage 1:** `1,150` prompt groups (`1,177` extra rows) occur more than once, all from `Goedel-LM/RL_dataset_V2`; theorem name, formal statement, and header are identical within each group. They are intentionally retained to preserve the verified dataset and its sampling distribution; M12 reports these genuine revisits rather than treating them as an `idx` bug.
 
 ### Validation Dataset (`minif2f-corrected-x2.v436.jsonl` — `972` rows)
 - `244` `valid` × 2 + `242` `test` × 2 = **`972` rows** (`100.0%` single Kimina header; includes the 2 `test` problems requiring `set_option maxRecDepth` under Lean `v4.36.0` for exact denominator parity)
@@ -51,7 +52,7 @@ Built from `formalmathatepfl/rl_data` (`question` field only; `40,932` raw rows)
 |---|---|---|
 | **Algorithm** | Disaggregated Async GRPO (`max_rollout_turns: 1`) | Single-turn proof generation; `max_trajectory_age_steps: 2`, `in_flight_weight_updates: true` |
 | **Batch Size** | **`512` prompts × `8` rollouts = `4,096` rollouts/step** | `train_global_batch_size: 4096` → exactly **1 on-policy optimizer step** per GRPO step (`force_on_policy_ratio: true`) |
-| **Stage 1 Horizon** | **`75` steps** (resumable into a `200`-step cosine schedule) | `lr_decay_iters: 200`, `lr_warmup_iters: 8`, `lr_warmup_init: 0.0` |
+| **Stage 1 Horizon** | **`75` steps** (resumable into a `200`-step cosine schedule) | `lr_decay_iters: 200`, `lr_warmup_iters: 8`, `lr_warmup_init: 1.0e-6` (Step 1 is a gentle nonzero update) |
 | **Optimizer & LR** | AdamW (`cpu_offload: 1.0`), `lr: 1.0e-5`, `min_lr: 1.0e-6` | `adam_eps: 1e-14`, `adam_beta1: 0.9`, `adam_beta2: 0.999`, `weight_decay: 0.01`, `clip_grad: 1.0` |
 | **Loss & Clipping** | Token-level PG loss, `KL = 0`, DAPO asymmetric clip `0.2 / 0.28`, dual-clip `3.0` | `seq_logprob_error_threshold: 1.5`, `positive_example_nll_weight: 0.0` |
 | **IS Correction** | `tis` (`[0, 2.0]`) default — **Gate #3 compares `tis` vs. `icepop` (`[0.5, 2.0]`)** | Token-level (`sequence_level_importance_ratios: false`) |

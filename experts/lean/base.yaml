@@ -90,10 +90,11 @@ policy:
       optimizer_offload_fraction: 1.0
     scheduler:
       # Resumable Stage 1 (75 steps of a 200-step cosine schedule) with 8-step linear warmup.
+      # Start at 1e-6 so the first optimizer update is gentle but not a zero-LR no-op.
       lr_decay_style: cosine
       lr_decay_iters: 200
       lr_warmup_iters: 8
-      lr_warmup_init: 0.0
+      lr_warmup_init: 1.0e-6
   generation:
     temperature: 1.0
     top_p: 1.0
