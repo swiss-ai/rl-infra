@@ -493,7 +493,7 @@ else:
                    vm.get("ignore_unsupported_responses_fields"), True)
 
         if EXPECT == "oh":
-            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenhandsNemoGym")
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenHandsNemoGym")
             expect("OpenHands version (Gym 0059: bundle checked against 1.66.0)", kw.get("version"), "1.66.0")
             expect("OpenHands install / bundle dir (Gym 0059: uploaded, fetch-openhands.sh)",
                    (kw.get("openhands_install"), kw.get("openhands_archive_dir")),
