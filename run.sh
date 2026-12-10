@@ -38,7 +38,9 @@
 #   job_time:  Slurm time limit; a checkpointing run saves and stops 30 minutes before it
 #   pydeps:    a list of extra Python packages for the job (pip requirement strings), installed in an overlay
 #              of their own (backends/nemo-rl/job/pydeps.sh)
-#   script:    entry point instead of examples/run_grpo.py (NeMo Gym tasks)
+#   script:    entry point instead of examples/run_grpo.py: a NeMo Gym one (examples/nemo_gym/..., run.sh also sets
+#              up Gym) or examples/run_grpo_single_controller.py (NeMo-RL's Single-Controller path,
+#              recipes/minichonk-single-controller.yaml)
 # A task without `recipe:` names its recipe in `defaults` (the older layout).
 #
 # Environment: RUN names the run (default: the task's path under experts/ and the time, e.g.
@@ -92,6 +94,9 @@ DEBUG="${DEBUG:-0}"; DRY_RUN="${DRY_RUN:-0}"
 # A debug run gets 2 hours unless JOB_TIME is given; the task's job_time is for its full run.
 if [[ "${DEBUG}" == 1 ]]; then JOB_TIME="${JOB_TIME:-02:00:00}"; else JOB_TIME="${JOB_TIME:-$(task_key job_time)}"; fi
 TASK_SCRIPT="$(task_key script)"
+# A NeMo Gym entry point gets Gym (packages, setup, uv cache); the Single-Controller one refuses validation.
+GYM=0; [[ "${TASK_SCRIPT}" == examples/nemo_gym/* ]] && GYM=1
+SC=0; [[ "${TASK_SCRIPT}" == examples/run_grpo_single_controller.py ]] && SC=1
 
 # --- run name and W&B
 if [[ -z "${RUN:-}" ]]; then
@@ -319,7 +324,8 @@ fi
 
 # --- debug run: short and without validation or checkpoints, unless the command line says otherwise
 if [[ "${DEBUG}" == 1 ]]; then
-    OVR+=(grpo.max_num_steps=3 grpo.val_at_start=false grpo.val_at_end=false grpo.val_period=1000
+    # val_period 0 on the Single-Controller path, which refuses any other value.
+    OVR+=(grpo.max_num_steps=3 grpo.val_at_start=false grpo.val_at_end=false grpo.val_period=$(( SC ? 0 : 1000 ))
           checkpointing.enabled=false)
 fi
 
@@ -343,16 +349,16 @@ fi
 mkdir -p "${OUT}/configs"
 
 # --- runtime overlays (pydeps.sh)
-# The extra Python packages of a job: the task's `pydeps:` list, flash-linear-attention for KCP, what NeMo Gym needs for a task with `script:`
+# The extra Python packages of a job: the task's `pydeps:` list, flash-linear-attention for KCP, what NeMo Gym needs for a Gym `script:`
 # (PYDEPS_GYM_PKGS, backends/nemo-rl/env/stack.env) and apertus-common for the Apertus 2 message format. Each package list gets a
 # directory of its own, named after it: overlays live on scratch, shared by all of your jobs, and pydeps.sh
 # replaces one whose list changed, so a job never sees packages it did not ask for or an overlay another
 # launch is rebuilding.
 mapfile -t PKGS < <(yq r "${TMP}/task.yaml" 'pydeps[*]' 2>/dev/null | sed '/^null$/d;/^$/d')
 PKGS+=(${KCP_PKGS[@]+"${KCP_PKGS[@]}"})
-if [[ -n "${TASK_SCRIPT}" ]]; then
+[[ -z "${TASK_SCRIPT}" ]] || export SCRIPT="${TASK_SCRIPT}"
+if [[ "${GYM}" == 1 ]]; then
     PKGS+=("${PYDEPS_GYM_PKGS[@]}")
-    export SCRIPT="${TASK_SCRIPT}"
     # Gym builds its server venvs with uv and keeps uv's cache (about 70k files per build) in the
     # directory NeMo-RL gives it: the container's `uv cache dir`, unless the config names one. NeMo-RL's
     # ray.sub unsets UV_CACHE_DIR before srun, so under pyxis (HANGANG) the container spec's value never
@@ -418,7 +424,7 @@ fi
 LOG="${OUT}/setup.log"
 echo "== setup (log: ${LOG})"
 { SKIP_VLLM_IMAGE=1 bash "${BACKEND_DIR}/setup/setup.sh" && bash "${ROOT}/backends/nemo-rl/setup/stage_model.sh" \
-    && { [[ -z "${TASK_SCRIPT}" ]] || bash "${BACKEND_DIR}/setup/setup-gym.sh"; }; } \
+    && { [[ "${GYM}" == 0 ]] || bash "${BACKEND_DIR}/setup/setup-gym.sh"; }; } \
     > "${LOG}" 2>&1 || { tail -n 20 "${LOG}"; echo "ERROR: setup failed, see ${LOG}" >&2; exit 1; }
 cp "${LOG}" "${DIR}/setup.log"
 

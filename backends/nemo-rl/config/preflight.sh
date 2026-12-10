@@ -5,7 +5,7 @@
 # and on a missing dataset file. Interpolations (${...}) stay unresolved, except
 # ${oc.env:...} in dataset paths. launch.sh runs it before sbatch.
 #
-# Usage: preflight.sh <config> <num_nodes> [overrides...]   (env: NEMO_RL_DIR, JOB_TIME)
+# Usage: preflight.sh <config> <num_nodes> [overrides...]   (env: NEMO_RL_DIR, JOB_TIME, SCRIPT)
 set -uo pipefail
 CONFIG=$1; NODES=$2; shift 2
 TMP="$(mktemp -d)"; trap 'rm -rf "${TMP}"' EXIT
@@ -174,6 +174,41 @@ if [[ "${async}" == true ]]; then
   if [[ "${backend}" == vllm ]]; then
     [[ "$(r policy.generation.vllm_cfg.async_engine)" == true ]] || err "async GRPO needs policy.generation.vllm_cfg.async_engine"
   fi
+fi
+# Single controller (SCRIPT=examples/run_grpo_single_controller.py, recipes/minichonk-single-controller.yaml): what its
+# setup refuses at the pin (nemo_rl/algorithms/single_controller_utils/config.py and setup.py), checked before the
+# job waits in the queue, and what our legacy-only patches would leave undone without an error.
+if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
+  on() { [[ "$(r "$1")" == true ]]; }
+  sc_age=$(r async_rl.sampler.max_lookahead_versions); [[ -n "${sc_age}" ]] || sc_age=$(r async_rl.sampler.max_staleness_versions)
+  sc_buf=$(r async_rl.max_buffered_rollouts); sc_min=$(r async_rl.min_groups_for_streaming_train)
+  echo "  single controller: sampler $(r async_rl.sampler.name) (lookahead ${sc_age:-?}), train on ${sc_min} groups, in flight $(r async_rl.max_inflight_prompts), buffered ${sc_buf}, data plane $(r data_plane.backend) (enabled $(r data_plane.enabled)), save data plane $(r checkpointing.save_data_plane)"
+  on data_plane.enabled || err "single controller needs data_plane.enabled: true (TransferQueue)"
+  a=$(r grpo.async_grpo); [[ -z "${a}" || "${a}" == null ]] || err "single controller reads async_rl; set grpo.async_grpo: null"
+  [[ "$(r grpo.val_period)" == 0 ]] && ! on grpo.val_at_start && ! on grpo.val_at_end \
+    || err "single controller has no validation: set grpo.val_period=0, grpo.val_at_start=false, grpo.val_at_end=false"
+  for k in grpo.reward_shaping.enabled grpo.reward_scaling.enabled grpo.use_dynamic_sampling data.use_multiple_dataloader; do
+    on "${k}" && err "single controller does not support ${k} at the pin; set it to false"
+  done
+  if [[ "${backend}" == vllm ]]; then
+    [[ "${colocated}" == false ]] || err "single controller needs vLLM on its own GPUs (policy.generation.colocated.enabled: false)"
+    on policy.generation.vllm_cfg.async_engine || err "single controller needs policy.generation.vllm_cfg.async_engine: true"
+  fi
+  if isnum "${prompts}" && isnum "${gens}" && isnum "${gbs}"; then
+    (( prompts * gens == gbs )) || err "single controller trains one batch per step: policy.train_global_batch_size (${gbs}) must be ${prompts} x ${gens} = $(( prompts * gens ))"
+  fi
+  epochs=$(r grpo.max_num_epochs); isnum "${epochs}" && (( epochs > 0 )) || err "single controller needs a positive grpo.max_num_epochs (it is ${epochs})"
+  on checkpointing.enabled && ! on checkpointing.save_data_plane && err "single controller with checkpoints needs checkpointing.save_data_plane: true"
+  if isnum "${sc_age}"; then
+    (( sc_age == 0 )) || on loss_fn.use_importance_sampling_correction || err "single controller with lookahead ${sc_age} needs loss_fn.use_importance_sampling_correction"
+    if isnum "${prompts}" && isnum "${sc_buf}"; then
+      (( sc_buf >= prompts * (sc_age + 1) )) || err "async_rl.max_buffered_rollouts ${sc_buf} < ${prompts} prompts x (lookahead ${sc_age} + 1); the rollout pump would deadlock"
+    fi
+  fi
+  isnum "${sc_min}" && isnum "${prompts}" && (( sc_min > prompts )) && err "async_rl.min_groups_for_streaming_train ${sc_min} > num_prompts_per_step ${prompts}"
+  # NeMo-RL patches that change grpo.py's loop, which the single controller does not run.
+  on grpo.skip_zero_advantage_groups && warn "grpo.skip_zero_advantage_groups (patch 0012) does nothing on the single controller"
+  [[ -n "$(r env.judge_pool)$(r env.extra_judge_pools)" ]] && warn "judge pools (patches 0019, 0027) are set up by grpo.py only; the single controller starts none"
 fi
 # vLLM block FP8 rollouts (precision: fp8). With Apertus 2 (backends/nemo-rl/patches/vllm) the refit can
 # map neither KDA's in_proj_qkvgfab (b_proj and f_a_proj share a 128-row scale block) nor full

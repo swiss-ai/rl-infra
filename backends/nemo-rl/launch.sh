@@ -57,7 +57,7 @@ if [[ "${PREFLIGHT:-1}" == 1 ]]; then
     if command -v yq >/dev/null; then
         PREFLIGHT_OUT="$(mktemp)"
         trap 'rm -f "${PREFLIGHT_OUT}"' EXIT
-        if ! NEMO_RL_DIR="${NEMO_RL_DIR}" JOB_TIME="${JOB_TIME}" bash "${BACKEND_DIR}/config/preflight.sh" "${CONFIG}" "${NODES}" "$@" > "${PREFLIGHT_OUT}" 2>&1; then
+        if ! NEMO_RL_DIR="${NEMO_RL_DIR}" JOB_TIME="${JOB_TIME}" SCRIPT="${SCRIPT}" bash "${BACKEND_DIR}/config/preflight.sh" "${CONFIG}" "${NODES}" "$@" > "${PREFLIGHT_OUT}" 2>&1; then
             cat "${PREFLIGHT_OUT}" >&2
             echo "ERROR: preflight failed, not submitting (PREFLIGHT=0 to override)" >&2; exit 1
         fi
