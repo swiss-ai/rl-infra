@@ -1,0 +1,45 @@
+# MiniChonk after SFT (minichonk.yaml) on NeMo-RL's Single-Controller (SC) path instead of the legacy async GRPO: a
+# CPU-only Ray actor runs rollouts and training as two independent pumps over a TransferQueue data plane
+# (docs/guides/single-controller.md in the NeMo-RL clone). Opt-in: a task takes it with
+#   recipe: recipes/minichonk-single-controller.yaml
+#   script: examples/run_grpo_single_controller.py
+# (experts/stem/dev/dapo-math-single-controller.yaml). Model, trainer, vLLM, batch and loss are minichonk.yaml's;
+# this file changes only what SC needs or refuses at the pin:
+# - async_rl replaces grpo.async_grpo, which must be null: in_order sampler, staleness 2 as minichonk.yaml.
+# - data_plane.enabled: TransferQueue's in-process "simple" backend (the image installs TransferQueue at the commit the
+#   pin's pyproject.toml names, so no pydeps).
+# - no reward_shaping (SC refuses it at the pin): a truncated answer keeps its reward instead of 0.
+# - no skip_zero_advantage_groups (NeMo-RL patch 0012, legacy async only; SC would ignore it).
+# - checkpoints keep the unconsumed rollouts (save_data_plane), which SC requires with checkpointing on.
+# SC also refuses validation: the task sets grpo.val_at_start/val_at_end false and val_period 0 (experts/main.yaml,
+# which goes on top of this recipe, turns them on). It refuses data.use_multiple_dataloader too. Patches that change
+# grpo.py's loop (judge pool, rollout dumps, save before validation, non-finite logprob drop) do not act here;
+# preflight.sh checks the rest (backends/nemo-rl/config/preflight.sh, "single controller").
+defaults: minichonk.yaml
+
+grpo:
+  async_grpo: null
+  skip_zero_advantage_groups: false
+  reward_shaping:
+    enabled: false
+
+async_rl:
+  # Generation may run up to 2 weight versions ahead of the trainer, and each step trains on exactly the prompts
+  # stamped for it: legacy async GRPO with max_trajectory_age_steps 2. vLLM takes new weights with requests in flight
+  # (SC always does).
+  sampler:
+    name: in_order
+    max_lookahead_versions: 2
+  # One full batch per step, as the legacy path. The two caps below are num_prompts_per_step x (lookahead + 1) for
+  # minichonk.yaml's 512 prompts; a task with another num_prompts_per_step sets them again (setup refuses a buffer
+  # smaller than that, preflight too).
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: 1536
+  max_buffered_rollouts: 1536
+
+data_plane:
+  enabled: true
+  backend: simple
+
+checkpointing:
+  save_data_plane: true

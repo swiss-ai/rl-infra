@@ -35,4 +35,4 @@ Batch, staleness and data stay with the task. A recipe without the file, or with
 | Recipe | Named sizes | Measured (docs/runs.md) |
 |---|---|---|
 | `chonk-sftv02.yaml` | `budget` (4 + 2), `budget-sync` (4 + 0); up to 64K | 32K, 128 x 8: async about 400 s per step, sync about 1,200 s; 512 x 16: about 2 h per step both |
-| `megachonk.yaml`, `minichonk.yaml` | none | |
+| `megachonk.yaml`, `minichonk.yaml`, `minichonk-single-controller.yaml` | none | |

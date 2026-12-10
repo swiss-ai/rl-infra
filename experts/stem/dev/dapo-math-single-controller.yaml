@@ -1,0 +1,56 @@
+# STEM: DAPO-Math on MiniChonk after SFT with NeMo-RL's Single-Controller path (recipes/minichonk-single-controller.yaml),
+# the first SC trial. DAPO-Math-17K (deduplicated) alone in the math environment, graded on the claim frame; 128 prompts
+# x 16 answers per step (global batch 2,048), staleness 2, context 16K, 30 steps, a checkpoint every 10.
+#   DRY_RUN=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml   nodes, overrides, preflight; no job
+#   DEBUG=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml     3 steps, no checkpoints
+#   bash run.sh experts/stem/dev/dapo-math-single-controller.yaml             cheap: 1 trainer + 1 vLLM node
+# Not base.yaml's mix: SC refuses data.use_multiple_dataloader, and does not run the judge pool openqa needs.
+# SC refuses validation too: none here (experts/main.yaml turns it on; it is turned off below). AIME and the other
+# benchmarks are scored on the checkpoints afterwards (experts/stem/scripts/eval/).
+recipe: recipes/minichonk-single-controller.yaml
+script: examples/run_grpo_single_controller.py
+size: cheap
+context: 16384
+job_time: "10:00:00"
+
+grpo:
+  num_prompts_per_step: 128
+  max_num_steps: 30
+  max_num_epochs: 1
+  val_at_start: false
+  val_at_end: false
+  val_period: 0
+
+policy:
+  train_global_batch_size: 2048
+
+# The recipe's caps for 512 prompts, for 128: num_prompts_per_step x (lookahead 2 + 1).
+async_rl:
+  max_inflight_prompts: 384
+  max_buffered_rollouts: 384
+
+checkpointing:
+  save_period: 10
+
+data:
+  _override_: true
+  max_input_seq_length: 4096
+  drop_long_prompts: true
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: false
+  train:
+    dataset_name: DAPOMath17K
+    deduplicate: true
+  validation: null
+  default:
+    prompt_file: null
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+    processor: apertus2_math_data_processor
+    env_name: math
+
+env:
+  math:
+    num_workers: 8
+    math_verify_impl: hf_math_verify
+    reward_frame: claim
