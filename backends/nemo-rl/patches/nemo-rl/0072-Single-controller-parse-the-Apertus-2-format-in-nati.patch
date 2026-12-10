@@ -1,0 +1,141 @@
+From 05846676f0f832903ace70648941f7bdfeef36f0 Mon Sep 17 00:00:00 2001
+From: Elia Palme <elia.palme@gmail.com>
+Date: Thu, 10 Dec 2026 16:22:14 +0100
+Subject: [PATCH] Single controller: parse the Apertus 2 format in native
+ rollouts
+
+Patch 0022 parses each Apertus 2 answer into its frames in
+rollouts.generate_responses_async, the legacy GRPO path, and the math
+environment grades the frame env.math.reward_frame names. The
+Single-Controller path (examples/run_grpo_single_controller.py) builds
+its answers in AsyncRolloutImpl._generate_response instead: there the
+message had no apertus2_output, so a run with
+policy.generation.output_format=apertus2 and a reward_frame failed at its
+first reward ("env.math.reward_frame and policy.generation.output_format
+must be ..."), and the logged text lost the frame tokens.
+
+With output_format=apertus2 the SC rollout now decodes with the special
+tokens kept and attaches parse_output's frames, as the legacy path does.
+Other formats are unchanged. The frames/* metrics of the legacy path are
+not reported on SC yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ nemo_rl/experience/rollout_manager.py         | 16 ++++-
+ tests/unit/experience/test_rollout_manager.py | 58 +++++++++++++++++++
+ 2 files changed, 73 insertions(+), 1 deletion(-)
+
+diff --git a/nemo_rl/experience/rollout_manager.py b/nemo_rl/experience/rollout_manager.py
+index ad149d689..581f5f0d9 100644
+--- a/nemo_rl/experience/rollout_manager.py
++++ b/nemo_rl/experience/rollout_manager.py
+@@ -37,6 +37,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
+     PostWriteEnrichmentError,
+     TQReplayBuffer,
+ )
++from nemo_rl.data.apertus2_format import APERTUS2_OUTPUT_FORMAT, parse_output
+ from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
+ from nemo_rl.data.llm_message_utils import batched_message_log_to_flat_message
+ from nemo_rl.data.multimodal_utils import VLLM_CONTENT_KEY, VLLM_PROMPT_KEYS
+@@ -807,15 +808,28 @@ class AsyncRolloutImpl:
+         output_ids = output["output_ids"]
+         generated_ids = output_ids[0, input_len:total_len]
+ 
++        # The Apertus 2 format (policy.generation.output_format=apertus2): its frames stay
++        # readable in the logged text, and environments grade the parsed frames, as in
++        # rollouts.generate_responses_async.
++        generation_config = getattr(self._policy_generation, "cfg", None) or {}
++        is_apertus2 = generation_config.get("output_format") == APERTUS2_OUTPUT_FORMAT
+         assistant_message: dict = {
+             "role": "assistant",
+-            "content": self._tokenizer.decode(generated_ids, skip_special_tokens=True),
++            "content": self._tokenizer.decode(
++                generated_ids, skip_special_tokens=not is_apertus2
++            ),
+             "token_ids": generated_ids,
+         }
+         if "logprobs" in output:
+             assistant_message["generation_logprobs"] = output["logprobs"][
+                 0, input_len:total_len
+             ]
++        if is_apertus2:
++            assistant_message["apertus2_output"] = parse_output(
++                self._tokenizer.name_or_path,
++                generated_ids.tolist(),
++                truncated=bool("truncated" in output and output["truncated"][0]),
++            )
+         if "routed_experts" in output:
+             routed_experts = output["routed_experts"][0]
+             prefix_length = _attach_routed_experts_to_message_log_prefix(
+diff --git a/tests/unit/experience/test_rollout_manager.py b/tests/unit/experience/test_rollout_manager.py
+index 7d57a7cfb..77b96680b 100644
+--- a/tests/unit/experience/test_rollout_manager.py
++++ b/tests/unit/experience/test_rollout_manager.py
+@@ -178,6 +178,64 @@ def test_generate_response_forwards_all_vllm_media_to_generation() -> None:
+     assert assistant_message["token_ids"].tolist() == [42]
+ 
+ 
++@pytest.mark.parametrize("output_format", [None, "apertus2"])
++def test_generate_response_parses_the_apertus2_format(
++    monkeypatch, output_format
++) -> None:
++    """With output_format=apertus2 the answer carries its parsed frames, as on the legacy path."""
++    parsed = []
++
++    def fake_parse_output(tokenizer_path, token_ids, *, truncated):
++        parsed.append((tokenizer_path, token_ids, truncated))
++        return "frames"
++
++    monkeypatch.setattr(
++        "nemo_rl.experience.rollout_manager.parse_output", fake_parse_output
++    )
++
++    class _Generation:
++        cfg = {"output_format": output_format}
++
++        async def generate_async(self, data):
++            input_len = int(data["input_lengths"][0])
++            yield (
++                0,
++                BatchedDataDict(
++                    {
++                        "output_ids": torch.cat(
++                            (data["input_ids"], torch.tensor([[42, 12]])), dim=1
++                        ),
++                        "unpadded_sequence_lengths": torch.tensor([input_len + 2]),
++                        "truncated": torch.tensor([True]),
++                    }
++                ),
++            )
++
++    decoded = []
++    manager = object.__new__(AsyncRolloutImpl)
++    manager._policy_generation = _Generation()
++    manager._tokenizer = SimpleNamespace(
++        pad_token_id=0,
++        name_or_path="/models/apertus2",
++        decode=lambda _ids, skip_special_tokens: decoded.append(skip_special_tokens)
++        or "answer",
++    )
++    manager._timeouts = SimpleNamespace(generation_s=10.0)
++    manager._deadline_registry = None
++    message_log = [{"role": "user", "content": "q", "token_ids": torch.tensor([1, 2])}]
++
++    assistant_message, _, _ = _run(manager._generate_response(message_log, None))
++
++    if output_format == "apertus2":
++        assert assistant_message["apertus2_output"] == "frames"
++        assert parsed == [("/models/apertus2", [42, 12], True)]
++        assert decoded == [False]
++    else:
++        assert "apertus2_output" not in assistant_message
++        assert parsed == []
++        assert decoded == [True]
++
++
+ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> None:
+     calls: list[dict] = []
+     image = object()
+-- 
+2.39.3 (Apple Git-146)
+
