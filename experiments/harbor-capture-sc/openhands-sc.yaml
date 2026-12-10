@@ -4,12 +4,12 @@
 # per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model (Gym patches 0016+0017),
 # like codex-sc.yaml.
 #
-# Gym patch 0059 (OpenhandsNemoGym, custom_agents/openhands_nemo_gym.py):
+# Gym patch 0059 (OpenHandsNemoGym, custom_agents/openhands_nemo_gym.py):
 #   - install: Breithorn mounts no OpenHands; fetch-openhands.sh builds the pinned SDK bundle
 #     (python-build-standalone 3.12.16, uv cross-install of openhands-sdk 1.66.0) into
 #     OPENHANDS_DIR on the login node and the adapter uploads it into every sandbox (the layout
 #     harbor_agent_kwargs.openhands_archive_dir expects); sandboxes need no internet.
-#   - credential: the host LLM_API_KEY check is bypassed in OpenhandsNemoGym (our endpoint
+#   - credential: the host LLM_API_KEY check is bypassed in OpenHandsNemoGym (our endpoint
 #     needs no credential; the Gym 0053 precedent).
 #   - capture: raw tool_calls preserved, malformed echoes handled (the
 #     _openhands_malformed_tool_call sentinel, Gym 0061), context overflow propagated
@@ -32,7 +32,7 @@ env:
       responses_api_agents:
         harbor_agent:
           harbor_agent_name: null
-          harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.openhands_nemo_gym:OpenhandsNemoGym"
+          harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.openhands_nemo_gym:OpenHandsNemoGym"
           # the tunnel's sandbox end (tunnel-sc.yaml pod_port); harbor_agent appends /ng-rollout/<id>/...
           harbor_model_base_url: http://127.0.0.1:8000
           harbor_agent_kwargs:
