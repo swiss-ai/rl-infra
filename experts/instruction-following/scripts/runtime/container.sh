@@ -17,6 +17,7 @@ container_render() {
         -e "s|@@IMAGE_WORK@@|${IMAGE_WORK}|g" \
         -e "s|@@NEMO_RL_DIR@@|${NEMO_RL_DIR}|g" \
         -e "s|@@SCRATCH@@|${SCRATCH}|g" \
+        -e "s|@@RUN@@|$(_sed_escape "${RUN:-setup}")|g" \
         -e "s|@@VLLM_CACHE_ROOT@@|${VLLM_CACHE_ROOT:-${SCRATCH}/vllm_cache}|g" \
         -e "s|@@GYM_VENV_DIR@@|${GYM_VENV_DIR:-${SCRATCH}/nemo-rl-apertus2/gym-venvs}|g" \
         -e "s|@@UV_CACHE_DIR@@|${JOB_UV_CACHE_DIR:-${SCRATCH}/.cache/uv}|g" \

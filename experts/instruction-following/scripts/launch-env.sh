@@ -2,7 +2,7 @@
 : "${IFGYM_ROOT:=$(cd "${EXPERT_DIR}/../../.." && pwd)}"
 if [[ "${SITE:-}" == alps || "${SITE:-}" == cscs ]]; then
     : "${RL_DATA_DIR:=${SCRATCH}/datasets}"
-    : "${NEMO_RL_CHECKPOINT_ROOT:=/capstor/scratch/cscs/${USER}/ifgym/checkpoints}"
+    : "${NEMO_RL_CHECKPOINT_ROOT:=${CAPSTOR_SCRATCH:-/capstor/scratch/cscs/${USER}}/ifgym/checkpoints}"
     : "${NEMO_RL_ROLLOUT_ROOT:=${OUT:-${SCRATCH}/nemo-rl}/rollouts}"
     export NEMO_RL_CHECKPOINT_ROOT NEMO_RL_ROLLOUT_ROOT
 else

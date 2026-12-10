@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 
@@ -206,6 +207,12 @@ def verify(checkout: Path, projects: Path, scratch: Path, repo: Path,
         require((gym / rel).is_file(), f"IFGym staged component marker missing: {rel}")
     for rel in ("resources_servers/ifgym/pyproject.toml", "resources_servers/ifgym/configs/ifgym.yaml", "ifgym-checkers/pyproject.toml"):
         require((gym / rel).is_file(), f"IFGym staged file missing: {rel}")
+    gym_project = tomllib.loads((gym / "pyproject.toml").read_text())
+    if gym_project["project"].get("requires-python") == ">=3.12":
+        for component in ("resources_servers/ifgym", "responses_api_agents/ifgym_agent"):
+            pyproject = gym / component / "pyproject.toml"
+            compatible = pyproject.is_file() and tomllib.loads(pyproject.read_text())["project"].get("requires-python") == ">=3.12"
+            require(compatible, f"{component} needs the pinned Gym runtime's Python 3.12 compatibility adaptation")
 
     require(blob(paths["vllm_runner"]) == pins.get("VLLM_RUNNER_BLOB"), "vLLM runner is missing or has wrong blob")
     require(blob(Path(str(paths["vllm_apertus2"]) + ".orig")) == pins.get("VLLM_APERTUS2_BLOB"), "vLLM Apertus2 source is missing or has wrong blob")

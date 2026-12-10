@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import shutil
+import tomllib
 from pathlib import Path
 
 
@@ -82,6 +83,13 @@ def stage(source: Path, gym: Path) -> None:
         target.mkdir(parents=True, exist_ok=True)
         (target / ".ifgym-managed").touch()
         sync_tree(original, target)
+    gym_project = tomllib.loads((gym / "pyproject.toml").read_text())
+    if gym_project["project"].get("requires-python") == ">=3.12":
+        # Match the Python compatibility adaptation in setup-gym.sh for a prepared checkout.
+        for target in targets[:2]:
+            project = target / "pyproject.toml"
+            content = project.read_text()
+            project.write_text(content.replace('requires-python = ">=3.13.14"', 'requires-python = ">=3.12"'))
     checkers = targets[2]
     checkers.mkdir(parents=True, exist_ok=True)
     (checkers / ".ifgym-managed").touch()

@@ -1,6 +1,6 @@
 # Instruction-following expert
 
-`base.yaml` is the current 12-node Chonk v3 IF-Gym run: 131,072 tokens for the full conversation and up to 8,192 generated tokens per turn. `dev/apertus8b-debug.yaml` retains the Apertus 1.5 8B reference and its original numerical settings. Retired configurations are available in Git history. The expert overrides shared checkpoint and validation defaults to preserve experiment behavior. [HANDOFF.md](HANDOFF.md) records the current test, scope restrictions and planned non-verifiable reward/judge work.
+`base.yaml` is the current 12-node Chonk v3 IF-Gym run: 131,072 tokens for the full conversation and up to 8,192 generated tokens per turn. `dev/apertus8b-debug.yaml` retains the one-node Apertus 8B reference and its original numerical settings. Its default checkpoint is `Apertus-8B-Instruct-2509`. Retired configurations are available in Git history. The expert overrides shared checkpoint and validation defaults to preserve experiment behavior. [HANDOFF.md](HANDOFF.md) records the current test, scope restrictions and planned non-verifiable reward/judge work.
 
 | Task | Nodes | Prompts × generations | Full context | New tokens per turn | Async |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -76,6 +76,8 @@ python3.11 -m unittest discover -s experts/instruction-following/scripts/tests
 ```
 
 `archive/` retains historical notes and optional KISTI material. `scripts/` contains data builders and checks. Training drivers and runtime helpers live under this expert’s `scripts/runtime/` directory.
+
+The [judge calibration guide](scripts/judges/README.md) contains the semantic rubric decisions, draft calibration cases for C and Q, and the endpoint comparison command.
 
 ## Chonk v3 and both conversation lengths
 

@@ -80,6 +80,21 @@ def test_stage_refuses_unmanaged_targets_before_modifying_anything(tmp_path):
     assert not (gym / "responses_api_agents/ifgym_agent").exists()
 
 
+@pytest.mark.parametrize("runtime_requirement", [">=3.12", ">=3.13.14"])
+def test_stage_preserves_the_prepared_gym_python_compatibility(tmp_path, runtime_requirement):
+    source, gym = make_fixture(tmp_path)
+    (gym / "pyproject.toml").write_text(f'[project]\nrequires-python = "{runtime_requirement}"\n')
+    for component in ("resources_servers/ifgym", "responses_api_agents/ifgym_agent"):
+        project = source / "Gym" / component / "pyproject.toml"
+        project.write_text(project.read_text().replace("[project]", '[project]\nrequires-python = ">=3.13.14"'))
+
+    stage_ifgym.stage(source, gym)
+
+    for component in ("resources_servers/ifgym", "responses_api_agents/ifgym_agent"):
+        assert f'requires-python = "{runtime_requirement}"' in (gym / component / "pyproject.toml").read_text()
+        assert 'requires-python = ">=3.13.14"' in (source / "Gym" / component / "pyproject.toml").read_text()
+
+
 def test_stage_rejects_changed_dependency_layout_before_staging(tmp_path):
     source, gym = make_fixture(tmp_path)
     project = source / "Gym/resources_servers/ifgym/pyproject.toml"

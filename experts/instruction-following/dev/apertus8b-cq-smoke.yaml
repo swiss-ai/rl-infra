@@ -1,0 +1,12 @@
+# Exercise the same rollout, reward, checkpoint, and resume path on a small batch.
+defaults: apertus8b-cq-pilot.yaml
+job_time: "01:30:00"
+policy:
+  train_global_batch_size: 16
+  generation:
+    max_new_tokens: 256
+grpo:
+  num_prompts_per_step: 4
+  num_generations_per_prompt: 4
+  max_rollout_turns: 2
+  val_period: 1

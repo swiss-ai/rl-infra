@@ -1,5 +1,5 @@
 # Flat IF-Gym model and algorithm recipe; selected by the instruction-following expert.
-# Apertus 1.5 8B recipe retained for the restructuring debug reference.
+# Apertus 8B recipe retained for the restructuring debug reference.
 cluster:
   gpus_per_node: 4
   master_port_range_high: 1999

@@ -1,4 +1,4 @@
-# Apertus 1.5 8B reference used for the restructuring smoke test; 32768 context.
+# One-node Apertus 8B reference used for the restructuring smoke test; 32768 context.
 defaults: ../base.yaml
 cluster:
   num_nodes: 1

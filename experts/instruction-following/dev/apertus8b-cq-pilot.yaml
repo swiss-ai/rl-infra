@@ -1,0 +1,15 @@
+# One-node Apertus CQ task selected by ablations/train.sh.
+defaults:
+  - apertus8b-debug.yaml
+  - cq-judges.yaml
+job_time: "06:00:00"
+policy:
+  tokenizer:
+    chat_template: ${oc.env:IFGYM_MODEL_PATH}/chat_template.jinja
+  dtensor_cfg:
+    checkpoint:
+      save_consolidated: final
+grpo:
+  max_rollout_turns: 10
+checkpointing:
+  ft_keep_latest_k: 2

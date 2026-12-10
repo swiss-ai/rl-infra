@@ -1,0 +1,30 @@
+# Shared CQ judge, reward selector, and rollout paths. Include after the policy task in defaults.
+env:
+  rollout_dir: ${oc.env:OUT}/rollouts/${oc.env:RUN}
+  nemo_gym:
+    ifgym_resources_server:
+      resources_servers:
+        ifgym:
+          judge_enabled: true
+          judge_model_server:
+            type: responses_api_models
+            name: ifgym_judge_model
+          judge_max_concurrency: 16
+          judge_timeout_seconds: 180
+          judge_max_tokens: ${oc.decode:${oc.env:IFGYM_JUDGE_MAX_TOKENS,1024}}
+          reward_mode: ${oc.env:IFGYM_REWARD_MODE}
+          quality_bonus_weight: ${oc.decode:${oc.env:IFGYM_QUALITY_BONUS_WEIGHT,0.2}}
+    ifgym_judge_model:
+      responses_api_models:
+        openai_model:
+          entrypoint: app.py
+          openai_base_url: ${oc.env:IFGYM_JUDGE_BASE_URL}
+          # Defer the key to Gym so NeMo-RL's resolved run config contains only the variable name.
+          openai_api_key: '\${oc.env:IFGYM_JUDGE_API_KEY}'
+          openai_model: ${oc.env:IFGYM_JUDGE_MODEL}
+          extra_body:
+            chat_template_kwargs:
+              enable_thinking: false
+          openai_max_retries: 0
+          max_concurrent_requests: 16
+          num_workers: 1

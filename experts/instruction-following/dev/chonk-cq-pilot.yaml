@@ -1,0 +1,4 @@
+# Chonk CQ task selected by ablations/train.sh. Keep the existing Chonk training recipe.
+defaults:
+  - chonk-v3-12h.yaml
+  - cq-judges.yaml
