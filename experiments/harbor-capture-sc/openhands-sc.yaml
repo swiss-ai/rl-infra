@@ -43,7 +43,6 @@ env:
             model_info:
               max_input_tokens: ${policy.max_total_sequence_length}
               max_output_tokens: ${policy.generation.max_new_tokens}
-            openhands_config: {}
     policy_model:
       responses_api_models:
         vllm_model:
