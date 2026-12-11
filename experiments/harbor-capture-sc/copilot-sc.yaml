@@ -6,10 +6,11 @@
 # like hermes-sc.yaml.
 #
 # Gym patch 0055 (CopilotCliNemoGym, custom_agents/copilot_cli_nemo_gym.py):
-#   - install: Breithorn mounts no Copilot CLI; fetch-copilot.sh runs the OFFICIAL installer
-#     (curl -fsSL https://gh.io/copilot-install | bash; PREFIX/VERSION knobs) into COPILOT_DIR
-#     on the login node — the binary is UNMODIFIED — and the adapter uploads it into every
-#     sandbox (the tarball layout harbor_agent_kwargs.copilot_archive_dir expects).
+#   - install: the agent-image-volumes OCI image (rl-registry rl-tools/copilot, built from the
+#     official x86_64 release asset fetch-copilot.sh used to fetch — now on the agent-image-volumes
+#     branch; the binary is UNMODIFIED — proprietary, we do not modify/vendor it) is mounted into
+#     every sandbox at /opt/rl-tools/copilot/<version>/ (Gym patch 0049's mounted mode, the
+#     Breithorn read-only image volume); the adapter only checks the mounted binary.
 #   - BYOK: COPILOT_PROVIDER_TYPE=openai, COPILOT_PROVIDER_BASE_URL at the tunnelled policy_model
 #     (base-url ALWAYS set: --model without base-url silently substitutes the subscription model,
 #     issue #5343), COPILOT_MODEL=policy, NO API key (our endpoint needs none),
@@ -20,10 +21,9 @@
 #     retries / title calls can break lineage; harbor masking applies).
 #
 # Env (run-agent-v.sh exports them when set):
-#   COPILOT_VERSION      default 1.0.121; another version needs a new bundle pin
-#   COPILOT_DIR          default $SCRATCH/copilot (run-agent-v.sh runs fetch-copilot.sh into it)
+#   COPILOT_VERSION      default 1.0.121; another version needs a new image in rl-tools/copilot
 #   COPILOT_TIMEOUT_SEC  default 1740 (run-cv.yaml): Copilot CLI is ended with exit 124 before
-#                        Harbor's agent timeout
+#                        the agent cap
 env:
   nemo_gym:
     harbor_agent:
@@ -35,8 +35,10 @@ env:
           harbor_model_base_url: http://127.0.0.1:8000
           harbor_agent_kwargs:
             version: ${oc.env:COPILOT_VERSION,1.0.121}
-            copilot_install: upload
-            copilot_archive_dir: ${oc.env:COPILOT_DIR,${oc.env:SCRATCH}/copilot}
+            # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's
+            # mounted mode, /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
+            copilot_install: mounted
+            copilot_bin: /opt/rl-tools/copilot/${oc.env:COPILOT_VERSION,1.0.121}/copilot
             # oc.decode: oc.env returns strings
             copilot_timeout_sec: ${oc.decode:${oc.env:COPILOT_TIMEOUT_SEC,1740}}
             model_info:

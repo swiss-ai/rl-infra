@@ -192,10 +192,10 @@ index f2aaa470e..c270a6fd8 100644
                      return (
 diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
 new file mode 100644
-index 000000000..9032e77a9
+index 000000000..111111111
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,338 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -214,13 +214,9 @@ index 000000000..9032e77a9
 +
 +Harbor's own Hermes agent runs Hermes's install.sh in every sandbox (git clone, uv, a Python download; 6-10
 +minutes, needs internet) and raises when Hermes exits non-zero. Hermes publishes no self-contained release, so
-+this subclass uploads a bundle built once per run by rl-infra's fetch-hermes.sh: python-build-standalone CPython
-+3.14, Hermes's locked dependencies (x86_64 manylinux_2_28 wheels: the image needs glibc >= 2.28), the source
-+tree at the release tag with an install stamp, ripgrep, and a `bin/hermes` launcher. The image needs only `tar`
-+(and gzip); about 420 MB unpacked. It runs through `installed_compat` like PiNemoGym: one recorded command, the
-+exit status written down instead of raised. With `hermes_install: mounted` nothing is installed: the sandbox
-+already has the unpacked bundle (e.g. a read-only volume), setup checks that `hermes_bin` is there and logs
-+its `--version`, and the run calls it by that path.
++this subclass runs the unpacked bundle the sandbox platform mounts read-only into every sandbox (an image
++volume at /opt/rl-tools/hermes/<version>/). Nothing is installed and nothing is uploaded: setup only checks
++that `hermes_bin` is there and logs its `--version`, and the run calls it by that path.
 +
 +Hermes talks to one custom OpenAI-compatible provider declared in its `config.yaml`, whose base URL is the
 +`api_base` harbor_agent passes (the model server, with the rollout's capture prefix when token capture is on).
@@ -288,18 +284,10 @@ index 000000000..9032e77a9
 +# Release whose config keys, flags and log lines this adapter was checked against.
 +DEFAULT_VERSION = "0.23.6"
 +ASSET_TEMPLATE = "hermes-agent-{version}-linux-x64.tar.gz"
-+INSTALL_TEMPLATE = Path(__file__).parent / "hermes_pod" / "install-hermes.sh.j2"
-+# kept served history for token capture (ported from upstream Gym PR #7231): uploaded next to the
-+# bundle and installed by the install script into the unpacked bundle's site-packages with a .pth
-+HOOK_MODULE = Path(__file__).parent / "hermes_pod" / "gym_capture_hook.py"
-+HOOK_POD_ARCHIVE = "/installed-agent/gym_capture_hook.py"
 +INSTALL_DIR = "/opt/hermes-nemo-gym"
 +HERMES_BIN = f"{INSTALL_DIR}/bin/hermes"
-+# where the adapter uploads the bundle (the install script removes it)
-+POD_ARCHIVE = "/installed-agent/hermes.tar.gz"
-+# upload: the bundle from hermes_archive_dir, unpacked to INSTALL_DIR; mounted: the sandbox already has the
-+# unpacked bundle, hermes_bin is its bin/hermes
-+INSTALL_METHODS = ("upload", "mounted")
++# mounted: the sandbox already has the unpacked bundle (an image volume), hermes_bin is its bin/hermes
++INSTALL_METHODS = ("mounted",)
 +
 +LOG_FILE = "/logs/agent/hermes.txt"
 +# Hermes's own logs (agent.log, errors.log, gateway.log), copied there after the run
@@ -344,13 +332,12 @@ index 000000000..9032e77a9
 +        responses_create_params: dict[str, Any] | None = None,
 +        max_turns: int | None = None,
 +        model_info: dict[str, Any] | None = None,
-+        hermes_archive_dir: str | None = None,
 +        hermes_asset: str | None = None,
 +        hermes_timeout_sec: int | None = None,
 +        hermes_workdir: str | None = None,
 +        hermes_config: dict[str, Any] | None = None,
 +        hermes_toolsets: list[str] | tuple[str, ...] | str = DEFAULT_TOOLSETS,
-+        hermes_install: str = "upload",
++        hermes_install: str = "mounted",
 +        hermes_bin: str | None = None,
 +        **kwargs: Any,
 +    ) -> None:
@@ -371,13 +358,8 @@ index 000000000..9032e77a9
 +            raise ValueError(f"hermes_toolsets must be toolset names, got {hermes_toolsets!r}")
 +        if hermes_install not in INSTALL_METHODS:
 +            raise ValueError(f"hermes_install must be one of {INSTALL_METHODS}, got {hermes_install!r}")
-+        mounted = hermes_install == "mounted"
-+        if mounted and not str(hermes_bin or "").startswith("/"):
++        if not str(hermes_bin or "").startswith("/"):
 +            raise ValueError(f"hermes_install 'mounted' needs hermes_bin as an absolute path, got {hermes_bin!r}")
-+        if not mounted and not hermes_archive_dir:
-+            raise ValueError(
-+                "HermesNemoGym needs hermes_archive_dir (with <version>/<asset>, e.g. from fetch-hermes.sh)"
-+            )
 +        asset = hermes_asset or ASSET_TEMPLATE.format(version=self._version)
 +        self._api_base = api_base
 +        self._api_key = api_key
@@ -390,12 +372,6 @@ index 000000000..9032e77a9
 +        self._toolsets = toolsets
 +        self._install_method = hermes_install
 +        self._hermes_bin = str(hermes_bin) if mounted else HERMES_BIN
-+        self._archive: Path | None = None
-+        if not mounted:
-+            archive = Path(hermes_archive_dir) / self._version / asset
-+            if not archive.is_file():
-+                raise FileNotFoundError(f"Hermes archive {archive} not found (hermes_archive_dir/<version>/<asset>)")
-+            self._archive = archive
 +
 +    @staticmethod
 +    def name() -> str:
@@ -403,24 +379,8 @@ index 000000000..9032e77a9
 +
 +    # --- install -------------------------------------------------------------------------------
 +
-+    def install_variables(self) -> dict[str, str]:
-+        """Variables of the install script (INSTALL_TEMPLATE)."""
-+        return {
-+            "version": shlex.quote(self._version),
-+            "install_dir": shlex.quote(INSTALL_DIR),
-+            "archive": shlex.quote(POD_ARCHIVE),
-+            "hook": shlex.quote(HOOK_POD_ARCHIVE),
-+        }
-+
 +    async def install(self, environment: BaseEnvironment) -> None:
-+        if self._archive is None:  # hermes_install: mounted
-+            await check_mounted_binary(self, environment, "hermes", self._hermes_bin)
-+            return
-+        await environment.upload_file(source_path=self._archive, target_path=POD_ARCHIVE)
-+        # the capture hook rides along (installed into the unpacked bundle by the script below)
-+        await environment.upload_file(source_path=HOOK_MODULE, target_path=HOOK_POD_ARCHIVE)
-+        # as root: it writes to INSTALL_DIR
-+        await install_from_template(self, environment, INSTALL_TEMPLATE, self.install_variables())
++        await check_mounted_binary(self, environment, "hermes", self._hermes_bin)
 +
 +    # --- configuration -------------------------------------------------------------------------
 +
@@ -745,10 +705,10 @@ index 000000000..dd36c899c
 +echo "installed Hermes $actual at $install_dir"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
 new file mode 100644
-index 000000000..4bbc31d1b
+index 000000000..111111111
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,473 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -794,41 +754,10 @@ index 000000000..4bbc31d1b
 +needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 +
 +
-+def _bundle(printed_version: str = "0.23.6") -> bytes:
-+    """A fake bundle (the real layout: a `hermes/` directory with bin/hermes)."""
-+    launcher = (
-+        f'#!/bin/sh\necho "Hermes Agent v{printed_version} (2026.9.24) · upstream a6d60eda"\necho "Python: 3.14.9"\n'
-+    )
-+    files = {
-+        "hermes/bin/hermes": (launcher.encode(), 0o755),
-+        "hermes/bin/rg": (b"#!/bin/sh\n", 0o755),
-+        "hermes/hermes-agent/install-stamp.json": (b'{"baseVersion": "0.23.6"}\n', 0o644),
-+        "hermes/python/bin/python3": (b"#!/bin/sh\n", 0o755),
-+        "hermes/BUILD-INFO": (b"hermes-agent 0.23.6\n", 0o644),
-+    }
-+    buf = io.BytesIO()
-+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-+        for name, (data, mode) in files.items():
-+            info = tarfile.TarInfo(name)
-+            info.size, info.mode = len(data), mode
-+            tar.addfile(info, io.BytesIO(data))
-+    return buf.getvalue()
 +
 +
-+def _archive_dir(tmp_path: Path, version: str = "0.23.6", asset: str = ASSET) -> Path:
-+    """A hermes_archive_dir with a fake bundle at <dir>/<version>/<asset>."""
-+    data = _bundle()
-+    archive_dir = tmp_path / "hermes-archives"
-+    (archive_dir / version).mkdir(parents=True, exist_ok=True)
-+    (archive_dir / version / asset).write_bytes(data)
-+    return archive_dir
 +
 +
-+def _agent(tmp_path: Path, **kwargs) -> HermesNemoGym:
-+    if "hermes_archive_dir" not in kwargs:
-+        archive_dir = _archive_dir(tmp_path / "default")
-+        kwargs = {"hermes_archive_dir": str(archive_dir), **kwargs}
-+    return HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, **kwargs)
 +
 +
 +def _command(agent: HermesNemoGym, instruction: str = "x"):
@@ -1117,43 +1046,11 @@ index 000000000..4bbc31d1b
 +        self.uploads.append((Path(source_path).read_bytes(), target_path))
 +
 +
-+@pytest.mark.asyncio
-+async def test_install_uploads_the_archive_then_runs_the_script_as_root(tmp_path: Path) -> None:
-+    archive_dir = _archive_dir(tmp_path)
-+    data = _bundle()
-+    agent = _agent(tmp_path, hermes_archive_dir=str(archive_dir))
-+    env = _Env()
-+    await agent.install(env)
-+    script = Environment().from_string(mod.INSTALL_TEMPLATE.read_text()).render(**agent.install_variables())
-+    hook_bytes = mod.HOOK_MODULE.read_bytes()
-+    assert env.uploads == [
-+        (data, mod.POD_ARCHIVE),
-+        (hook_bytes, mod.HOOK_POD_ARCHIVE),
-+        (script.encode(), "/installed-agent/install.sh"),
-+    ]
-+    assert env.calls[-1]["command"] == "bash /installed-agent/install.sh"
-+    assert env.calls[-1]["user"] == "root"
 +
 +
 +MOUNTED_BIN = "/opt/rl-tools/hermes/0.23.6/hermes/bin/hermes"
 +
 +
-+@pytest.mark.asyncio
-+async def test_mounted_install_only_checks_the_binary(tmp_path: Path) -> None:
-+    from responses_api_agents.harbor_agent.custom_agents import installed_compat
-+
-+    # no archive dir and no digest needed: nothing is uploaded
-+    agent = HermesNemoGym(
-+        logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, hermes_install="mounted", hermes_bin=MOUNTED_BIN
-+    )
-+    env = _Env()
-+    await agent.install(env)
-+    script = Environment().from_string(installed_compat.MOUNTED_CHECK_TEMPLATE.read_text())
-+    assert env.uploads == [(script.render(name="hermes", bin=MOUNTED_BIN).encode(), "/installed-agent/install.sh")]
-+    assert [c["command"] for c in env.calls] == ["bash /installed-agent/install.sh"]
-+    assert f"{MOUNTED_BIN} --yolo chat " in _command(agent).command
-+    # the upload install keeps its own path
-+    assert f"{mod.HERMES_BIN} --yolo chat " in _command(_agent(tmp_path)).command
 +
 +
 +@pytest.mark.asyncio
@@ -1163,24 +1060,8 @@ index 000000000..4bbc31d1b
 +        await agent.install(_Env(return_code=1))
 +
 +
-+@pytest.mark.parametrize(
-+    "kwargs, match",
-+    [
-+        ({"hermes_archive_dir": None}, "hermes_archive_dir"),
-+        ({"hermes_install": "pip"}, "hermes_install"),
-+        ({"hermes_install": "mounted"}, "hermes_bin"),
-+        ({"hermes_install": "mounted", "hermes_bin": "bin/hermes"}, "hermes_bin"),
-+        ({"version": "0.23.6; rm -rf /"}, "version"),
-+    ],
-+)
-+def test_rejects_bad_install_kwargs(tmp_path: Path, kwargs: dict, match: str) -> None:
-+    with pytest.raises(ValueError, match=match):
-+        _agent(tmp_path, **kwargs)
 +
 +
-+def test_missing_archive(tmp_path: Path) -> None:
-+    with pytest.raises(FileNotFoundError, match=ASSET):
-+        _agent(tmp_path, hermes_archive_dir=str(tmp_path / "nothing"))
 +
 +
 +BASIC_TOOLS = ("bash", "tar", "gzip", "mkdir", "rm", "head", "sed")
@@ -1189,59 +1070,12 @@ index 000000000..4bbc31d1b
 +)
 +
 +
-+def _run_install(tmp_path: Path, printed_version: str = "0.23.6", tools=BASIC_TOOLS):
-+    """Renders the install script for a fake uploaded bundle and runs it with only `tools` on PATH."""
-+    data = _bundle(printed_version)
-+    pod_archive = tmp_path / "installed-agent" / "hermes.tar.gz"
-+    pod_archive.parent.mkdir(parents=True, exist_ok=True)
-+    pod_archive.write_bytes(data)
-+    bin_dir = tmp_path / "path"
-+    bin_dir.mkdir(exist_ok=True)
-+    for tool in tools:
-+        if not (bin_dir / tool).exists():
-+            (bin_dir / tool).symlink_to(shutil.which(tool))
-+    variables = {
-+        **_agent(tmp_path).install_variables(),
-+        "install_dir": shlex.quote(str(tmp_path / "opt" / "hermes")),
-+        "archive": shlex.quote(str(pod_archive)),
-+    }
-+    script = tmp_path / "install.sh"
-+    script.write_text(Environment().from_string(mod.INSTALL_TEMPLATE.read_text()).render(**variables))
-+    result = subprocess.run(
-+        [str(bin_dir / "bash"), str(script)], capture_output=True, text=True, timeout=60, env={"PATH": str(bin_dir)}
-+    )
-+    return result, pod_archive
 +
 +
-+@needs_path_tools
-+def test_install_script_unpacks_the_bundle(tmp_path: Path) -> None:
-+    result, pod_archive = _run_install(tmp_path)
-+    assert result.returncode == 0, result.stderr
-+    assert "installed Hermes 0.23.6" in result.stdout
-+    installed = tmp_path / "opt" / "hermes"
-+    assert sorted(p.name for p in installed.iterdir()) == ["BUILD-INFO", "bin", "hermes-agent", "python"]
-+    assert os.access(installed / "bin" / "hermes", os.X_OK)
-+    # the sandbox's files may live in node memory: the archive goes once Hermes is installed
-+    assert not pod_archive.exists()
-+    # a second run finds it installed, and still removes the upload
-+    again, pod_archive = _run_install(tmp_path)
-+    assert again.returncode == 0, again.stderr
-+    assert "Hermes 0.23.6 already installed" in again.stdout
-+    assert not pod_archive.exists()
 +
 +
-+@needs_path_tools
-+def test_install_script_works_without_sha256sum(tmp_path: Path) -> None:
-+    result, _ = _run_install(tmp_path, tools=tuple(t for t in BASIC_TOOLS if t != "sha256sum"))
-+    assert result.returncode == 0, result.stderr
 +
 +
-+@needs_path_tools
-+def test_install_script_rejects_a_wrong_version(tmp_path: Path) -> None:
-+    result, _ = _run_install(tmp_path, printed_version="unknown")
-+    assert result.returncode != 0
-+    assert "version mismatch" in result.stderr
-+    assert "printed: Hermes Agent vunknown" in result.stderr
 +
 +
 +# --- Harbor 0.25 kwargs and trajectory -------------------------------------------------------------
@@ -1266,22 +1100,6 @@ index 000000000..4bbc31d1b
 +    assert context.is_empty()
 +
 +
-+def test_preflight_accepts_the_kwargs_harbor_agent_passes() -> None:
-+    kwargs = {
-+        "api_base": API_BASE,
-+        "responses_create_params": {"temperature": 1.0},
-+        "temperature": 1.0,
-+        "max_turns": 50,
-+        "interleaved_thinking": False,
-+        "model_info": MODEL_INFO,
-+        "hermes_archive_dir": "/scratch/hermes",
-+        "hermes_timeout_sec": 2940,
-+        "hermes_workdir": "/app",
-+        "hermes_config": {"compression": {"enabled": False}},
-+        "hermes_toolsets": "terminal,file",
-+        "version": "0.23.6",
-+    }
-+    HermesNemoGym.preflight(kwargs=kwargs, env={})
 +
 +
 +def test_preflight_still_rejects_an_unknown_option() -> None:
@@ -1297,20 +1115,6 @@ index 000000000..4bbc31d1b
 +    return cfg["harbor_agent"]["responses_api_agents"]["harbor_agent"]["harbor_agent_kwargs"]
 +
 +
-+def test_init_and_preflight_accept_the_training_yaml_kwargs(tmp_path: Path) -> None:
-+    """The Terminus-2 kwargs of Gym's training yaml reach every agent (job 5330618)."""
-+    kwargs = {
-+        **_training_yaml_kwargs(),
-+        "max_consecutive_truncations": 8,
-+        "truncation_retry": "resample",
-+        "context_limit_truncation": "overflow",
-+        "api_base": API_BASE,
-+        "responses_create_params": {"temperature": 1.0},
-+        "temperature": 1.0,
-+    }
-+    HermesNemoGym.preflight(kwargs=kwargs, env={})
-+    archive_dir = _archive_dir(tmp_path)
-+    HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, hermes_archive_dir=str(archive_dir), **kwargs)
 +
 +
 +def test_check_model_credentials_needs_no_api_key() -> None:

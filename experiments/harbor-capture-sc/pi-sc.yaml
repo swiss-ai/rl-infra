@@ -5,7 +5,7 @@
 # Gym patch 0051 (PiNemoGym, custom_agents/pi_nemo_gym.py), checked against the pi v1.5.2 source; keep that version:
 #   - install (Gym 0052): the release tree Breithorn mounts read-only into every sandbox
 #     (/opt/rl-tools/pi/<version>/pi/pi, its package.json next to it; since 2026-11-27); setup only checks that it
-#     is there and logs its --version. (pi_install: upload, the archive from fetch-pi.sh, is for other clusters.)
+#     is there and logs its --version.
 #   - capture: no compaction, auto-retry, cache warming, HTTP timeouts, extensions, MCP, skills or project .pi/
 #     files (each extra call or rewritten history masks the rollout); the request carries only model, messages,
 #     tools, stream, stream_options and max_tokens.

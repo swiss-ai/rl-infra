@@ -4,10 +4,10 @@
 #
 # Gym patch 0053 (HermesNemoGym, custom_agents/hermes_nemo_gym.py), checked against the Hermes v0.23.6 source; keep
 # that version:
-#   - install: Breithorn mounts no Hermes, and Hermes has no self-contained release; fetch-hermes.sh builds a bundle
-#     (CPython 3.14, the locked dependencies, the source tree, ripgrep; reproducible, pinned sha256, 112 MB) into
-#     HERMES_DIR on the login node, and the adapter uploads it into every sandbox (~420 MB unpacked; images need tar
-#     and glibc >= 2.28).
+#   - install: the agent-image-volumes OCI image (rl-registry rl-tools/hermes, built from the
+#     bundle fetch-hermes.sh used to build — now on the agent-image-volumes branch) is mounted
+#     into every sandbox at /opt/rl-tools/hermes/<version>/ (Gym patch 0049's mounted mode, the
+#     Breithorn read-only image volume); the adapter only checks the mounted binary.
 #   - capture: no compression, title generation, background review, memory, curator, checkpoints, model catalog,
 #     tool search, API/stream retries, auto-recovery or turn watchdog; every HTTP/stale timeout a day; no
 #     reasoning_effort; the request carries model, messages, tools, stream, stream_options and max_tokens.
@@ -19,8 +19,7 @@
 # Notes: research/reports/2026-12-02-hermes-v0.23.6-source-notes.md (alpernates workspace).
 #
 # Env (run-agent-v.sh exports them when set):
-#   HERMES_VERSION      default 0.23.6; another version needs a new bundle pin and re-checked settings
-#   HERMES_DIR          default $SCRATCH/hermes (run-agent-v.sh runs fetch-hermes.sh into it)
+#   HERMES_VERSION      default 0.23.6; another version needs a new image in rl-tools/hermes
 #   HERMES_TIMEOUT_SEC  default 1740 (run-hv.yaml): Hermes is ended with exit 124 before Harbor's agent timeout
 
 env:
@@ -34,8 +33,10 @@ env:
           harbor_model_base_url: http://127.0.0.1:8000
           harbor_agent_kwargs:
             version: ${oc.env:HERMES_VERSION,0.23.6}
-            hermes_install: upload
-            hermes_archive_dir: ${oc.env:HERMES_DIR,${oc.env:SCRATCH}/hermes}
+            # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's
+            # mounted mode, /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
+            hermes_install: mounted
+            hermes_bin: /opt/rl-tools/hermes/${oc.env:HERMES_VERSION,0.23.6}/bin/hermes
             # oc.decode: oc.env returns strings
             hermes_timeout_sec: ${oc.decode:${oc.env:HERMES_TIMEOUT_SEC,1740}}
             # the task file gives max_output_tokens = the whole context; Hermes's max_tokens should be the per-turn

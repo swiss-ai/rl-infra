@@ -452,9 +452,9 @@ else:
         if EXPECT == "hv":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "HermesNemoGym")
             expect("Hermes version (Gym 0053: config checked against 0.23.6)", kw.get("version"), "0.23.6")
-            expect("Hermes install / bundle dir (Gym 0053: uploaded, fetch-hermes.sh)",
-                   (kw.get("hermes_install"), kw.get("hermes_archive_dir")),
-                   ("upload", ENV.get("HERMES_DIR") or f"{ENV.get('SCRATCH')}/hermes"))
+            expect("Hermes install / binary (Gym 0053: the agent-image-volumes mount)",
+                   (kw.get("hermes_install"), kw.get("hermes_bin")),
+                   ("mounted", "/opt/rl-tools/hermes/0.23.6/bin/hermes"))
             expect("hermes_workdir unset (the task's WORKDIR, run-hv.yaml)", kw.get("hermes_workdir"), None)
             expect("Hermes timeout (HERMES_TIMEOUT_SEC, default agent cap - 60)", kw.get("hermes_timeout_sec"),
                    int(ENV.get("HERMES_TIMEOUT_SEC") or av_cap - 60))
@@ -465,9 +465,9 @@ else:
         if EXPECT == "cv":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "CopilotCliNemoGym")
             expect("Copilot CLI version (Gym 0055: bundle checked against 1.0.121)", kw.get("version"), "1.0.121")
-            expect("Copilot CLI install / bundle dir (Gym 0055: uploaded, fetch-copilot.sh)",
-                   (kw.get("copilot_install"), kw.get("copilot_archive_dir")),
-                   ("upload", ENV.get("COPILOT_DIR") or f"{ENV.get('SCRATCH')}/copilot"))
+            expect("Copilot CLI install / binary (Gym 0055: the agent-image-volumes mount)",
+                   (kw.get("copilot_install"), kw.get("copilot_bin")),
+                   ("mounted", "/opt/rl-tools/copilot/1.0.121/copilot"))
             expect("copilot_workdir unset (the task's WORKDIR, run-cv.yaml)", kw.get("copilot_workdir"), None)
             expect("Copilot CLI timeout (COPILOT_TIMEOUT_SEC, default agent cap - 60)", kw.get("copilot_timeout_sec"),
                    int(ENV.get("COPILOT_TIMEOUT_SEC") or av_cap - 60))
@@ -478,9 +478,9 @@ else:
         if EXPECT == "cx":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "CodexNemoGym")
             expect("Codex version (Gym 0056: adapter checked against rust-v0.174.0)", kw.get("version"), "0.174.0")
-            expect("Codex install / archive dir (Gym 0056: uploaded, fetch-codex.sh)",
-                   (kw.get("codex_install"), kw.get("codex_archive_dir")),
-                   ("upload", ENV.get("CODEX_DIR") or f"{ENV.get('SCRATCH')}/codex"))
+            expect("Codex install / binary (Gym 0056: the agent-image-volumes mount)",
+                   (kw.get("codex_install"), kw.get("codex_bin")),
+                   ("mounted", "/opt/rl-tools/codex/0.174.0/codex"))
             expect("codex_workdir unset (the task's WORKDIR, run-cx.yaml)", kw.get("codex_workdir"), None)
             expect("Codex timeout (CODEX_TIMEOUT_SEC, default agent cap - 60)", kw.get("codex_timeout_sec"),
                    int(ENV.get("CODEX_TIMEOUT_SEC") or av_cap - 60))
@@ -495,9 +495,9 @@ else:
         if EXPECT == "oh":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "OpenHandsNemoGym")
             expect("OpenHands version (Gym 0059: bundle checked against 1.66.0)", kw.get("version"), "1.66.0")
-            expect("OpenHands install / bundle dir (Gym 0059: uploaded, fetch-openhands.sh)",
-                   (kw.get("openhands_install"), kw.get("openhands_archive_dir")),
-                   ("upload", ENV.get("OPENHANDS_DIR") or f"{ENV.get('SCRATCH')}/openhands"))
+            expect("OpenHands install / bundle root (Gym 0059: the agent-image-volumes mount)",
+                   (kw.get("openhands_install"), kw.get("openhands_install_dir")),
+                   ("mounted", "/opt/rl-tools/openhands/1.66.0"))
             expect("openhands_workdir unset (the task's WORKDIR, run-oh.yaml)", kw.get("openhands_workdir"), None)
             expect("OpenHands timeout (OPENHANDS_TIMEOUT_SEC, default agent cap - 60)", kw.get("openhands_timeout_sec"),
                    int(ENV.get("OPENHANDS_TIMEOUT_SEC") or av_cap - 60))

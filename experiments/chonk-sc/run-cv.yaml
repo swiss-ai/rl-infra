@@ -4,8 +4,9 @@
 # - Time: Harbor's agent cap is 1800 s; Copilot CLI is ended at 1740 s so its exit status and logs are
 #   recorded and the verifier runs. COPILOT_TIMEOUT_SEC overrides; at long context (CTX > 24576)
 #   run-agent-v.sh sets it to AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
-# - Install (copilot-sc.yaml): the bundle fetch-copilot.sh builds into COPILOT_DIR, uploaded into every
-#   sandbox.
+# - Install (copilot-sc.yaml): the agent-image-volumes OCI image mounted into every sandbox at
+#   /opt/rl-tools/copilot/<version>/; nothing is uploaded.
+#
 env:
   nemo_gym:
     harbor_agent:

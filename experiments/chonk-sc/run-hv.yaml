@@ -4,7 +4,8 @@
 # - Time: Harbor's agent cap is 1800 s; Hermes is ended at 1740 s so its exit status and logs are recorded and the
 #   verifier runs. HERMES_TIMEOUT_SEC overrides; at long context (CTX > 24576) run-agent-v.sh sets it to
 #   AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
-# - Install (hermes-sc.yaml): the bundle fetch-hermes.sh builds into HERMES_DIR, uploaded into every sandbox.
+# - Install (hermes-sc.yaml): the agent-image-volumes OCI image mounted into every sandbox at
+#   /opt/rl-tools/hermes/<version>/; nothing is uploaded.
 env:
   nemo_gym:
     harbor_agent:

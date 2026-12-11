@@ -4,8 +4,9 @@
 # - Time: Harbor's agent cap is 1800 s; OpenHands is ended at 1740 s so its exit status and
 #   logs are recorded and the verifier runs. OPENHANDS_TIMEOUT_SEC overrides; at long context
 #   (CTX > 24576) run-agent-v.sh sets it to AGENT_CAP - 60 = 2940 s (common.sh agent_v_defaults).
-# - Install (openhands-sc.yaml): the bundle fetch-openhands.sh builds into OPENHANDS_DIR,
-#   uploaded into every sandbox.
+# - Install (openhands-sc.yaml): the agent-image-volumes OCI image mounted into every sandbox at
+#   /opt/rl-tools/openhands/<version>/; nothing is uploaded.
+#
 env:
   nemo_gym:
     harbor_agent:

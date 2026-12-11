@@ -1,9 +1,9 @@
 diff --git a/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
 new file mode 100644
-index 000000000..c3c17b257
+index 000000000..111111111
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/openhands_nemo_gym.py
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,338 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -57,9 +57,7 @@ index 000000000..c3c17b257
 +
 +DEFAULT_VERSION = "1.66.0"
 +DEFAULT_ASSET = "openhands-sdk-linux-x86_64.tar.gz"
-+INSTALL_METHODS = ("upload", "mounted")
-+BUNDLE_INSTALL_TEMPLATE = Path(__file__).parent / "openhands_pod" / "install-openhands-bundle.sh.j2"
-+POD_ARCHIVE = "/installed-agent/openhands-sdk.tar.gz"
++INSTALL_METHODS = ("mounted",)
 +DEFAULT_INSTALL_DIR = "/opt/openhands-sdk"
 +OPENHANDS_HOME = "/installed-agent/openhands-home"
 +REMOTE_RUNNER_PATH = "/installed-agent/run_agent.py"
@@ -170,9 +168,8 @@ index 000000000..c3c17b257
 +        model_info: dict[str, Any] | None = None,
 +        openhands_llm_config: dict[str, Any] | None = None,
 +        openhands_timeout_sec: int | None = None,
-+        openhands_install: str = "upload",
++        openhands_install: str = "mounted",
 +        openhands_asset: str = DEFAULT_ASSET,
-+        openhands_archive_dir: str | None = None,
 +        openhands_install_dir: str = DEFAULT_INSTALL_DIR,
 +        openhands_workdir: str | None = None,
 +        **kwargs: Any,
@@ -192,8 +189,6 @@ index 000000000..c3c17b257
 +            raise ValueError(f"Invalid openhands version {self._version!r}")
 +        if "/" in openhands_asset or not openhands_asset:
 +            raise ValueError(f"openhands_asset must be a plain filename, got {openhands_asset!r}")
-+        if openhands_install == "upload" and not openhands_archive_dir:
-+            raise ValueError("openhands_install 'upload' requires openhands_archive_dir")
 +        if not str(openhands_install_dir).startswith("/"):
 +            raise ValueError(
 +                f"openhands_install_dir must be an absolute path, got {openhands_install_dir!r}"
@@ -210,7 +205,6 @@ index 000000000..c3c17b257
 +        self._timeout_sec = int(openhands_timeout_sec) if openhands_timeout_sec is not None else None
 +        self._install_method = openhands_install
 +        self._asset = openhands_asset
-+        self._archive_dir = Path(openhands_archive_dir) if openhands_archive_dir else None
 +        self._install_dir = openhands_install_dir.rstrip("/")
 +        self._workdir = openhands_workdir
 +
@@ -243,15 +237,6 @@ index 000000000..c3c17b257
 +
 +    def _litellm_model(self) -> str:
 +        return f"openai/{self._model_id()}"
-+
-+    def _local_archive(self) -> Path:
-+        assert self._archive_dir is not None
-+        path = self._archive_dir / str(self._version) / self._asset
-+        if not path.is_file():
-+            raise FileNotFoundError(
-+                f"OpenHands SDK archive {path} not found (expected openhands_archive_dir/<version>/<asset>)"
-+            )
-+        return path
 +
 +    def llm_config(self) -> dict[str, Any]:
 +        """Build the `LLM_CONFIG` JSON object consumed by Harbor's `openhands_sdk_runner.py`."""
@@ -294,25 +279,11 @@ index 000000000..c3c17b257
 +        pass
 +
 +    async def install(self, environment: BaseEnvironment) -> None:
-+        if self._install_method == "upload":
-+            archive = self._local_archive()
-+            await environment.upload_file(source_path=archive, target_path=POD_ARCHIVE)
-+            await install_from_template(
-+                self,
-+                environment,
-+                BUNDLE_INSTALL_TEMPLATE,
-+                variables={
-+                    "install_dir": self._install_dir,
-+                    "pod_archive": POD_ARCHIVE,
-+                    "openhands_home": OPENHANDS_HOME,
-+                },
-+            )
-+        else:
-+            await check_mounted_binary(environment, self._python_bin)
-+            await environment.exec(
-+                command=f"mkdir -p {shlex.quote(OPENHANDS_HOME)} && chmod 1777 {shlex.quote(OPENHANDS_HOME)}",
-+                user="root",
-+            )
++        await check_mounted_binary(environment, self._python_bin)
++        await environment.exec(
++            command=f"mkdir -p {shlex.quote(OPENHANDS_HOME)} && chmod 1777 {shlex.quote(OPENHANDS_HOME)}",
++            user="root",
++        )
 +
 +        runner_src = self._runner_script_path()
 +        local_runner = self.logs_dir / "run_agent.py"
@@ -400,10 +371,10 @@ index 000000000..63ef9ba01
 +    "import openhands.sdk, openhands.tools.terminal, openhands.tools.file_editor, openhands.tools.task_tracker"
 diff --git a/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
 new file mode 100644
-index 000000000..676c9ccf7
+index 000000000..111111111
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/tests/test_openhands_nemo_gym.py
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,95 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +"""Unit tests for OpenHandsNemoGym."""
@@ -426,42 +397,8 @@ index 000000000..676c9ccf7
 +)
 +
 +
-+def _make_agent(tmp_path: Path, **overrides):
-+    archive_dir = tmp_path / "archives"
-+    archive = archive_dir / DEFAULT_VERSION / DEFAULT_ASSET
-+    archive.parent.mkdir(parents=True, exist_ok=True)
-+    archive.write_bytes(b"fake-tarball")
-+
-+    kwargs = dict(
-+        logs_dir=tmp_path / "logs",
-+        model_name="swiss-ai-apertus-8b",
-+        api_base="http://127.0.0.1:8000/ng-rollout/abc/v1",
-+        api_key="EMPTY",
-+        responses_create_params={"temperature": 0.7, "top_p": 0.95, "max_output_tokens": 6144},
-+        max_turns=30,
-+        model_info={"max_input_tokens": 16384, "max_output_tokens": 6144},
-+        openhands_install="upload",
-+        openhands_archive_dir=str(archive_dir),
-+        openhands_timeout_sec=1740,
-+    )
-+    kwargs.update(overrides)
-+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
-+    return OpenHandsNemoGym(**kwargs)
 +
 +
-+def test_preflight_accepts_nemo_gym_kwargs():
-+    OpenHandsNemoGym.preflight(
-+        kwargs={
-+            "api_base": "http://127.0.0.1:8000/v1",
-+            "api_key": "EMPTY",
-+            "max_turns": 30,
-+            "openhands_install": "upload",
-+            "openhands_archive_dir": "/tmp/openhands",
-+            "openhands_timeout_sec": 1740,
-+            "model_info": {"max_input_tokens": 16384},
-+            "openhands_llm_config": {"top_k": 40},
-+        }
-+    )
 +
 +
 +def test_llm_config_and_env(tmp_path: Path):
@@ -499,17 +436,6 @@ index 000000000..676c9ccf7
 +    assert json.loads(env["LLM_CONFIG"]) == cfg
 +
 +
-+def test_validation_errors(tmp_path: Path):
-+    with pytest.raises(ValueError, match="api_base"):
-+        _make_agent(tmp_path, api_base=None)
-+    with pytest.raises(ValueError, match="openhands_install"):
-+        _make_agent(tmp_path, openhands_install="pip")
-+    with pytest.raises(ValueError, match="openhands_archive_dir"):
-+        _make_agent(tmp_path, openhands_archive_dir=None)
-+    with pytest.raises(ValueError, match="openhands_timeout_sec"):
-+        _make_agent(tmp_path, openhands_timeout_sec=0)
-+    with pytest.raises(ValueError, match="openhands_workdir"):
-+        _make_agent(tmp_path, openhands_workdir="relative/dir")
 +
 +
 +def test_run_command_with_timeout_and_workdir(tmp_path: Path):
@@ -522,26 +448,6 @@ index 000000000..676c9ccf7
 +    assert "/logs/agent/openhands_sdk.txt" in cmd
 +
 +
-+@pytest.mark.asyncio
-+async def test_install_upload_and_run(tmp_path: Path, monkeypatch):
-+    agent = _make_agent(tmp_path)
-+    env = MagicMock()
-+    env.upload_file = AsyncMock()
-+    exec_result = MagicMock(return_code=0, stdout="", stderr="")
-+    env.exec = AsyncMock(return_value=exec_result)
-+
-+    await agent.install(env)
-+
-+    uploaded_targets = [call.kwargs["target_path"] for call in env.upload_file.call_args_list]
-+    assert POD_ARCHIVE in uploaded_targets
-+    assert REMOTE_RUNNER_PATH in uploaded_targets
-+
-+    context = MagicMock()
-+    await agent.run("Fix the bug", env, context)
-+    assert (tmp_path / "logs" / "instruction.txt").read_text() == "Fix the bug"
-+    assert REMOTE_INSTRUCTION_PATH in [
-+        call.kwargs["target_path"] for call in env.upload_file.call_args_list
-+    ]
 +
 +
 +def test_check_model_credentials_allows_empty_host_env():

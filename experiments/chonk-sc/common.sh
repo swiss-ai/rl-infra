@@ -604,13 +604,12 @@ check_gym_agents() {
             grep -q download_wget "${ca}/opencode_pod/install-opencode-binary.sh.j2" 2>/dev/null \
                 && ok "Gym patch 0046: OpenCode install with any python3, curl or wget; setup failures are infra" \
                 || bad "Gym patch 0046 missing (download_wget in opencode_pod/install-opencode-binary.sh.j2)"
-            # 0047: opencode_install: upload (not used by our overlays since 0049; other clusters)
-            grep -q POD_ARCHIVE "${ca}/opencode_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0047: OpenCode archive uploaded by the adapter (opencode_install: upload)" \
-                || bad "Gym patch 0047 missing (POD_ARCHIVE in custom_agents/opencode_nemo_gym.py)" ;;
+            # 0047's upload mode is gone: every agent now comes from the mounted image volume
+            # (/opt/rl-tools/<name>/<version>/, the agent-image-volumes OCI images); nothing is uploaded
+            ;;
         pi)
             [[ -f "${ca}/pi_pod/install-pi.sh.j2" ]] && grep -q "class PiNemoGym" "${ca}/pi_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0051: PiNemoGym (uploaded release archive, capture-safe settings)" \
+                && ok "Gym patch 0051: PiNemoGym (the mounted release tree, capture-safe settings)" \
                 || bad "Gym patch 0051 missing (PiNemoGym, custom_agents/pi_pod/install-pi.sh.j2)"
             # without it a pi rollout that ran into the context limit reads as ok (pi exits 0 in --mode json)
             grep -q "def pi_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
@@ -621,7 +620,7 @@ check_gym_agents() {
                 || bad "Gym patch 0052 missing (pi_install in custom_agents/pi_nemo_gym.py)" ;;
         hermes)
             [[ -f "${ca}/hermes_pod/install-hermes.sh.j2" ]] && grep -q "class HermesNemoGym" "${ca}/hermes_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0053: HermesNemoGym (uploaded bundle from fetch-hermes.sh, capture-safe config)" \
+                && ok "Gym patch 0053: HermesNemoGym (the agent-image-volumes mount at /opt/rl-tools/hermes/<version>/bin/hermes, capture-safe config)" \
                 || bad "Gym patch 0053 missing (HermesNemoGym, custom_agents/hermes_pod/install-hermes.sh.j2)"
             # without it a Hermes rollout that ran into the context limit reads as a plain agent failure
             grep -q "def hermes_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
@@ -634,7 +633,7 @@ check_gym_agents() {
                 || bad "Gym patch 0054 missing (reasoning fields dropped in responses_api_models/vllm_model/app.py)" ;;
         copilot)
             [[ -f "${ca}/copilot_pod/install-copilot-cli.sh.j2" ]] && grep -q "class CopilotCliNemoGym" "${ca}/copilot_cli_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0055: CopilotCliNemoGym (uploaded bundle from fetch-copilot.sh, BYOK at policy_model)" \
+                && ok "Gym patch 0055: CopilotCliNemoGym (the agent-image-volumes mount at /opt/rl-tools/copilot/<version>/copilot, BYOK at policy_model)" \
                 || bad "Gym patch 0055 missing (CopilotCliNemoGym, custom_agents/copilot_pod/install-copilot-cli.sh.j2)"
             # BYOK: the adapter always sets COPILOT_PROVIDER_BASE_URL (issue #5343: --model without base-url
             # silently substitutes the subscription model)
@@ -643,7 +642,7 @@ check_gym_agents() {
                 || bad "Gym patch 0055 missing (COPILOT_PROVIDER_BASE_URL in custom_agents/copilot_cli_nemo_gym.py)" ;;
         codex)
             [[ -f "${ca}/codex_pod/install-codex-binary.sh.j2" ]] && grep -q "class CodexNemoGym" "${ca}/codex_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0056: CodexNemoGym (uploaded release archive from fetch-codex.sh, BYOK at policy_model)" \
+                && ok "Gym patch 0056: CodexNemoGym (the agent-image-volumes mount at /opt/rl-tools/codex/<version>/codex, BYOK at policy_model)" \
                 || bad "Gym patch 0056 missing (CodexNemoGym, custom_agents/codex_pod/install-codex-binary.sh.j2)"
             # BYOK: the nemogym provider's base_url at the tunnelled policy_model; auto-compaction disabled
             # (model_context_window = DISABLE_AUTO_COMPACT_TOKENS) so token capture sees one chain
@@ -656,7 +655,7 @@ check_gym_agents() {
                 || bad "Gym patch 0056 missing (CODEX_HOME in custom_agents/codex_nemo_gym.py)" ;;
         openhands)
             [[ -f "${ca}/openhands_pod/install-openhands-bundle.sh.j2" ]] && grep -q "class OpenHandsNemoGym" "${ca}/openhands_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0059: OpenhandsNemoGym (uploaded SDK bundle from fetch-openhands.sh, BYOK at policy_model)" \
+                && ok "Gym patch 0059: OpenhandsNemoGym (the agent-image-volumes mount at /opt/rl-tools/openhands/<version>/, BYOK at policy_model)" \
                 || bad "Gym patch 0059 missing (OpenhandsNemoGym, custom_agents/openhands_pod/install-openhands-bundle.sh.j2)"
             # capture: the OpenHands malformed-tool-call sentinel recognized in the fingerprint
             grep -q "_is_openhands_malformed_tool_call" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \

@@ -5,13 +5,13 @@
 #   AGENT=opencode  run OV: OpenCode 1.17.11 (as runs O / R2), the binary Breithorn mounts into each pod (Gym 0049)
 #   AGENT=pi        run PV: the pi coding agent 1.5.2 (Gym 0051), the release tree Breithorn mounts into each pod
 #                   (Gym 0052); first cluster run: job 1073825 (2026-12-01)
-#   AGENT=hermes    run HV: Hermes Agent 0.23.6 (Gym 0053), a bundle fetch-hermes.sh builds into HERMES_DIR on the
-#                   login node (pinned sha256) and the adapter uploads into each pod (no mount on Breithorn)
-#   AGENT=copilot   run CV: GitHub Copilot CLI 1.0.121 (Gym 0055), the x86_64 bundle fetch-copilot.sh builds into
-#                   COPILOT_DIR on the login node (pinned sha256) and the adapter uploads into each pod
+#   AGENT=hermes    run HV: Hermes Agent 0.23.6 (Gym 0053), the agent-image-volumes OCI image Breithorn
+#                   mounts into each pod at /opt/rl-tools/hermes/<version>/ (nothing uploaded)
+#   AGENT=copilot   run CV: GitHub Copilot CLI 1.0.121 (Gym 0055), the agent-image-volumes OCI image
+#                   mounted into each pod at /opt/rl-tools/copilot/<version>/
 #   AGENT=codex     run CX: the Codex CLI rust-v0.174.0 (Gym 0056, openai/codex, Apache-2.0; a static musl x86_64
-#                   Rust binary, no Node/npm), the pinned release archive fetch-codex.sh builds into CODEX_DIR on
-#                   the login node and the adapter uploads into each pod; auto-compaction disabled for capture
+#                   Rust binary, no Node/npm), the agent-image-volumes OCI image mounted into each pod at
+#                   /opt/rl-tools/codex/<version>; auto-compaction disabled for capture
 # (another agent = a new AGENT value: common.sh agent_v_tag / agent_v_agent / agent_v_overlays / check_gym_agents,
 # its overlay run-<tag>.yaml, check.py)
 # The agent calls the model through the per-pod chisel tunnel (pod 127.0.0.1:8000 -> policy_model), and the token
@@ -41,8 +41,8 @@
 # OPENCODE_TIMEOUT_SEC (1740; AGENT_CAP - 60 when AGENT_CAP is set), OPENCODE_VERSION, OPENCODE_DEBUG, CHISEL_DIR,
 # (chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools, Gym 0049/0052); for
 # AGENT=pi: PI_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), PI_VERSION; for AGENT=hermes: HERMES_TIMEOUT_SEC (as
-# OPENCODE_TIMEOUT_SEC), HERMES_VERSION (0.23.6), HERMES_DIR ($SCRATCH/hermes); for AGENT=codex:
-# CODEX_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), CODEX_VERSION (0.174.0), CODEX_DIR ($SCRATCH/codex)
+# OPENCODE_TIMEOUT_SEC), HERMES_VERSION (0.23.6); for AGENT=codex:
+# CODEX_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), CODEX_VERSION (0.174.0)
 # ($SCRATCH/chisel), the long-context knobs (common.sh: SFT_CKPT, THINKING, CP, KCP, CAP, NCCL_MIN, MAX_NEW, MAX_TURNS,
 # AGENT_CAP, TTL, MASK_AGENT_TIMEOUT, MASK_OVERFLOW, KCP_MEGATRON_DIR, KCP_FLA_DIR, KCP_EDF_NAME, HANG_*),
 # and as run-v.sh: VERIFIED_STORE, HARBOR_ROOT ($SCRATCH/osb/harbor_verified), COLLECT_ARGS, EXCLUDE_CAMPAIGNS,
@@ -157,35 +157,16 @@ done
 for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC COPILOT_VERSION COPILOT_TIMEOUT_SEC CODEX_VERSION CODEX_TIMEOUT_SEC; do
     [[ -z "${!v:-}" ]] || export "${v}"
 done
-# chisel: the client runs on the node (linux arm64, from CHISEL_DIR); the server in each pod is Breithorn's mounted
-# linux amd64 binary (tunnel-sc.yaml). OpenCode and pi are mounted too; Hermes is uploaded (below).
+# chisel: the client runs on the node (linux arm64, from CHISEL_DIR — staged by the agent-image
+# build on the agent-image-volumes branch, images/agent-bin); the server in each pod is Breithorn's
+# mounted linux amd64 binary (tunnel-sc.yaml). Every agent is mounted the same way (image volumes).
 export CHISEL_VERSION="${CHISEL_VERSION:-1.12.0}" CHISEL_DIR="${CHISEL_DIR:-${SCRATCH}/chisel}"
-bash "${APERTUS2_DIR}/fetch-chisel.sh"
 case "${AGENT}" in
     pi) AGENT_IN_POD="/opt/rl-tools/pi/${PI_VERSION:-1.5.2}/pi/pi (mounted)" ;;
-    hermes) # Hermes is not mounted on Breithorn: the bundle is built here (login node, internet; idempotent, pinned
-        # sha256) and the adapter uploads it into each pod (hermes-sc.yaml hermes_archive_dir)
-        export HERMES_DIR="${HERMES_DIR:-${SCRATCH}/hermes}"
-        bash "${APERTUS2_DIR}/fetch-hermes.sh" || { echo "ERROR: fetch-hermes.sh failed" >&2; exit 1; }
-        AGENT_IN_POD="${HERMES_DIR}/${HERMES_VERSION:-0.23.6}/hermes-agent-${HERMES_VERSION:-0.23.6}-linux-x64.tar.gz (uploaded)" ;;
-    copilot) # Copilot CLI is not mounted on Breithorn either: the OFFICIAL installer runs here (login node,
-        # internet; idempotent; the binary is UNMODIFIED — proprietary, we do not modify/vendor it) and the
-        # adapter uploads the bundle into each pod (copilot-sc.yaml copilot_archive_dir)
-        export COPILOT_DIR="${COPILOT_DIR:-${SCRATCH}/copilot}"
-        bash "${APERTUS2_DIR}/fetch-copilot.sh" || { echo "ERROR: fetch-copilot.sh failed" >&2; exit 1; }
-        AGENT_IN_POD="${COPILOT_DIR}/${COPILOT_VERSION:-1.0.121}/copilot-cli-${COPILOT_VERSION:-1.0.121}-linux-x64.tar.gz (uploaded)" ;;
-    codex) # Codex CLI (openai/codex, Apache-2.0) is a static musl x86_64 Rust binary with no Node/npm: the pinned
-        # release archive is fetched here (login node, internet; idempotent, sha256-pinned) and the adapter
-        # uploads it into each pod (codex-sc.yaml codex_archive_dir); sandboxes need no internet
-        export CODEX_DIR="${CODEX_DIR:-${SCRATCH}/codex}"
-        bash "${APERTUS2_DIR}/fetch-codex.sh" || { echo "ERROR: fetch-codex.sh failed" >&2; exit 1; }
-        AGENT_IN_POD="${CODEX_DIR}/${CODEX_VERSION:-0.174.0}/codex-x86_64-unknown-linux-musl.tar.gz (uploaded)" ;;
-    openhands) # OpenHands (All-Hands-AI/OpenHands SDK, MIT): the pinned SDK bundle is built here (login node,
-        # internet; idempotent, the pinned python-build-standalone + uv cross-install) and the adapter
-        # uploads it into each pod (openhands-sc.yaml openhands_archive_dir); sandboxes need no internet
-        export OPENHANDS_DIR="${OPENHANDS_DIR:-${SCRATCH}/openhands}"
-        bash "${APERTUS2_DIR}/fetch-openhands.sh" || { echo "ERROR: fetch-openhands.sh failed" >&2; exit 1; }
-        AGENT_IN_POD="${OPENHANDS_DIR}/${OPENHANDS_VERSION:-1.66.0}/openhands-sdk-1.66.0-linux-x64.tar.gz (uploaded)" ;;
+    hermes) AGENT_IN_POD="/opt/rl-tools/hermes/${HERMES_VERSION:-0.23.6}/bin/hermes (mounted)" ;;
+    copilot) AGENT_IN_POD="/opt/rl-tools/copilot/${COPILOT_VERSION:-1.0.121}/copilot (mounted)" ;;
+    codex) AGENT_IN_POD="/opt/rl-tools/codex/${CODEX_VERSION:-0.174.0}/codex (mounted)" ;;
+    openhands) AGENT_IN_POD="/opt/rl-tools/openhands/${OPENHANDS_VERSION:-1.66.0}/python/bin/python3 (mounted)" ;;
     *) AGENT_IN_POD="/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode (mounted)" ;;
 esac
 echo "== chisel client on the node: ${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64; in the pods (mounted):" \

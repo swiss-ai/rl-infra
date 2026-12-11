@@ -14,9 +14,9 @@
 #
 # Env: RUNS ("a b s", default; "o" = run S with AGENT=opencode, check it without the smoke overrides; "w" = o with TASKS=swe-lego, on its own;
 # "ov" = run-agent-v.sh AGENT=opencode on the verified tasks, on its own (RUNS=ov), "pv" the same with AGENT=pi (RUNS=pv),
-# "hv" with AGENT=hermes (RUNS=hv; also HERMES_DIR, default $SCRATCH/hermes: the bundle fetch-hermes.sh builds), with
-# "cv" with AGENT=copilot (RUNS=cv; also COPILOT_DIR, default $SCRATCH/copilot: the bundle fetch-copilot.sh builds), with
-# "cx" with AGENT=codex (RUNS=cx; also CODEX_DIR, default $SCRATCH/codex: the release archive fetch-codex.sh builds), with
+# "hv" with AGENT=hermes (RUNS=hv; the agent-image-volumes OCI image Breithorn mounts at /opt/rl-tools/hermes), with
+# "cv" with AGENT=copilot (RUNS=cv; the image at /opt/rl-tools/copilot), with
+# "cx" with AGENT=codex (RUNS=cx; the image at /opt/rl-tools/codex), with
 # run-agent-v.sh's env (SMOKE, STEPS, PROMPTS, SANDBOXES, CTX, GATEWAY_PROXY, MODEL_CALLS, HARBOR_ROOT, the long-context
 # knobs of common.sh: CTX=65536 checks the 64K profile, ...) and its command-line overrides; credential files are only
 # tested for presence), CHECK_PYTHON (a Python >= 3.12 with omegaconf, hydra-core, pydantic;
@@ -75,36 +75,7 @@ fi
 for run in ${RUNS}; do
     case "${run}" in
         ov|pv|hv|cv|cx|oh) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
-            check_gym_agents "$(agent_v_agent "${run}")"; total=$((total + $?))
-            if [[ "${run}" == hv ]]; then
-                # the bundle run-agent-v.sh builds with fetch-hermes.sh (a WARN: the launcher builds it before setup)
-                hb="${HERMES_DIR:-${SCRATCH}/hermes}/${HERMES_VERSION:-0.23.6}/hermes-agent-${HERMES_VERSION:-0.23.6}-linux-x64.tar.gz"
-                hs="$(sed -n "s/^    \[${HERMES_VERSION:-0.23.6}\]=\([0-9a-f]\{64\}\)$/\1/p" "${APERTUS2_DIR}/fetch-hermes.sh")"
-                if [[ -s "${hb}" ]] && echo "${hs}  ${hb}" | sha256sum -c --quiet - 2>/dev/null; then
-                    echo "  ok    Hermes bundle ${hb} (pinned sha256)"
-                else
-                    echo "  WARN  no Hermes bundle with the pinned sha256 at ${hb}: run-agent-v.sh builds it (fetch-hermes.sh, needs internet)"
-                fi
-            fi
-            if [[ "${run}" == cv ]]; then
-                # the bundle run-agent-v.sh builds with fetch-copilot.sh (a WARN: the launcher builds it before setup)
-                cb="${COPILOT_DIR:-${SCRATCH}/copilot}/${COPILOT_VERSION:-1.0.121}/copilot-cli-${COPILOT_VERSION:-1.0.121}-linux-x64.tar.gz"
-                if [[ -s "${cb}" ]]; then
-                    echo "  ok    Copilot CLI bundle ${cb}"
-                else
-                    echo "  WARN  no Copilot CLI bundle at ${cb}: run-agent-v.sh builds it (fetch-copilot.sh, needs internet)"
-                fi
-            fi
-            if [[ "${run}" == cx ]]; then
-                # the release archive run-agent-v.sh builds with fetch-codex.sh (a WARN: the launcher builds it before setup)
-                ca_="${CODEX_DIR:-${SCRATCH}/codex}/${CODEX_VERSION:-0.174.0}/codex-x86_64-unknown-linux-musl.tar.gz"
-                cs_="$(sed -n "s/^    \[0.174.0\]=\([0-9a-f]\{64\}\)$/\1/p" "${APERTUS2_DIR}/fetch-codex.sh")"
-                if [[ -s "${ca_}" ]] && echo "${cs_}  ${ca_}" | sha256sum -c --quiet - 2>/dev/null; then
-                    echo "  ok    Codex release archive ${ca_} (pinned sha256)"
-                else
-                    echo "  WARN  no Codex release archive with the pinned sha256 at ${ca_}: run-agent-v.sh builds it (fetch-codex.sh, needs internet)"
-                fi
-            fi ;;
+            check_gym_agents "$(agent_v_agent "${run}")"; total=$((total + $?)) ;;
     esac
 done
 
@@ -178,7 +149,7 @@ if [[ " ${RUNS} " == *" b "* || " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "*
     done
 fi
 if [[ "${AV_RUNS}" == 1 ]]; then
-    # run OV (run-agent-v.sh): it prepares the tasks on first use and fetches chisel itself; files are only
+    # run OV (run-agent-v.sh): it prepares the tasks on first use; files are only
     # tested, never read
     [[ -s "${HARBOR_ROOT}/train.jsonl" ]] || {
         store="${VERIFIED_STORE:-/capstor/store/cscs/swissai/infra01/datasets/swe_and_agentic_gym_datasets/harbor_verified_tasks}"
@@ -189,7 +160,7 @@ if [[ "${AV_RUNS}" == 1 ]]; then
     echo "  note  chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools (each pod checks they are there and logs their --version)"
     # the client runs on the node (GH200: linux arm64); the pods' chisel is mounted
     f="${CHISEL_DIR}/chisel_${CHISEL_VERSION:-1.12.0}_linux_arm64"
-    [[ -x "${f}" ]] && echo "  ok    chisel client for the node ${f}" || echo "  note  ${f} missing (run-agent-v.sh fetches it)"
+    [[ -x "${f}" ]] && echo "  ok    chisel client for the node ${f}" || echo "  note  ${f} missing (the agent-image build on the agent-image-volumes branch fetches it: images/agent-bin)"
     [[ -r "${RL_REGISTRY_CRED_FILE}" && -s "${RL_REGISTRY_CRED_FILE}" ]] && echo "  ok    registry credentials file ${RL_REGISTRY_CRED_FILE} (not read)" \
         || echo "  WARN  no registry credentials file ${RL_REGISTRY_CRED_FILE} (the verified images are private)"
     # long context: the KCP inputs (common.sh kcp_setup; experiments/long-context/setup-kcp.sh) and how the launchers

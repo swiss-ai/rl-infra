@@ -92,8 +92,7 @@ CTX=65536 AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh               
 CTX=65536 RUNS=pv bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=pi bash experiments/chonk-sc/run-agent-v.sh
 
-# run HV (Hermes Agent, uploaded bundle; not run on the cluster yet, README.md "Run HV")
-HERMES_DIR=$SCRATCH/hermes bash backends/nemo-rl/apertus2/fetch-hermes.sh
+# run HV (Hermes Agent, the agent-image-volumes OCI image mounted into every sandbox; README.md "Run HV")
 CTX=65536 RUNS=hv bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=hermes bash experiments/chonk-sc/run-agent-v.sh
 

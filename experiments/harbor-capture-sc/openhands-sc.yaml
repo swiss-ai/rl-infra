@@ -5,10 +5,11 @@
 # like codex-sc.yaml.
 #
 # Gym patch 0059 (OpenHandsNemoGym, custom_agents/openhands_nemo_gym.py):
-#   - install: Breithorn mounts no OpenHands; fetch-openhands.sh builds the pinned SDK bundle
-#     (python-build-standalone 3.12.16, uv cross-install of openhands-sdk 1.66.0) into
-#     OPENHANDS_DIR on the login node and the adapter uploads it into every sandbox (the layout
-#     harbor_agent_kwargs.openhands_archive_dir expects); sandboxes need no internet.
+#   - install: the agent-image-volumes OCI image (rl-registry rl-tools/openhands, built from the
+#     SDK bundle fetch-openhands.sh used to build — now on the agent-image-volumes branch) is
+#     mounted into every sandbox at /opt/rl-tools/openhands/<version>/ (Gym patch 0049's mounted
+#     mode, the Breithorn read-only image volume); the adapter only checks the mounted python.
+#     Nothing is uploaded: no staging dir on the login node, sandboxes need no internet.
 #   - credential: the host LLM_API_KEY check is bypassed in OpenHandsNemoGym (our endpoint
 #     needs no credential; the Gym 0053 precedent).
 #   - capture: raw tool_calls preserved, malformed echoes handled (the
@@ -22,8 +23,7 @@
 #   (mapped to _UNPARSEABLE_ARGUMENTS in fingerprint.py).
 #
 # Env (run-agent-v.sh exports them when set):
-#   OPENHANDS_VERSION      default 1.66.0; another version needs a new bundle pin
-#   OPENHANDS_DIR          default $SCRATCH/openhands (run-agent-v.sh runs fetch-openhands.sh into it)
+#   OPENHANDS_VERSION      default 1.66.0; another version needs a new image in rl-tools/openhands
 #   OPENHANDS_TIMEOUT_SEC  default 1740 (run-oh.yaml): OpenHands is ended with exit 124 before
 #                          Harbor's agent timeout
 env:
@@ -37,8 +37,10 @@ env:
           harbor_model_base_url: http://127.0.0.1:8000
           harbor_agent_kwargs:
             version: ${oc.env:OPENHANDS_VERSION,1.66.0}
-            openhands_install: upload
-            openhands_archive_dir: ${oc.env:OPENHANDS_DIR,${oc.env:SCRATCH}/openhands}
+            # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's
+            # mounted mode, /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
+            openhands_install: mounted
+            openhands_install_dir: /opt/rl-tools/openhands/${oc.env:OPENHANDS_VERSION,1.66.0}
             openhands_timeout_sec: ${oc.decode:${oc.env:OPENHANDS_TIMEOUT_SEC,1740}}
             model_info:
               max_input_tokens: ${policy.max_total_sequence_length}

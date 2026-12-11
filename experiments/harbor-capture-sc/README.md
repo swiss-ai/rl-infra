@@ -76,7 +76,7 @@ The previous smoke test (4 sandboxes, ~7 min) is still one command:
 | `../../backends/nemo-rl/apertus2/patches/gym/0042-*.patch` | after job 5365870 (rl-registry outage): `create.deadline_s` for the OpenSandbox provider (default null = unchanged): no new create attempt starts once that many seconds have passed since the first one (the attempt in flight finishes; the last error is raised as when the retries run out, still class `infra`). With the server's 600 s pod-ready limit and `retries: 10` one create could hang ~6900 s and stall a step (step 3: 6554 s waiting); `envs/harbor-verified-sft.yaml` sets 1200 (at most 2 attempts) |
 | `../../backends/nemo-rl/apertus2/patches/gym/0043-*.patch` | after job 5365870: `harbor_mask_infra` (default true) masks every `infra` rollout, also without token capture; before, without capture only rollouts with no output were masked, so 45 trials whose verifier pod never started after a full episode would have trained as reward 0 |
 | `../../backends/nemo-rl/apertus2/patches/gym/0044-*.patch` | after job 5365870: a `length` reply counts as cut by the context only if prompt + completion is within max(256, 1%) tokens of `max_input_tokens` (0039 also counted every reply shorter than the output limit: 73 cuts, at least 22 with room left; the Apertus 2 endpoint reports `length` for an output without a reply frame); other `length` replies are resampled as before. Errors carry prompt/completion/limit numbers; "prompt does not fit" only when the server rejected the first prompt |
-| `../../backends/nemo-rl/apertus2/fetch-chisel.sh` | chisel 1.12.0 (amd64 + arm64, pinned sha256) into `CHISEL_DIR` |
+| the agent-image build (the `agent-image-volumes` branch, `images/agent-bin`) | chisel 1.12.0 (amd64 image + arm64 client into `CHISEL_DIR`) |
 
 ## Environment variables of `run.sh`
 
@@ -162,8 +162,9 @@ If every group is still uniform (all 1 or all 0), raise the group size, e.g.
     TUNNEL=1 bash experiments/harbor-capture-sc/run.sh
 
 Same training as step A, plus a reverse tunnel per sandbox (Gym patch 0016): after creating the
-sandbox, `NemoGymSandboxEnvironment` uploads chisel (amd64, 11 MiB), starts
-`chisel server --reverse` in the pod and `chisel client` in the Harbor Ray task on the node (through
+sandbox, `NemoGymSandboxEnvironment` starts `chisel server --reverse` in the pod from the
+image-volume mount (nothing is uploaded; `pod_install: mounted` in `tunnel-sc.yaml`) and
+`chisel client` in the Harbor Ray task on the node (through
 the OpenSandbox proxy, `provider.endpoint(8765)`), then GETs `policy_model`'s `/health` from inside
 the pod through `127.0.0.1:8000`. A failure there fails the trial in environment setup (infra
 failure, retried up to `max_infra_attempts_per_prompt`). Terminus-2 still calls the model from the

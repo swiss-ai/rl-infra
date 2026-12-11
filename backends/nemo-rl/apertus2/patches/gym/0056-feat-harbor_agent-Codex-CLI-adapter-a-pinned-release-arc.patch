@@ -1,9 +1,9 @@
 diff --git a/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
 new file mode 100644
-index 000000000..d07ed04d7
+index 000000000..111111111
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/codex_nemo_gym.py
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,309 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -36,9 +36,9 @@ index 000000000..d07ed04d7
 +(`codex-x86_64-unknown-linux-musl.tar.gz`, static musl Rust binary). Another version may name them
 +differently, so `version` defaults to that release.
 +
-+`codex_install: upload` (the default) uploads the release archive from `codex_archive_dir` (fetched
-+once per run on the cluster) into each sandbox, extracts `/usr/local/bin/codex`, and removes the
-+archive on exit so sandboxes need no internet, no Node/npm, and no pre-built registry layer.
++`codex_install: mounted` (the default) runs the binary the sandbox platform already mounts
++read-only into every sandbox (an image volume at /opt/rl-tools/codex/<version>/codex); nothing
++is uploaded and the sandbox needs no internet and no Node/npm.
 +"""
 +
 +import copy
@@ -79,14 +79,12 @@ index 000000000..d07ed04d7
 +        "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1"
 +    ),
 +}
-+# upload: the adapter uploads the release archive from codex_archive_dir (fetched once per run on
-+# the cluster), so the pod needs no internet and no registry layer; binary: the pod downloads it;
-+# npm: Harbor's default nvm+npm install; mounted: the sandbox already has the binary at codex_bin.
-+INSTALL_METHODS = ("upload", "binary", "npm", "mounted")
++# mounted: the sandbox already has the binary at codex_bin (an image volume); nothing is uploaded.
++# binary: the pod downloads the release archive itself (needs internet and python3, curl or wget).
++# npm: Harbor's default nvm+npm install.
++INSTALL_METHODS = ("binary", "npm", "mounted")
 +BINARY_INSTALL_TEMPLATE = Path(__file__).parent / "codex_pod" / "install-codex-binary.sh.j2"
 +BINARY_INSTALL_DIR = "/usr/local/bin"
-+# where codex_install: upload puts the release archive in the pod (the install script removes it)
-+POD_ARCHIVE = "/installed-agent/codex.tar.gz"
 +NVM_PREFIX = "[ -f ~/.nvm/nvm.sh ] && . ~/.nvm/nvm.sh; "
 +
 +# Keep CODEX_HOME outside /tmp (Codex refuses to create helper PATH aliases under /tmp) and inside
@@ -158,11 +156,10 @@ index 000000000..d07ed04d7
 +        model_info: dict[str, Any] | None = None,
 +        codex_config: dict[str, Any] | None = None,
 +        codex_timeout_sec: int | None = None,
-+        codex_install: str = "upload",
++        codex_install: str = "mounted",
 +        codex_sha256: str | None = None,
 +        codex_asset: str = DEFAULT_ASSET,
 +        codex_archive_member: str = DEFAULT_ARCHIVE_MEMBER,
-+        codex_archive_dir: str | None = None,
 +        codex_workdir: str | None = None,
 +        codex_bin: str | None = None,
 +        **kwargs: Any,
@@ -200,13 +197,6 @@ index 000000000..d07ed04d7
 +        self._workdir = codex_workdir
 +        self._codex_bin = str(codex_bin) if codex_install == "mounted" else "codex"
 +        self._sha256 = codex_sha256 or KNOWN_ARCHIVE_SHA256.get((self._version, codex_asset))
-+        self._archive: Path | None = None
-+        if codex_install == "upload":
-+            if not codex_archive_dir:
-+                raise ValueError("codex_install 'upload' needs codex_archive_dir (with <version>/<asset>)")
-+            if not self._sha256:
-+                raise ValueError(f"codex_install 'upload' of Codex {self._version} needs codex_sha256")
-+            self._archive = verified_archive(Path(codex_archive_dir) / self._version / codex_asset, self._sha256)
 +
 +    @staticmethod
 +    def name() -> str:
@@ -222,7 +212,6 @@ index 000000000..d07ed04d7
 +            "sha256": shlex.quote(self._sha256 or ""),
 +            "install_dir": shlex.quote(BINARY_INSTALL_DIR),
 +            "archive_member": shlex.quote(self._archive_member),
-+            "archive": shlex.quote(POD_ARCHIVE if self._archive is not None else ""),
 +        }
 +
 +    async def install(self, environment: BaseEnvironment) -> None:
@@ -232,8 +221,6 @@ index 000000000..d07ed04d7
 +        if self._install_method == "mounted":
 +            await check_mounted_binary(self, environment, "codex", self._codex_bin)
 +            return
-+        if self._archive is not None:
-+            await environment.upload_file(source_path=self._archive, target_path=POD_ARCHIVE)
 +        # as root: it writes to BINARY_INSTALL_DIR
 +        await install_from_template(self, environment, BINARY_INSTALL_TEMPLATE, self.install_variables())
 +
@@ -466,10 +453,10 @@ index 000000000..bfe171eff
 \ No newline at end of file
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_codex_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_codex_nemo_gym.py
 new file mode 100644
-index 000000000..c57679f06
+index 000000000..111111111
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_codex_nemo_gym.py
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,100 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +import hashlib
@@ -506,66 +493,10 @@ index 000000000..c57679f06
 +    return archive_dir, hashlib.sha256(content).hexdigest()
 +
 +
-+def _make_agent(tmp_path: Path, **overrides) -> CodexNemoGym:
-+    archive_dir, sha = _make_archive(tmp_path)
-+    kwargs = {
-+        "logs_dir": tmp_path / "logs",
-+        "model_name": "apertus2-test",
-+        "api_base": "http://127.0.0.1:8000/ng-rollout/r0/v1",
-+        "codex_install": "upload",
-+        "codex_archive_dir": str(archive_dir),
-+        "codex_sha256": sha,
-+    }
-+    kwargs.update(overrides)
-+    return CodexNemoGym(**kwargs)
 +
 +
-+def test_preflight_accepts_custom_and_shared_kwargs(tmp_path: Path):
-+    archive_dir, sha = _make_archive(tmp_path)
-+    CodexNemoGym.preflight(
-+        kwargs={
-+            "api_base": "http://127.0.0.1:8000/v1",
-+            "api_key": "EMPTY",
-+            "codex_install": "upload",
-+            "codex_archive_dir": str(archive_dir),
-+            "codex_sha256": sha,
-+            "codex_timeout_sec": 1740,
-+            "codex_config": {"web_search": "disabled"},
-+            "model_info": {"max_input_tokens": 16384},
-+            "version": DEFAULT_VERSION,
-+        }
-+    )
 +
 +
-+def test_upload_requires_archive_and_valid_checksum(tmp_path: Path):
-+    with pytest.raises(ValueError, match="codex_archive_dir"):
-+        CodexNemoGym(
-+            logs_dir=tmp_path / "logs",
-+            model_name="m",
-+            api_base="http://127.0.0.1:8000/v1",
-+            codex_install="upload",
-+        )
-+
-+    archive_dir, _ = _make_archive(tmp_path)
-+    with pytest.raises(ValueError, match="sha256"):
-+        CodexNemoGym(
-+            logs_dir=tmp_path / "logs",
-+            model_name="m",
-+            api_base="http://127.0.0.1:8000/v1",
-+            codex_install="upload",
-+            codex_archive_dir=str(archive_dir),
-+            codex_sha256="0" * 64,
-+        )
-+
-+    with pytest.raises(FileNotFoundError):
-+        CodexNemoGym(
-+            logs_dir=tmp_path / "logs",
-+            model_name="m",
-+            api_base="http://127.0.0.1:8000/v1",
-+            codex_install="upload",
-+            codex_archive_dir=str(tmp_path / "missing"),
-+            codex_sha256=KNOWN_ARCHIVE_SHA256[(DEFAULT_VERSION, DEFAULT_ASSET)],
-+        )
 +
 +
 +def test_codex_config_toml_and_overlay(tmp_path: Path):
@@ -616,28 +547,8 @@ index 000000000..c57679f06
 +    assert "mkdir -p /workspace && cd /workspace;" in cmd
 +
 +
-+def test_install_template_renders_valid_script(tmp_path: Path):
-+    agent = _make_agent(tmp_path)
-+    vars_ = agent.install_variables()
-+    rendered = Template(BINARY_INSTALL_TEMPLATE.read_text()).render(**vars_)
-+    assert f"archive_member={DEFAULT_ARCHIVE_MEMBER}" in rendered
-+    assert f"uploaded={POD_ARCHIVE}" in rendered
-+    assert "codex-cli $version" in rendered
-+    assert "rm -f \"$uploaded\"" in rendered
 +
 +
-+@pytest.mark.asyncio
-+async def test_install_upload_uploads_archive_and_runs_template(tmp_path: Path, monkeypatch):
-+    agent = _make_agent(tmp_path)
-+    env = SimpleNamespace(upload_file=AsyncMock())
-+    install_mock = AsyncMock()
-+    monkeypatch.setattr(
-+        "responses_api_agents.harbor_agent.custom_agents.codex_nemo_gym.install_from_template",
-+        install_mock,
-+    )
-+    await agent.install(env)
-+    env.upload_file.assert_awaited_once_with(source_path=agent._archive, target_path=POD_ARCHIVE)
-+    install_mock.assert_awaited_once()
 +
 +
 +def test_deep_merge_and_populate_context_noop(tmp_path: Path):

@@ -5,11 +5,11 @@
 # (Gym patches 0016+0017), like copilot-sc.yaml.
 #
 # Gym patch 0056 (CodexNemoGym, custom_agents/codex_nemo_gym.py):
-#   - install: Breithorn mounts no Codex CLI; fetch-codex.sh downloads the pinned release
-#     archive (codex-x86_64-unknown-linux-musl.tar.gz, sha256
-#     f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1) into CODEX_DIR on
-#     the login node and the adapter uploads it into every sandbox (the layout
-#     harbor_agent_kwargs.codex_archive_dir expects); sandboxes need no internet.
+#   - install: the agent-image-volumes OCI image (rl-registry rl-tools/codex, built from the
+#     release asset fetch-codex.sh used to fetch — now on the agent-image-volumes branch) is
+#     mounted into every sandbox at /opt/rl-tools/codex/<version>/ (Gym patch 0049's mounted
+#     mode, the Breithorn read-only image volume); the adapter only checks the binary.
+#     Nothing is uploaded: the sandbox needs no internet, no staging dir on the login node.
 #   - BYOK: the nemogym provider's base_url at the tunnelled policy_model (api_base that
 #     harbor_agent passes), wire_api "responses", OPENAI_API_KEY "EMPTY" (our endpoint needs
 #     no credential), replace_developer_role_with_system true (Codex sends role "developer"),
@@ -26,8 +26,7 @@
 #   them before the converter.
 #
 # Env (run-agent-v.sh exports them when set):
-#   CODEX_VERSION      default 0.174.0; another version needs a new archive pin
-#   CODEX_DIR          default $SCRATCH/codex (run-agent-v.sh runs fetch-codex.sh into it)
+#   CODEX_VERSION      default 0.174.0; another version needs a new image in rl-tools/codex
 #   CODEX_TIMEOUT_SEC  default 1740 (run-cx.yaml): the Codex CLI is ended with exit 124
 #                      before Harbor's agent timeout
 env:
@@ -41,8 +40,10 @@ env:
           harbor_model_base_url: http://127.0.0.1:8000
           harbor_agent_kwargs:
             version: ${oc.env:CODEX_VERSION,0.174.0}
-            codex_install: upload
-            codex_archive_dir: ${oc.env:CODEX_DIR,${oc.env:SCRATCH}/codex}
+            # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's
+            # mounted mode, /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
+            codex_install: mounted
+            codex_bin: /opt/rl-tools/codex/${oc.env:CODEX_VERSION,0.174.0}/codex
             # oc.decode: oc.env returns strings
             codex_timeout_sec: ${oc.decode:${oc.env:CODEX_TIMEOUT_SEC,1740}}
             model_info:

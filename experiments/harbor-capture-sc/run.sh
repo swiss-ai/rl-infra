@@ -73,7 +73,10 @@ if [[ "${TUNNEL:-0}" == 1 ]]; then
         exit 1
     }
     export CHISEL_VERSION="${CHISEL_VERSION:-1.12.0}" CHISEL_DIR="${CHISEL_DIR:-${SCRATCH}/chisel}"
-    bash "${APERTUS2_DIR}/fetch-chisel.sh"
+    # the client (arm64, for the node) is staged into CHISEL_DIR by the agent-image build on the
+    # agent-image-volumes branch (images/agent-bin); nothing is fetched or uploaded here any more
+    [[ -x "${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64" ]] \
+        || echo "note: no chisel client in ${CHISEL_DIR}; the agent-image build stages it (images/agent-bin, the agent-image-volumes branch)"
     export OVERLAY="${OVERLAY:+${OVERLAY} }${HERE}/tunnel-sc.yaml"
 fi
 

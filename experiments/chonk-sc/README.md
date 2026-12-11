@@ -19,7 +19,7 @@ i.e. vLLM DP4 per node through NVIDIA-NeMo/RL#2517) trained through
 | `run-v.sh`, `run-v-24k.sh` | run V: Terminus-2 on Kostas' verified tasks, Gym entrypoint (not SC), 24k on 20 nodes; `CTX=65536`: long context |
 | `run-agent-v.sh`, `run-agent-v.yaml`, `run-ov.yaml` | run OV: OpenCode in the pod on run V's verified tasks, SC + token capture, 24k on 20 nodes; `CTX=65536`: long context |
 | `run-pv.yaml` | run PV (`run-agent-v.sh AGENT=pi`): the pi coding agent instead of OpenCode; not run on the cluster yet |
-| `run-hv.yaml` | run HV (`run-agent-v.sh AGENT=hermes`): Hermes Agent instead of OpenCode, uploaded bundle; not run on the cluster yet |
+| `run-hv.yaml` | run HV (`run-agent-v.sh AGENT=hermes`): Hermes Agent instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox |
 | `common.sh` | config composition, the long-context profile of runs V and OV, and the clone / Gym checks, shared by the scripts |
 
 Runs A and B: 3 steps, `async_rl` sampler `in_order` with lookahead 0 (synchronous), one chunk per
@@ -324,11 +324,10 @@ What to look at in the smoke: `agent/setup/` (install), `agent/command-0/` (retu
 
 Run OV with [Hermes Agent](https://github.com/NousResearch/hermes-agent) (v0.23.6, MIT) instead of OpenCode: same
 tasks, layout, tunnel, token capture and long-context profile; config `../harbor-capture-sc/hermes-sc.yaml` and
-`run-hv.yaml`. Gym patch 0053 (`HermesNemoGym`). Breithorn mounts no Hermes and Hermes has no self-contained release,
-so `run-agent-v.sh` first runs `backends/nemo-rl/apertus2/fetch-hermes.sh` on the login node: it builds a bundle
-(python-build-standalone CPython 3.14, Hermes's locked dependencies, the source tree, ripgrep; 112 MB, reproducible,
-pinned sha256; a few minutes once, then idempotent) into `HERMES_DIR` (`$SCRATCH/hermes`), and the adapter uploads it
-into every sandbox (~420 MB unpacked; images need `tar` and glibc >= 2.28). Hermes runs with compression, titles,
+`run-hv.yaml`. Gym patch 0053 (`HermesNemoGym`). The agent-image-volumes OCI image (rl-registry `rl-tools/hermes`,
+built from the bundle `fetch-hermes.sh` used to build — now on the agent-image-volumes branch) is mounted into
+every sandbox at `/opt/rl-tools/hermes/<version>/`; nothing is uploaded and no login-node bundle is built.
+Hermes runs with compression, titles,
 memory, retries, auto-recovery and the turn watchdog off, every timeout at a day, no `reasoning_effort`, toolsets
 `terminal`, `file`, `todo`; `max_turns` becomes `--max-turns max_turns - 1` (Hermes makes one summary call at its
 limit). Without a switch: Hermes re-sends a prompt after an empty `length` reply (3 times) or a reply cut inside a tool
@@ -338,7 +337,6 @@ ended at `HERMES_TIMEOUT_SEC` (1740 s; at long context `AGENT_CAP - 60`). **Unte
 against a scripted server (`research/reports/2026-12-02-hermes-integration.md` in the workspace); a smoke run first.
 
 ```bash
-HERMES_DIR=$SCRATCH/hermes bash backends/nemo-rl/apertus2/fetch-hermes.sh   # optional: the launcher runs it too
 CTX=65536 RUNS=hv bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=hermes DRY_RUN=1 bash experiments/chonk-sc/run-agent-v.sh
 SMOKE=1 CTX=65536 AGENT=hermes bash experiments/chonk-sc/run-agent-v.sh      # 1 step, 4 x 8
