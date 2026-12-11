@@ -1,0 +1,732 @@
+From ded95c8c92969cc4ab815cc862280e55b1cdf2a0 Mon Sep 17 00:00:00 2001
+From: Elia Palme <elia.palme@cscs.ch>
+Date: Fri, 11 Dec 2026 14:04:47 +0100
+Subject: [PATCH 74/74] Single controller: grpo.skip_zero_advantage_groups
+
+The single-controller path ignored grpo.skip_zero_advantage_groups. Now, per streamed chunk, the
+rows of prompt groups whose rewards are all equal (zero GRPO advantage) skip the logprob and
+training passes. They keep their generation logprobs as prev_logprobs, so the advantage stage
+and its reward metrics still see every row.
+
+The legacy path scales the trained rows' advantages by the kept share of the step's loss tokens.
+A streamed step does not know that share until its last chunk, so here finish_train_step takes
+the skipped rows' (sequences, loss tokens) and adds them to the gradient's normalizer after the
+data-parallel all-reduce: the update equals the one with those rows in the step. Metrics stay
+over the trained rows. Streamed chunks need no batch-size multiple, so no padding rows are
+trained; a step whose first chunks have no signal keeps one shortest group so it still opens.
+
+setup_single_controller refuses the key where equal-reward groups still have a gradient: PPO,
+an estimator other than grpo, message-level advantage penalties, a KL penalty, a
+positive-example NLL term or on-policy distillation.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ nemo_rl/algorithms/grpo.py                    |   3 +-
+ nemo_rl/algorithms/single_controller.py       | 168 +++++++++++++++++-
+ .../single_controller_utils/setup.py          |  34 ++++
+ nemo_rl/data_plane/worker_mixin.py            |  11 +-
+ nemo_rl/models/policy/tq_policy.py            |  14 +-
+ .../policy/workers/megatron_policy_worker.py  |  31 +++-
+ .../models/policy/test_split_api_wrappers.py  |  21 ++-
+ tests/unit/single_controller/test_setup.py    |  14 ++
+ .../test_skip_zero_advantage_groups.py        | 142 +++++++++++++++
+ 9 files changed, 416 insertions(+), 22 deletions(-)
+ create mode 100644 tests/unit/single_controller/test_skip_zero_advantage_groups.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index fadc119e1..94118dcff 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -364,7 +364,8 @@ class GRPOConfig(BaseModel, extra="allow"):
+     # Async GRPO only: leave prompt groups whose rewards are all equal (zero
+     # advantage, so zero gradient) out of the logprob and training passes. The
+     # advantages of the trained rows are scaled so each optimizer step equals the
+-    # one with those rows in the batch.
++    # one with those rows in the batch. The single controller does the same; its
++    # step adds the skipped rows' loss tokens to the gradient's normalizer instead.
+     skip_zero_advantage_groups: bool = False
+     # whether to enable dynamic sampling, i.e.
+     # whether to discard prompts whose rewards have zero standard deviation
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index 64f3d4fb3..7e0765f30 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -54,7 +54,7 @@ import time
+ import uuid
+ import warnings
+ from collections import deque
+-from collections.abc import Iterator
++from collections.abc import Iterator, Sequence
+ from dataclasses import dataclass
+ from functools import partial
+ from pathlib import Path
+@@ -266,6 +266,41 @@ def _pooled_opd_metrics(
+     }
+ 
+ 
++def _rows_to_train(
++    prompt_ids: torch.Tensor,
++    rewards: torch.Tensor,
++    sequence_lengths: Optional[Sequence[int]] = None,
++    keep_one_group: bool = False,
++) -> list[int]:
++    """Rows of the prompt groups whose rewards differ (grpo.skip_zero_advantage_groups).
++
++    A group whose rewards are all equal has zero GRPO advantage, so its rows add
++    nothing to the policy gradient. Groups are the rows with equal ``prompt_ids``, the
++    keys the advantage estimator groups by. With ``keep_one_group`` and no such group,
++    the shortest group (by ``sequence_lengths``) is kept so the step still opens.
++    """
++    keys = prompt_ids if prompt_ids.dim() > 1 else prompt_ids.unsqueeze(-1)
++    _, group = torch.unique(keys, dim=0, return_inverse=True)
++    num_groups = int(group.max().item()) + 1 if group.numel() else 0
++    r = rewards.float().flatten()
++    group_min = torch.full((num_groups,), float("inf")).scatter_reduce(
++        0, group, r, reduce="amin"
++    )
++    group_max = torch.full((num_groups,), float("-inf")).scatter_reduce(
++        0, group, r, reduce="amax"
++    )
++    has_signal = group_max[group] > group_min[group]
++    if not bool(has_signal.any()) and keep_one_group and num_groups:
++        lengths = (
++            torch.tensor([float(n) for n in sequence_lengths])
++            if sequence_lengths is not None
++            else torch.ones(group.numel())
++        )
++        group_tokens = torch.zeros(num_groups).scatter_add(0, group, lengths)
++        has_signal = group == int(torch.argmin(group_tokens).item())
++    return torch.nonzero(has_signal).flatten().tolist()
++
++
+ def _train_fields_for_step(
+     *,
+     policy_logprobs_required: bool,
+@@ -299,6 +334,9 @@ class SingleControllerActor:
+     All other actors are passive — they expose methods and wait to be called.
+     """
+ 
++    # grpo.skip_zero_advantage_groups; __init__ sets it from the config.
++    _skip_zero_advantage_groups: bool = False
++
+     # True from the moment a failed refit pulls every shard out of service until the
+     # retry puts them back; the exhaustion check stands down for that window. See
+     # _recovery_window.
+@@ -349,6 +387,13 @@ class SingleControllerActor:
+             and not self._algo_cfg.skip_reference_policy_logprobs_calculation
+         )
+         self._teacher_logprobs_required = opd_module.is_opd_enabled(master_config)
++        # setup_single_controller refuses it where equal-reward groups still train.
++        self._skip_zero_advantage_groups = bool(
++            getattr(self._algo_cfg, "skip_zero_advantage_groups", False)
++        )
++        # (sequences, loss tokens) of the open step's rows left out of training.
++        self._untrained_valid_counts = [0.0, 0.0]
++        self._untrained_rows = 0
+         self._train_fields = _train_fields_for_step(
+             policy_logprobs_required=self._policy_logprobs_required,
+             reference_logprobs_required=self._reference_logprobs_required,
+@@ -2609,6 +2654,8 @@ class SingleControllerActor:
+             evicted_stale_prompt_groups = 0
+             min_sample_version = None
+             step_open = False
++            self._untrained_valid_counts = [0.0, 0.0]
++            self._untrained_rows = 0
+             chunks_dispatched = 0
+             calibration_batches: list[BatchedDataDict[Any]] = []
+             selected_rollout_metrics: list[dict[str, Any]] = []
+@@ -2769,6 +2816,18 @@ class SingleControllerActor:
+                         await asyncio.to_thread(self._gen.finish_generation)
+ 
+                     # ---- 2. Prepare the batch ----
++                    # grpo.skip_zero_advantage_groups: rows of prompt groups whose
++                    # rewards are all equal skip the logprob and training passes.
++                    trained_rows: Optional[list[int]] = None
++                    if self._skip_zero_advantage_groups:
++                        trained_rows = await self._rows_to_train(
++                            train_meta, keep_one_group=not step_open
++                        )
++                    lp_meta = (
++                        train_meta
++                        if trained_rows is None
++                        else train_meta.subset(trained_rows)
++                    )
+                     # Compute prev_logprobs / ref_logprobs
+                     if (
+                         self._policy_logprobs_required
+@@ -2786,15 +2845,23 @@ class SingleControllerActor:
+                                 keep_train_buffers=step_open,
+                             )
+                         with self._timer.time("policy_and_reference_logprobs"):
+-                            if self._policy_logprobs_required:
++                            if self._policy_logprobs_required and lp_meta.size:
+                                 await asyncio.to_thread(
+-                                    self._trainer.get_logprobs_from_meta, train_meta
++                                    self._trainer.get_logprobs_from_meta, lp_meta
+                                 )
+                             if self._reference_logprobs_required:
+                                 await asyncio.to_thread(
+                                     self._trainer.get_reference_policy_logprobs_from_meta,
+                                     train_meta,
+                                 )
++                            if (
++                                self._policy_logprobs_required
++                                and trained_rows is not None
++                                and len(trained_rows) < train_meta.size
++                            ):
++                                await self._keep_generation_logprobs(
++                                    train_meta, trained_rows
++                                )
+                     elif self._is_ppo:
+                         # prepare_for_lp_inference is skipped here, and it is the only
+                         # other call that parks the policy optimizer before the critic.
+@@ -2812,7 +2879,9 @@ class SingleControllerActor:
+                         (
+                             train_meta,
+                             has_valid_training_tokens,
+-                        ) = await self._advantage_stage(train_meta)
++                        ) = await self._advantage_stage(
++                            train_meta, trained_rows=trained_rows
++                        )
+ 
+                     # A PPO step is this one chunk, so a chunk with nothing left
+                     # after filtering is a step that trains neither model.
+@@ -2874,7 +2943,11 @@ class SingleControllerActor:
+                                         step_open = True
+                                     await asyncio.to_thread(
+                                         self._trainer.train_microbatches_from_meta,
+-                                        train_meta,
++                                        (
++                                            train_meta
++                                            if trained_rows is None
++                                            else train_meta.subset(trained_rows)
++                                        ),
+                                         train_fields=self._train_fields,
+                                     )
+                                     # A PPO step is one chunk: nothing to
+@@ -2963,9 +3036,14 @@ class SingleControllerActor:
+                             "to avoid an optimizer step with an empty batch."
+                         )
+ 
++                    finish_kwargs = (
++                        {"untrained_valid_counts": tuple(self._untrained_valid_counts)}
++                        if self._skip_zero_advantage_groups
++                        else {}
++                    )
+                     with self._timer.time("policy_training"):
+                         policy_result = await asyncio.to_thread(
+-                            self._trainer.finish_train_step
++                            self._trainer.finish_train_step, **finish_kwargs
+                         )
+                     self._optimizer_commit_in_progress = True
+ 
+@@ -2973,6 +3051,13 @@ class SingleControllerActor:
+                 step_metrics = {}
+                 if policy_result is not None:
+                     step_metrics.update(aggregate_step_metrics(policy_result))
++                if self._skip_zero_advantage_groups:
++                    step_metrics["zero_advantage_rows_skipped"] = self._untrained_rows
++                    untrained_toks = self._untrained_valid_counts[1]
++                    trained_toks = float(step_metrics.get("global_valid_toks", 0.0))
++                    step_metrics["zero_advantage_loss_token_share"] = (
++                        untrained_toks / max(untrained_toks + trained_toks, 1.0)
++                    )
+                 if value_result is not None:
+                     step_metrics.update(_compute_critic_metrics(value_result))
+                 async with self._data_plane_checkpoint_barrier.mutation(
+@@ -4975,9 +5060,67 @@ class SingleControllerActor:
+         assert result is not None
+         return result
+ 
+-    async def _advantage_stage(self, meta: KVBatchMeta) -> tuple[KVBatchMeta, bool]:
++    async def _rows_to_train(
++        self, meta: KVBatchMeta, *, keep_one_group: bool
++    ) -> list[int]:
++        """Rows of ``meta`` to put through the logprob and training passes."""
++        adv_cfg = self._advantage_cfg
++        data = await call_data_plane(
++            self._dp_client,
++            "get_samples",
++            sample_ids=meta.sample_ids,
++            partition_id=meta.partition_id,
++            select_fields=[adv_cfg.prompt_ids_field, adv_cfg.reward_field],
++        )
++        return _rows_to_train(
++            tensor_field(data, adv_cfg.prompt_ids_field),
++            squeeze_trailing_unit_dim(tensor_field(data, adv_cfg.reward_field)),
++            meta.sequence_lengths,
++            keep_one_group=keep_one_group,
++        )
++
++    async def _keep_generation_logprobs(
++        self, meta: KVBatchMeta, trained_rows: Sequence[int]
++    ) -> None:
++        """Give rows left out of the logprob pass their generation logprobs.
++
++        The advantage stage reads policy logprobs for every row of the chunk; these rows
++        are not trained, so the logprobs they were generated with stand in, as on the
++        legacy path.
++        """
++        adv_cfg = self._advantage_cfg
++        trained = set(trained_rows)
++        untrained_meta = meta.subset(
++            [row for row in range(meta.size) if row not in trained]
++        )
++        data = await call_data_plane(
++            self._dp_client,
++            "get_samples",
++            sample_ids=untrained_meta.sample_ids,
++            partition_id=untrained_meta.partition_id,
++            select_fields=[adv_cfg.generation_logprobs_field],
++        )
++        generation_logprobs = tensor_field(data, adv_cfg.generation_logprobs_field)
++        async with self._data_plane_checkpoint_barrier.mutation("advantage_writeback"):
++            await self._call_dp(
++                "put_samples",
++                sample_ids=untrained_meta.sample_ids,
++                partition_id=untrained_meta.partition_id,
++                fields=fields_for_put(
++                    untrained_meta,
++                    {adv_cfg.policy_logprobs_field: generation_logprobs},
++                ),
++            )
++
++    async def _advantage_stage(
++        self, meta: KVBatchMeta, trained_rows: Optional[Sequence[int]] = None
++    ) -> tuple[KVBatchMeta, bool]:
+         """Fetch advantage inputs, compute advantages, and write them back.
+ 
++        With ``trained_rows`` (grpo.skip_zero_advantage_groups) only those rows will be
++        trained: the others' sequences and loss tokens are added to the step's
++        ``_untrained_valid_counts``, and the returned flag looks at the trained rows.
++
+         SC owns the prompt-group-scoped advantage stage because the selected
+         ``KVBatchMeta`` still contains complete prompt groups before trainer
+         DP sharding. Tensor payloads still move through DataPlane: SC fetches
+@@ -5100,6 +5243,15 @@ class SingleControllerActor:
+         # Training predicts token t from position t - 1, so token_mask[:, 1:]
+         # is the exact mask used when global_valid_toks and the loss are built.
+         has_valid_training_tokens = bool(mask[:, 1:].bool().any().item())
++        if trained_rows is not None:
++            untrained = torch.ones(mask.shape[0], dtype=torch.bool)
++            untrained[list(trained_rows)] = False
++            self._untrained_rows += int(untrained.sum().item())
++            self._untrained_valid_counts[0] += float(
++                final_sample_mask[untrained].sum().item()
++            )
++            self._untrained_valid_counts[1] += float(mask[untrained, 1:].sum().item())
++            trained_has_tokens = bool(mask[~untrained, 1:].bool().any().item())
+         # Value-model estimators (GAE) hand back the regression target alongside
+         # the advantages; the group-relative ones return a bare tensor.
+         returns: Optional[torch.Tensor] = None
+@@ -5185,7 +5337,7 @@ class SingleControllerActor:
+             )
+         return (
+             meta.with_fields(new_fields),
+-            has_valid_training_tokens,
++            has_valid_training_tokens if trained_rows is None else trained_has_tokens,
+         )
+ 
+     # ── utility helpers ────────────────────────────────────────────────────
+diff --git a/nemo_rl/algorithms/single_controller_utils/setup.py b/nemo_rl/algorithms/single_controller_utils/setup.py
+index b772e3401..bdbc384d5 100644
+--- a/nemo_rl/algorithms/single_controller_utils/setup.py
++++ b/nemo_rl/algorithms/single_controller_utils/setup.py
+@@ -795,6 +795,38 @@ def _generation_max_seq_len(generation_config) -> int:
+     raise ValueError(f"Unknown generation backend: {backend!r}")
+ 
+ 
++def _check_skip_zero_advantage_groups(master_config: MasterConfig) -> None:
++    """Refuse grpo.skip_zero_advantage_groups where an equal-reward group still trains.
++
++    Skipping is exact only when such a group's loss gradient is zero: group-relative
++    GRPO advantages and a loss made of advantage terms alone.
++    """
++    reasons = []
++    if is_ppo_run(master_config):
++        reasons.append("PPO trains a value model on every row")
++    else:
++        estimator = master_config.grpo.adv_estimator.name
++        if estimator != "grpo":
++            reasons.append(f"grpo.adv_estimator.name is {estimator!r}, not 'grpo'")
++        if (
++            master_config.grpo.invalid_tool_call_advantage is not None
++            or master_config.grpo.malformed_thinking_advantage is not None
++        ):
++            reasons.append("message-level advantage penalties are set")
++    loss_cfg = master_config.loss_fn
++    if loss_cfg.reference_policy_kl_penalty > 0:
++        reasons.append("loss_fn.reference_policy_kl_penalty > 0")
++    if loss_cfg.positive_example_nll_weight > 0:
++        reasons.append("loss_fn.positive_example_nll_weight > 0")
++    if opd_module.is_opd_enabled(master_config):
++        reasons.append("on-policy distillation is enabled")
++    if reasons:
++        raise ValueError(
++            "grpo.skip_zero_advantage_groups needs prompt groups with equal rewards "
++            "to have zero gradient, but " + "; ".join(reasons)
++        )
++
++
+ def _check_dataloader_shares(
+     data_config: Mapping[str, Any],
+     num_prompts_per_step: int,
+@@ -1206,6 +1238,8 @@ def setup_single_controller(
+ 
+     if data_config["use_multiple_dataloader"]:
+         _check_dataloader_shares(data_config, algo_cfg.num_prompts_per_step)
++    if getattr(algo_cfg, "skip_zero_advantage_groups", False):
++        _check_skip_zero_advantage_groups(master_config)
+     if opd_module.is_opd_enabled(master_config) and processor is not None:
+         raise NotImplementedError(
+             "SingleController MOPD currently supports text-only teacher inputs. "
+diff --git a/nemo_rl/data_plane/worker_mixin.py b/nemo_rl/data_plane/worker_mixin.py
+index 85a22159a..56cc4cd80 100644
+--- a/nemo_rl/data_plane/worker_mixin.py
++++ b/nemo_rl/data_plane/worker_mixin.py
+@@ -1149,7 +1149,9 @@ class TQWorkerMixin:
+         )
+ 
+     @wrap_with_nvtx_name("policy_worker/finish_train_step_presharded")
+-    def finish_train_step_presharded(self) -> dict[str, Any]:
++    def finish_train_step_presharded(
++        self, untrained_valid_counts: Optional[tuple[float, float]] = None
++    ) -> dict[str, Any]:
+         """Close a logical train step. No fetch — pure lifecycle.
+ 
+         Backend all-reduces accumulated ``local_valid_seqs/toks``,
+@@ -1171,7 +1173,12 @@ class TQWorkerMixin:
+         they report a per-step rate instead of accumulating silently for
+         the worker's lifetime.
+         """
+-        result = self.finish_train_step()  # type: ignore[attr-defined]
++        if untrained_valid_counts is None:
++            result = self.finish_train_step()  # type: ignore[attr-defined]
++        else:
++            result = self.finish_train_step(  # type: ignore[attr-defined]
++                untrained_valid_counts=untrained_valid_counts
++            )
+         result["is_replica_leader"] = bool(self._is_replica_leader())
+         result["route_fallback_counts"] = dict(self._route_fallback_counts)
+         self._route_fallback_counts = Counter()
+diff --git a/nemo_rl/models/policy/tq_policy.py b/nemo_rl/models/policy/tq_policy.py
+index 0f44fc8e5..665876694 100644
+--- a/nemo_rl/models/policy/tq_policy.py
++++ b/nemo_rl/models/policy/tq_policy.py
+@@ -778,15 +778,23 @@ class TQPolicy(TQDriverMixin, Policy):
+         # accumulate in their open-step state until finish_train_step).
+         self.worker_group.get_all_worker_results(futures)
+ 
+-    def finish_train_step(self) -> dict[str, Any]:
++    def finish_train_step(
++        self, untrained_valid_counts: Optional[tuple[float, float]] = None
++    ) -> dict[str, Any]:
+         """Close an open train step: all_reduce, rescale, optimizer.step.
+ 
+         Aggregates per-rank step results into the same shape as
+         :meth:`train_from_meta` so callers don't have to special-case
+-        the split path.
++        the split path. ``untrained_valid_counts`` (sequences, loss tokens) adds rows
++        the step left out of training to its normalizer.
+         """
++        kwargs = (
++            {}
++            if untrained_valid_counts is None
++            else {"untrained_valid_counts": untrained_valid_counts}
++        )
+         futures = self.worker_group.run_all_workers_single_data(
+-            "finish_train_step_presharded",
++            "finish_train_step_presharded", **kwargs
+         )
+         results = ray.get(futures)
+         # Filter to DP-replica leaders only. ``run_all_workers_single_data``
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 6170a4994..fdee99d13 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -1922,10 +1922,18 @@ class MegatronPolicyWorkerImpl(
+                 state["mb_losses"].append(m["loss"])
+ 
+     @wrap_with_nvtx_name("megatron_policy_worker/finish_train_step")
+-    def finish_train_step(self) -> dict[str, Any]:
++    def finish_train_step(
++        self, untrained_valid_counts: Optional[tuple[float, float]] = None
++    ) -> dict[str, Any]:
++        """Close the open step; see ``_finish_train_step_body``.
++
++        ``untrained_valid_counts`` is (sequences, loss tokens) of rows the step left out
++        of training (grpo.skip_zero_advantage_groups): they join the step's normalizer
++        as if they had been trained with zero gradient.
++        """
+         state = self._assert_step_open()
+         try:
+-            return self._finish_train_step_body(state)
++            return self._finish_train_step_body(state, untrained_valid_counts)
+         except Exception:
+             # Mid-finish failure: state machine is in a partial state and the
+             # mcore hooks may still be nulled (or restored, depending on how far
+@@ -1946,7 +1954,11 @@ class MegatronPolicyWorkerImpl(
+                 )
+             raise
+ 
+-    def _finish_train_step_body(self, state: dict[str, Any]) -> dict[str, Any]:
++    def _finish_train_step_body(
++        self,
++        state: dict[str, Any],
++        untrained_valid_counts: Optional[tuple[float, float]] = None,
++    ) -> dict[str, Any]:
+         from nemo_rl.algorithms.loss.interfaces import LossType
+ 
+         # Recover policy and draft counts with one existing DP collective.
+@@ -1972,11 +1984,18 @@ class MegatronPolicyWorkerImpl(
+         global_valid_seqs = to_reduce[0]
+         global_valid_toks = to_reduce[1]
+         draft_step_state.set_global_counts(to_reduce[2:])
++        # The gradient is normalized as if rows left out of training were in the
++        # step with zero gradient; metrics stay over the trained rows. The counts
++        # are already global: the driver counts them once for the whole step.
++        norm_valid_seqs, norm_valid_toks = global_valid_seqs, global_valid_toks
++        if untrained_valid_counts is not None:
++            norm_valid_seqs = norm_valid_seqs + float(untrained_valid_counts[0])
++            norm_valid_toks = norm_valid_toks + float(untrained_valid_counts[1])
+ 
+         if state["loss_type"] == LossType.TOKEN_LEVEL:
+-            n_true = global_valid_toks
++            n_true = norm_valid_toks
+         else:
+-            n_true = global_valid_seqs
++            n_true = norm_valid_seqs
+         n_safe = n_true if n_true.item() > 0 else torch.tensor(1.0, device="cuda")
+         inv_n = float((1.0 / n_safe).item())
+ 
+@@ -1996,7 +2015,7 @@ class MegatronPolicyWorkerImpl(
+         # This runs before gradient reduction; scaling and reduction are linear.
+         if state["mtp_enabled"] and state["mtp_detach_heads"]:
+             self._scale_mtp_param_grads(
+-                float((n_safe / global_valid_toks.clamp(min=1)).item())
++                float((n_safe / norm_valid_toks.clamp(min=1)).item())
+             )
+         # No more forward/backward calls remain in this step. Clear the
+         # callable before optimizer/scheduler/checkpoint state can serialize it.
+diff --git a/tests/unit/models/policy/test_split_api_wrappers.py b/tests/unit/models/policy/test_split_api_wrappers.py
+index 06e86c761..fb83ea0ff 100644
+--- a/tests/unit/models/policy/test_split_api_wrappers.py
++++ b/tests/unit/models/policy/test_split_api_wrappers.py
+@@ -70,8 +70,8 @@ class _SplitStubWorker(TQWorkerMixin):
+     def train_microbatch(self, data):
+         self.calls.append(("train_microbatch", data))
+ 
+-    def finish_train_step(self):
+-        self.calls.append(("finish",))
++    def finish_train_step(self, **kwargs):
++        self.calls.append(("finish", *kwargs.values()))
+         return {
+             "global_loss": 1.0,
+             "grad_norm": 0.5,
+@@ -114,6 +114,12 @@ class TestPreshardedWrappers:
+         # backend payload passes through untouched
+         assert result["global_loss"] == 1.0
+ 
++    def test_finish_forwards_untrained_counts_only_when_given(self):
++        w = _SplitStubWorker()
++        w.finish_train_step_presharded()
++        w.finish_train_step_presharded(untrained_valid_counts=(2.0, 6.0))
++        assert w.calls == [("finish",), ("finish", (2.0, 6.0))]
++
+     def test_abort_forwards(self):
+         w = _SplitStubWorker()
+         w.abort_train_step_presharded()
+@@ -239,6 +245,17 @@ class TestTQPolicySplitFanout:
+         # _aggregate_train_results surfaces global_loss under "loss"
+         assert out["loss"] == 1.0
+ 
++    def test_finish_sends_untrained_counts_to_every_worker(self):
++        p, wg = _make_tq_policy()
++        result = {"global_loss": 1.0, "grad_norm": 0.5, "all_mb_metrics": {}}
++        with patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray:
++            mock_ray.get.return_value = [result]
++            p.finish_train_step()
++            p.finish_train_step(untrained_valid_counts=(2.0, 6.0))
++        calls = wg.run_all_workers_single_data.call_args_list
++        assert calls[0].kwargs == {}
++        assert calls[1].kwargs == {"untrained_valid_counts": (2.0, 6.0)}
++
+     def test_finish_surfaces_draft_grad_norm(self):
+         p, _ = _make_tq_policy()
+         with patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray:
+diff --git a/tests/unit/single_controller/test_setup.py b/tests/unit/single_controller/test_setup.py
+index 02bd89b62..5d172532e 100644
+--- a/tests/unit/single_controller/test_setup.py
++++ b/tests/unit/single_controller/test_setup.py
+@@ -1429,6 +1429,20 @@ class TestSetup:
+         patched_factories["setup_response_data"].assert_not_called()
+         patched_factories["_build_clusters"].assert_not_called()
+ 
++    def test_skip_zero_advantage_groups_refuses_a_kl_penalty(self):
++        mc = _make_master_config()
++        mc.grpo.skip_zero_advantage_groups = True
++        with pytest.raises(ValueError, match="reference_policy_kl_penalty"):
++            setup_single_controller(mc, MagicMock(pad_token_id=0))
++
++    def test_skip_zero_advantage_groups_with_a_pure_grpo_loss(self, patched_factories):
++        mc = _make_master_config(
++            loss_cfg=ClippedPGLossConfig(reference_policy_kl_penalty=0)
++        )
++        mc.grpo.skip_zero_advantage_groups = True
++        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
++        assert actor_args.dataloader is patched_factories["dataloader"]
++
+     def test_multiple_dataloaders_get_their_share_of_each_step(self, patched_factories):
+         mc = _make_master_config(use_multiple_dataloader=True, max_num_epochs=1)
+         mc.data["num_prompts_per_dataloader"] = {"math": 3, "science": 1}
+diff --git a/tests/unit/single_controller/test_skip_zero_advantage_groups.py b/tests/unit/single_controller/test_skip_zero_advantage_groups.py
+new file mode 100644
+index 000000000..fd0231997
+--- /dev/null
++++ b/tests/unit/single_controller/test_skip_zero_advantage_groups.py
+@@ -0,0 +1,142 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""grpo.skip_zero_advantage_groups on the single-controller path."""
++
++import asyncio
++from types import SimpleNamespace
++from typing import Any
++
++import torch
++from tensordict import TensorDict
++
++from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
++from nemo_rl.algorithms.grpo import GRPOConfig
++from nemo_rl.algorithms.single_controller import (
++    SingleControllerActor,
++    _rows_to_train,
++)
++from nemo_rl.algorithms.single_controller_utils.config import AdvantageConfig
++from nemo_rl.data_plane.interfaces import KVBatchMeta
++
++
++def test_rows_of_groups_with_equal_rewards_are_left_out() -> None:
++    # Groups: prompt 0 -> rows 0, 1 (rewards differ); prompt 1 -> rows 2, 3 (equal).
++    prompt_ids = torch.tensor([[0, 0], [0, 0], [1, 1], [1, 1]])
++    rewards = torch.tensor([1.0, 0.0, 1.0, 1.0])
++    assert _rows_to_train(prompt_ids, rewards) == [0, 1]
++
++
++def test_a_chunk_without_signal_keeps_its_shortest_group_only_when_asked() -> None:
++    prompt_ids = torch.tensor([0, 0, 1, 1])
++    rewards = torch.zeros(4)
++    lengths = [9, 9, 3, 4]
++    assert _rows_to_train(prompt_ids, rewards, lengths) == []
++    assert _rows_to_train(prompt_ids, rewards, lengths, keep_one_group=True) == [2, 3]
++
++
++class _DataPlane:
++    def __init__(self, data: TensorDict) -> None:
++        self._data = data
++        self.puts: list[tuple[list[str], Any]] = []
++
++    def get_samples(self, *, sample_ids, select_fields, **kwargs):
++        del kwargs
++        index = [int(sample_id.split("-")[1]) for sample_id in sample_ids]
++        return self._data[index].select(*select_fields)
++
++    def put_samples(self, *, sample_ids, fields, **kwargs) -> None:
++        del kwargs
++        self.puts.append((list(sample_ids), fields))
++
++
++class _ConstantEstimator:
++    def compute_advantage(self, *, rewards, mask, **kwargs) -> torch.Tensor:
++        del kwargs
++        return torch.zeros_like(mask)
++
++
++def _controller(data: TensorDict) -> Any:
++    ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
++    ctrl._dp_client = _DataPlane(data)
++    ctrl._advantage_cfg = AdvantageConfig()
++    ctrl._advantage_estimator = _ConstantEstimator()
++    ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
++    ctrl._policy_logprobs_required = False
++    ctrl._reference_logprobs_required = False
++    ctrl._teacher_logprobs_required = False
++    ctrl._is_ppo = False
++    ctrl._algo_cfg = GRPOConfig(skip_zero_advantage_groups=True)
++    ctrl._master_config = SimpleNamespace(grpo=ctrl._algo_cfg)
++    ctrl._message_level_advantage_penalties_enabled = False
++    ctrl._step_log_dict = {
++        "rewards": [],
++        "sample_masks": [],
++        "masked_advantages": [],
++        "num_mask_sample_filtered": [],
++        "seq_logprob_error_metrics": [],
++    }
++    ctrl._untrained_valid_counts = [0.0, 0.0]
++    ctrl._untrained_rows = 0
++    return ctrl
++
++
++def _data() -> TensorDict:
++    token_mask = torch.ones(4, 5)
++    token_mask[3, 3:] = 0  # row 3 has 2 loss tokens (positions 1-2), the others 4
++    return TensorDict(
++        {
++            "prompt_ids_for_adv": torch.tensor([[0], [0], [1], [1]]),
++            "total_reward": torch.tensor([1.0, 0.0, 1.0, 1.0]),
++            "token_mask": token_mask,
++            "sample_mask": torch.ones(4),
++            "mask_sample": torch.zeros(4, dtype=torch.bool),
++            "truncated": torch.zeros(4, dtype=torch.bool),
++            "generation_logprobs": torch.arange(20, dtype=torch.float).view(4, 5),
++        },
++        batch_size=[4],
++    )
++
++
++def _meta() -> KVBatchMeta:
++    return KVBatchMeta(
++        partition_id="rollout_data",
++        task_name="train",
++        sample_ids=[f"sample-{i}" for i in range(4)],
++        fields=list(_data().keys()),
++    )
++
++
++def test_skipped_rows_join_the_step_normalizer() -> None:
++    ctrl = _controller(_data())
++
++    rows = asyncio.run(ctrl._rows_to_train(_meta(), keep_one_group=False))
++    _, has_tokens = asyncio.run(ctrl._advantage_stage(_meta(), trained_rows=rows))
++
++    assert rows == [0, 1]
++    assert has_tokens
++    assert ctrl._untrained_rows == 2
++    # Loss tokens are token_mask[:, 1:]: 4 for row 2 and 2 for row 3.
++    assert ctrl._untrained_valid_counts == [2.0, 6.0]
++    # Rewards of every row still reach the step's metrics.
++    assert ctrl._step_log_dict["rewards"][0].tolist() == [1.0, 0.0, 1.0, 1.0]
++
++
++def test_skipped_rows_keep_their_generation_logprobs() -> None:
++    ctrl = _controller(_data())
++
++    asyncio.run(ctrl._keep_generation_logprobs(_meta(), [0, 1]))
++
++    [(sample_ids, fields)] = ctrl._dp_client.puts
++    assert sample_ids == ["sample-2", "sample-3"]
++    assert torch.equal(fields["prev_logprobs"], _data()["generation_logprobs"][[2, 3]])
+-- 
+2.39.3 (Apple Git-146)
+

@@ -193,7 +193,7 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
   a=$(r grpo.async_grpo); [[ -z "${a}" || "${a}" == null ]] || err "single controller reads async_rl; set grpo.async_grpo: null"
   [[ "$(r grpo.val_period)" == 0 ]] && ! on grpo.val_at_start && ! on grpo.val_at_end \
     || err "single controller has no validation: set grpo.val_period=0, grpo.val_at_start=false, grpo.val_at_end=false"
-  for k in grpo.reward_shaping.enabled grpo.reward_scaling.enabled grpo.use_dynamic_sampling data.use_multiple_dataloader; do
+  for k in grpo.reward_shaping.enabled grpo.reward_scaling.enabled grpo.use_dynamic_sampling; do
     on "${k}" && err "single controller does not support ${k} at the pin; set it to false"
   done
   if [[ "${backend}" == vllm ]]; then
@@ -212,8 +212,20 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
     fi
   fi
   isnum "${sc_min}" && isnum "${prompts}" && (( sc_min > prompts )) && err "async_rl.min_groups_for_streaming_train ${sc_min} > num_prompts_per_step ${prompts}"
+  # Several dataloaders (patch 0073): each task's share of a step, adding up to num_prompts_per_step.
+  if on data.use_multiple_dataloader; then
+    shares=$(r data.num_prompts_per_dataloader)
+    total=$(printf '%s\n' "${shares}" | sed -nE 's/^[^:#]+:[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' | paste -sd+ - | bc 2>/dev/null)
+    [[ "${total}" == "${prompts}" ]] || err "single controller with data.use_multiple_dataloader needs data.num_prompts_per_dataloader (${shares}) to add up to num_prompts_per_step ${prompts}"
+  fi
+  # grpo.skip_zero_advantage_groups (patch 0074): exact only when an equal-reward group has no gradient.
+  if on grpo.skip_zero_advantage_groups; then
+    est=$(r grpo.adv_estimator.name); [[ -z "${est}" || "${est}" == null || "${est}" == grpo ]] \
+      || err "grpo.skip_zero_advantage_groups on the single controller needs grpo.adv_estimator.name grpo (it is ${est})"
+    kl=$(r loss_fn.reference_policy_kl_penalty); [[ "${kl}" =~ ^0(\.0*)?$ ]] \
+      || err "grpo.skip_zero_advantage_groups on the single controller needs loss_fn.reference_policy_kl_penalty 0 (it is ${kl})"
+  fi
   # NeMo-RL patches that change grpo.py's loop, which the single controller does not run.
-  on grpo.skip_zero_advantage_groups && warn "grpo.skip_zero_advantage_groups (patch 0012) does nothing on the single controller"
   [[ -n "$(r env.judge_pool)$(r env.extra_judge_pools)" ]] && warn "judge pools (patches 0019, 0027) are set up by grpo.py only; the single controller starts none"
 fi
 # vLLM block FP8 rollouts (precision: fp8). With Apertus 2 (backends/nemo-rl/patches/vllm) the refit can

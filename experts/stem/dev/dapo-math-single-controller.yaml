@@ -5,7 +5,7 @@
 #   DRY_RUN=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml   nodes, overrides, preflight; no job
 #   DEBUG=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml     3 steps, no checkpoints
 #   bash run.sh experts/stem/dev/dapo-math-single-controller.yaml             cheap: 1 trainer + 1 vLLM node
-# Not base.yaml's mix: SC refuses data.use_multiple_dataloader, and does not run the judge pool openqa needs.
+# Not base.yaml's mix: SC does not run the judge pool openqa needs (several dataloaders work since NeMo-RL patch 0073).
 # SC refuses validation too: none here (experts/main.yaml turns it on; it is turned off below). AIME and the other
 # benchmarks are scored on the checkpoints afterwards (experts/stem/scripts/eval/).
 recipe: recipes/minichonk-single-controller.yaml

@@ -1,0 +1,560 @@
+From 0a806e605e95c72fa4442c01265f156f27680d2d Mon Sep 17 00:00:00 2001
+From: Elia Palme <elia.palme@cscs.ch>
+Date: Fri, 11 Dec 2026 13:56:13 +0100
+Subject: [PATCH 73/74] Single controller: multiple dataloaders, a share of
+ each step per dataset
+
+data.use_multiple_dataloader was refused on the single-controller path. setup_single_controller
+now builds one StatefulDataLoader per training dataset with its data.num_prompts_per_dataloader
+share (named by task, adding up to num_prompts_per_step) and wraps them in
+MultipleDataloaderWrapper, as the legacy async path does. The wrapper never runs out, so
+max_num_steps ends the run, clamped by the longest dataset's pass.
+
+Checkpoints write each dataset's position to train_dataloader_<task>.pt and setup loads them
+back. Rollout recovery resolves an unfinished rollout's prompt in its own task's dataset, since
+idx counts within a task.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/guides/grpo.md                           |   4 +
+ nemo_rl/algorithms/single_controller.py       |  78 ++++++---
+ .../single_controller_utils/setup.py          |  95 ++++++++--
+ .../test_multiple_dataloader.py               | 165 ++++++++++++++++++
+ tests/unit/single_controller/test_setup.py    |  31 +++-
+ 5 files changed, 334 insertions(+), 39 deletions(-)
+ create mode 100644 tests/unit/single_controller/test_multiple_dataloader.py
+
+diff --git a/docs/guides/grpo.md b/docs/guides/grpo.md
+index 7bedab6c6..518d0db6c 100755
+--- a/docs/guides/grpo.md
++++ b/docs/guides/grpo.md
+@@ -237,6 +237,10 @@ The file `examples/custom_dataloader/custom_dataloader.py` provides a reference
+ When a single dataloader is exhausted, the data iterator must be reset in the custom dataloader function (as demonstrated in `examples/custom_dataloader/custom_dataloader.py`).
+ This design ensures that the [MultipleDataloaderWrapper](../../nemo_rl/data/dataloader.py) operates as an infinite iterator, where `__next__()` will not raise StopIteration and `__len__()` is not supported.
+ 
++The single-controller path (`examples/run_grpo_single_controller.py`) takes the same keys with a share per task in
++`data.num_prompts_per_dataloader`. Each dataset's position is checkpointed in `train_dataloader_<task>.pt`, and an
++unfinished rollout is restored from its own task's dataset. It does not call `set_records()`.
++
+ Additionally, custom dataloaders can access recorded metrics from the training loop. Use `wrapped_dataloader.set_records()` in `nemo_rl/algorithms/grpo.py` to store relevant information, which can then be retrieved in your custom dataloader implementation:
+ 
+ ```python
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index a9590172a..64f3d4fb3 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -132,6 +132,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
+     squeeze_trailing_unit_dim,
+     tensor_field,
+ )
++from nemo_rl.data.dataloader import MultipleDataloaderWrapper
+ from nemo_rl.data.interfaces import DatumSpec
+ from nemo_rl.data.multimodal_utils import present_multimodal_fields
+ from nemo_rl.data_plane import (
+@@ -1140,16 +1141,15 @@ class SingleControllerActor:
+         if not groups:
+             return
+ 
+-        dataset = getattr(self._dataloader, "dataset", None)
+-        if dataset is None:
+-            raise RuntimeError(
+-                "cannot restore unfinished rollouts because the dataloader does "
+-                "not expose its source dataset"
+-            )
+-
+-        resolved_prompts: dict[str, DatumSpec] = {}
++        resolved_prompts: dict[tuple[str, str], DatumSpec] = {}
+         for group in groups:
+             sample_id = group.prompt_ref.sample_id
++            dataset, collate_fn = self._recovery_source(group.prompt_ref.task_name)
++            if dataset is None:
++                raise RuntimeError(
++                    "cannot restore unfinished rollouts because the dataloader does "
++                    "not expose its source dataset"
++                )
+             try:
+                 sample_index = int(sample_id)
+             except ValueError as error:
+@@ -1163,7 +1163,8 @@ class SingleControllerActor:
+                     f"dataset sample_id={sample_id!r}"
+                 )
+ 
+-            prompt = resolved_prompts.get(sample_id)
++            prompt_key = (group.prompt_ref.task_name, sample_id)
++            prompt = resolved_prompts.get(prompt_key)
+             if prompt is None:
+                 try:
+                     dataset_prompt = await asyncio.to_thread(
+@@ -1183,7 +1184,6 @@ class SingleControllerActor:
+ 
+                 # Re-run one-row collation to reconstruct the tensor scalars,
+                 # optional fields, and multimodal wrappers expected by RolloutManager.
+-                collate_fn = getattr(self._dataloader, "collate_fn", None)
+                 if collate_fn is None:
+                     prompt = dataset_prompt
+                 else:
+@@ -1208,7 +1208,7 @@ class SingleControllerActor:
+                             f"sample_id={sample_id!r} returned "
+                             f"{type(prompt_batch).__name__}, expected a mapping"
+                         )
+-                resolved_prompts[sample_id] = cast(DatumSpec, prompt)
++                resolved_prompts[prompt_key] = cast(DatumSpec, prompt)
+             recovery_ledger.bind_runtime_prompt(
+                 cut,
+                 group.group_id,
+@@ -3944,6 +3944,48 @@ class SingleControllerActor:
+             tq_save_seconds=tq_save_seconds,
+         )
+ 
++    async def _save_dataloader_state(
++        self, dataloader_state: dict[str, Any], checkpoint_path: Path
++    ) -> list[Path]:
++        """Write the dataloader position(s) and return the files written.
++
++        One dataloader goes to ``train_dataloader.pt``. Several (``data.use_multiple_dataloader``)
++        go to ``train_dataloader_<task>.pt`` each, the names the legacy path and setup's
++        ``load_dataloader_state(..., suffix=f"_{task}")`` use.
++        """
++        if isinstance(self._dataloader, MultipleDataloaderWrapper):
++            states = {
++                f"train_dataloader_{task_name}.pt": task_state
++                for task_name, task_state in dataloader_state.items()
++            }
++        else:
++            states = {"train_dataloader.pt": dataloader_state}
++        paths = []
++        for name, state in states.items():
++            path = checkpoint_path / name
++            await asyncio.to_thread(torch.save, state, path)
++            paths.append(path)
++        return paths
++
++    def _recovery_source(self, task_name: Optional[str]) -> tuple[Any, Any]:
++        """The dataset and collate function an unfinished rollout's prompt comes from.
++
++        With several dataloaders a prompt's ``idx`` counts within its own task's dataset,
++        so the task name (kept in the recovery ledger) picks the dataset.
++        """
++        if isinstance(self._dataloader, MultipleDataloaderWrapper):
++            task_dataloader = self._dataloader.dataloaders.get(task_name)
++            if task_dataloader is None:
++                raise RuntimeError(
++                    f"cannot restore an unfinished rollout of task {task_name!r}: "
++                    f"the training dataloaders are {sorted(self._dataloader.dataloaders)}"
++                )
++            return task_dataloader.dataset, task_dataloader.collate_fn
++        return (
++            getattr(self._dataloader, "dataset", None),
++            getattr(self._dataloader, "collate_fn", None),
++        )
++
+     async def _write_rollout_checkpoint_sidecars(
+         self,
+         checkpoint_path: Path,
+@@ -3951,13 +3993,9 @@ class SingleControllerActor:
+     ) -> int:
+         """Write controller state beside TQ and return its on-disk byte size."""
+         written_paths: list[Path] = []
+-        dataloader_path = checkpoint_path / "train_dataloader.pt"
+-        await asyncio.to_thread(
+-            torch.save,
+-            cut.dataloader_state,
+-            dataloader_path,
++        written_paths.extend(
++            await self._save_dataloader_state(cut.dataloader_state, checkpoint_path)
+         )
+-        written_paths.append(dataloader_path)
+         if cut.replacement_reserve:
+             replacement_reserve_path = checkpoint_path / REPLACEMENT_RESERVE_FILENAME
+             await asyncio.to_thread(
+@@ -4646,11 +4684,7 @@ class SingleControllerActor:
+             is_final_checkpoint=is_final_checkpoint,
+         )
+ 
+-        await asyncio.to_thread(
+-            torch.save,
+-            dataloader_state,
+-            os.path.join(checkpoint_path, "train_dataloader.pt"),
+-        )
++        await self._save_dataloader_state(dataloader_state, Path(checkpoint_path))
+         if reserve_state:
+             await asyncio.to_thread(
+                 torch.save,
+diff --git a/nemo_rl/algorithms/single_controller_utils/setup.py b/nemo_rl/algorithms/single_controller_utils/setup.py
+index c4beb0fc2..b772e3401 100644
+--- a/nemo_rl/algorithms/single_controller_utils/setup.py
++++ b/nemo_rl/algorithms/single_controller_utils/setup.py
+@@ -24,6 +24,7 @@ from __future__ import annotations
+ import os
+ import time
+ import warnings
++from collections.abc import Mapping
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+ from functools import partial
+@@ -78,6 +79,7 @@ from nemo_rl.algorithms.single_controller_utils.rollout_checkpoint import (
+ )
+ from nemo_rl.algorithms.utils import set_seed
+ from nemo_rl.data.collate_fn import rl_collate_fn
++from nemo_rl.data.dataloader import MultipleDataloaderWrapper
+ from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
+ from nemo_rl.data.utils import load_dataloader_state, setup_response_data
+ from nemo_rl.data_plane import (
+@@ -159,7 +161,7 @@ class SingleControllerActorArgs:
+     train_cluster: RayVirtualCluster
+     inference_cluster: RayVirtualCluster
+     dp_client: DataPlaneClient
+-    dataloader: StatefulDataLoader
++    dataloader: StatefulDataLoader | MultipleDataloaderWrapper
+     weight_synchronizer: WeightSynchronizer
+     advantage_estimator: Any
+     loss_fn: LossFunction
+@@ -793,8 +795,40 @@ def _generation_max_seq_len(generation_config) -> int:
+     raise ValueError(f"Unknown generation backend: {backend!r}")
+ 
+ 
++def _check_dataloader_shares(
++    data_config: Mapping[str, Any],
++    num_prompts_per_step: int,
++    task_names: Optional[set[str]] = None,
++) -> Mapping[str, int]:
++    """Return data.num_prompts_per_dataloader after checking it fits the step.
++
++    With data.use_multiple_dataloader each training dataset has its own dataloader and
++    its own share of a step, as on the legacy async path: the shares are named by task,
++    add up to num_prompts_per_step and, once the datasets are loaded (``task_names``),
++    name exactly those datasets.
++    """
++    shares = data_config.get("num_prompts_per_dataloader")
++    if not isinstance(shares, Mapping):
++        raise ValueError(
++            "data.use_multiple_dataloader on the single-controller path needs "
++            "data.num_prompts_per_dataloader as a share per task name"
++        )
++    if sum(shares.values()) != num_prompts_per_step:
++        raise ValueError(
++            f"data.num_prompts_per_dataloader {dict(shares)} must add up to "
++            f"num_prompts_per_step, {num_prompts_per_step}"
++        )
++    if task_names is not None and set(shares) != task_names:
++        raise ValueError(
++            f"data.num_prompts_per_dataloader names {sorted(shares)}, but the "
++            f"training datasets are {sorted(task_names)}"
++        )
++    return shares
++
++
+ def _clamp_max_num_steps(
+-    master_config: MasterConfig, dataloader: StatefulDataLoader
++    master_config: MasterConfig,
++    dataloader: StatefulDataLoader | MultipleDataloaderWrapper,
+ ) -> None:
+     """Clamp max_num_steps to max_num_epochs * len(dataloader)."""
+     algo_cfg = algo_config(master_config)
+@@ -1171,10 +1205,7 @@ def setup_single_controller(
+                 )
+ 
+     if data_config["use_multiple_dataloader"]:
+-        raise NotImplementedError(
+-            "single_controller_utils does not support "
+-            "data.use_multiple_dataloader=True yet."
+-        )
++        _check_dataloader_shares(data_config, algo_cfg.num_prompts_per_step)
+     if opd_module.is_opd_enabled(master_config) and processor is not None:
+         raise NotImplementedError(
+             "SingleController MOPD currently supports text-only teacher inputs. "
+@@ -1439,20 +1470,54 @@ def setup_single_controller(
+         )
+         assert len(response_data) == 4
+         dataset, _val_dataset, env_handles, _val_env_handles = response_data
+-    dataloader = StatefulDataLoader(
+-        dataset,
+-        batch_size=algo_cfg.num_prompts_per_step,
+-        shuffle=data_config["shuffle"],
+-        collate_fn=rl_collate_fn,
+-        drop_last=True,
+-        num_workers=data_config["num_workers"],
+-    )
++
++    def _train_dataloader(task_dataset: Any, batch_size: int) -> StatefulDataLoader:
++        return StatefulDataLoader(
++            task_dataset,
++            batch_size=batch_size,
++            shuffle=data_config["shuffle"],
++            collate_fn=rl_collate_fn,
++            drop_last=True,
++            num_workers=data_config["num_workers"],
++        )
++
++    dataloader: StatefulDataLoader | MultipleDataloaderWrapper
++    if data_config["use_multiple_dataloader"]:
++        shares = _check_dataloader_shares(
++            data_config, algo_cfg.num_prompts_per_step, task_names=set(dataset)
++        )
++        task_dataloaders = {
++            task_name: _train_dataloader(task_dataset, shares[task_name])
++            for task_name, task_dataset in dataset.items()
++        }
++        for task_name, task_dataloader in task_dataloaders.items():
++            print(
++                f"  ✓ Training dataloader {task_name}: {len(dataset[task_name])} "
++                f"samples, {shares[task_name]} prompts per step",
++                flush=True,
++            )
++        dataloader = MultipleDataloaderWrapper(
++            expected_num_prompts=algo_cfg.num_prompts_per_step,
++            data_config=data_config,
++            dataloaders=task_dataloaders,
++        )
++    else:
++        dataloader = _train_dataloader(dataset, algo_cfg.num_prompts_per_step)
+     if recovery_checkpoint_path is not None:
+         print(
+             f"📦 Restoring dataloader state from checkpoint: {recovery_checkpoint_path}"
+         )
+         dataloader_load_started = time.monotonic()
+-        load_dataloader_state(dataloader, recovery_checkpoint_path, data_config)
++        if isinstance(dataloader, MultipleDataloaderWrapper):
++            for task_name, task_dataloader in dataloader.dataloaders.items():
++                load_dataloader_state(
++                    task_dataloader,
++                    recovery_checkpoint_path,
++                    data_config,
++                    f"_{task_name}",
++                )
++        else:
++            load_dataloader_state(dataloader, recovery_checkpoint_path, data_config)
+         if rollout_checkpoint_load_metrics is not None:
+             rollout_checkpoint_load_metrics["dataloader_load_seconds"] = (
+                 time.monotonic() - dataloader_load_started
+diff --git a/tests/unit/single_controller/test_multiple_dataloader.py b/tests/unit/single_controller/test_multiple_dataloader.py
+new file mode 100644
+index 000000000..861bb157c
+--- /dev/null
++++ b/tests/unit/single_controller/test_multiple_dataloader.py
+@@ -0,0 +1,165 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Several training dataloaders (data.use_multiple_dataloader) on the single-controller path."""
++
++import asyncio
++from typing import Any
++
++import pytest
++import torch
++from torchdata.stateful_dataloader import StatefulDataLoader
++
++from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
++from nemo_rl.algorithms.single_controller import SingleControllerActor
++from nemo_rl.algorithms.single_controller_utils.setup import _check_dataloader_shares
++from nemo_rl.data.collate_fn import rl_collate_fn
++from nemo_rl.data.dataloader import MultipleDataloaderWrapper
++from nemo_rl.data.interfaces import DatumSpec
++from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
++
++_CUSTOM_DATALOADER = (
++    "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
++)
++
++
++def _prompt(task_name: str, idx: int) -> DatumSpec:
++    return {  # type: ignore[return-value]
++        "idx": idx,
++        "task_name": task_name,
++        "message_log": [{"role": "user", "content": f"{task_name} {idx}"}],
++        "length": 1,
++        "extra_env_info": None,
++        "loss_multiplier": 1.0,
++    }
++
++
++def _wrapper(
++    sizes: dict[str, int], shares: dict[str, int]
++) -> MultipleDataloaderWrapper:
++    dataloaders = {
++        task: StatefulDataLoader(
++            [_prompt(task, i) for i in range(sizes[task])],
++            batch_size=shares[task],
++            collate_fn=rl_collate_fn,
++            drop_last=True,
++        )
++        for task in sizes
++    }
++    return MultipleDataloaderWrapper(
++        expected_num_prompts=sum(shares.values()),
++        data_config={"custom_dataloader": _CUSTOM_DATALOADER},
++        dataloaders=dataloaders,
++    )
++
++
++def _controller(dataloader: Any) -> Any:
++    controller = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
++    controller._dataloader = dataloader
++    return controller
++
++
++def test_shares_must_add_up_to_the_step_and_name_the_datasets() -> None:
++    config = {"num_prompts_per_dataloader": {"math": 3, "science": 1}}
++    assert _check_dataloader_shares(config, 4, {"math", "science"}) == {
++        "math": 3,
++        "science": 1,
++    }
++    with pytest.raises(ValueError, match="must add up to"):
++        _check_dataloader_shares(config, 5)
++    with pytest.raises(ValueError, match="training datasets are"):
++        _check_dataloader_shares(config, 4, {"math", "chemistry"})
++    with pytest.raises(ValueError, match="share per task name"):
++        _check_dataloader_shares({"num_prompts_per_dataloader": 4}, 4)
++
++
++def test_every_batch_takes_each_share_and_a_short_dataset_starts_over() -> None:
++    wrapper = _wrapper({"math": 6, "science": 2}, {"math": 3, "science": 1})
++    for _ in range(4):  # science runs out after 2 batches and starts its next pass
++        batch = next(iter(wrapper))
++        assert sorted(batch["task_name"]) == ["math"] * 3 + ["science"]
++    # max_num_steps is clamped by the longest dataset's pass
++    assert len(wrapper) == 2
++
++
++def test_each_dataset_position_is_saved_to_its_own_file(tmp_path) -> None:
++    wrapper = _wrapper({"math": 6, "science": 2}, {"math": 3, "science": 1})
++    next(iter(wrapper))
++    controller = _controller(wrapper)
++
++    paths = asyncio.run(
++        controller._save_dataloader_state(wrapper.state_dict(), tmp_path)
++    )
++
++    assert sorted(path.name for path in paths) == [
++        "train_dataloader_math.pt",
++        "train_dataloader_science.pt",
++    ]
++    restored = StatefulDataLoader(
++        [_prompt("math", i) for i in range(6)],
++        batch_size=3,
++        collate_fn=rl_collate_fn,
++        drop_last=True,
++    )
++    restored.load_state_dict(torch.load(tmp_path / "train_dataloader_math.pt"))
++    assert [p for p in next(iter(restored))["idx"]] == [3, 4, 5]
++
++
++def test_one_dataloader_keeps_its_single_file(tmp_path) -> None:
++    dataloader = StatefulDataLoader([_prompt("math", 0)], batch_size=1)
++    controller = _controller(dataloader)
++
++    paths = asyncio.run(
++        controller._save_dataloader_state(dataloader.state_dict(), tmp_path)
++    )
++
++    assert [path.name for path in paths] == ["train_dataloader.pt"]
++
++
++def test_an_unfinished_rollout_is_restored_from_its_own_task_dataset() -> None:
++    """Both tasks have a prompt idx 7; the task name picks the right one."""
++    wrapper = _wrapper({"math": 8, "science": 8}, {"math": 1, "science": 1})
++    saved = RolloutRecoveryLedger()
++    barrier = DataPlaneCheckpointBarrier()
++
++    async def run() -> RolloutRecoveryLedger:
++        async with barrier.mutation() as cut:
++            for task in ("math", "science"):
++                saved.reserve_group(
++                    cut,
++                    group_id=f"{task}-7",
++                    prompt_id="7",
++                    prompt_payload=_prompt(task, 7),
++                    expected_generations=2,
++                    target_step=3,
++                    start_weight_version=3,
++                    admitted=True,
++                )
++        restored = RolloutRecoveryLedger()
++        async with barrier.mutation() as cut:
++            restored.load_state_dict(cut, saved.state_dict())
++        controller = _controller(wrapper)
++        controller._data_plane_checkpoint_barrier = barrier
++        controller._rollout_manager = type(
++            "RolloutManager", (), {"recovery_ledger": restored}
++        )()
++        async with barrier.mutation() as cut:
++            await controller._rehydrate_rollout_recovery_prompts(cut)
++        return restored
++
++    restored = asyncio.run(run())
++
++    for task in ("math", "science"):
++        payload = restored.get_group(f"{task}-7").prompt_payload
++        assert payload["task_name"] == task
++        assert payload["message_log"][0]["content"] == f"{task} 7"
+diff --git a/tests/unit/single_controller/test_setup.py b/tests/unit/single_controller/test_setup.py
+index b4c31eb97..02bd89b62 100644
+--- a/tests/unit/single_controller/test_setup.py
++++ b/tests/unit/single_controller/test_setup.py
+@@ -72,6 +72,7 @@ from nemo_rl.algorithms.single_controller_utils.rollout_checkpoint import (
+     bootstrap_compatibility_identity,
+     ensure_bootstrap_anchor,
+ )
++from nemo_rl.data.dataloader import MultipleDataloaderWrapper
+ from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
+ from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
+ from nemo_rl.data_plane.schema import (
+@@ -1149,9 +1150,9 @@ class TestSetup:
+         ):
+             setup_single_controller(mc, MagicMock(pad_token_id=0))
+ 
+-    def test_multiple_dataloader_not_supported(self):
++    def test_multiple_dataloader_needs_a_share_per_dataset(self):
+         mc = _make_master_config(use_multiple_dataloader=True)
+-        with pytest.raises(NotImplementedError, match="use_multiple_dataloader"):
++        with pytest.raises(ValueError, match="num_prompts_per_dataloader"):
+             setup_single_controller(mc, MagicMock(pad_token_id=0))
+ 
+     @pytest.mark.parametrize(
+@@ -1428,6 +1429,32 @@ class TestSetup:
+         patched_factories["setup_response_data"].assert_not_called()
+         patched_factories["_build_clusters"].assert_not_called()
+ 
++    def test_multiple_dataloaders_get_their_share_of_each_step(self, patched_factories):
++        mc = _make_master_config(use_multiple_dataloader=True, max_num_epochs=1)
++        mc.data["num_prompts_per_dataloader"] = {"math": 3, "science": 1}
++        mc.data["custom_dataloader"] = (
++            "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
++        )
++        datasets = {"math": MagicMock(name="math"), "science": MagicMock(name="sci")}
++        patched_factories["setup_response_data"].return_value = (
++            datasets,
++            None,
++            patched_factories["env_handles"],
++            {},
++        )
++
++        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
++
++        assert isinstance(actor_args.dataloader, MultipleDataloaderWrapper)
++        assert actor_args.dataloader.expected_num_prompts == 4
++        batch_sizes = {
++            call.args[0]: call.kwargs["batch_size"]
++            for call in patched_factories["StatefulDataLoader"].call_args_list
++        }
++        assert batch_sizes == {datasets["math"]: 3, datasets["science"]: 1}
++        # One epoch is the longest dataset's pass (each patched dataloader has len 4).
++        assert mc.grpo.max_num_steps == 4
++
+     def test_returns_actor_args(self, patched_factories):
+         mc = _make_master_config()
+         tokenizer = MagicMock(pad_token_id=0)
+-- 
+2.39.3 (Apple Git-146)
+

@@ -164,7 +164,7 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `diagnostics/check_env.sh`, `check_env_job.sh` | check | Stack sanity check on one GPU node; `check_env_job.sh` runs it, the others here or a repository script as a one-node job |
 | `setup/download_model.sh` | setup | Downloads an HF repository from a compute node |
 | `patches/ray-sub/` (2) | run | NeMo-RL's `ray.sub` for the Alps container engine / pyxis, applied first |
-| `patches/nemo-rl/0001-0072` (64) | run | Our NeMo-RL changes on top of the pin, applied in order; 0072: the Apertus 2 format on the Single-Controller path |
+| `patches/nemo-rl/0001-0074` (66) | run | Our NeMo-RL changes on top of the pin, applied in order; on the Single-Controller path, 0072: the Apertus 2 format, 0073: several dataloaders, 0074: grpo.skip_zero_advantage_groups |
 | `patches/megatron/` (7) | run | Megatron-LM-MoE: optimizer and checkpoint fixes, 0007 = KCP context parallelism for the KDA layers |
 | `patches/gym/` (15), `automodel/` (2), `vllm/` (1) | run / setup | Changes to Gym, Automodel, the vLLM Apertus 2 model |
 

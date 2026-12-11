@@ -9,10 +9,11 @@
 # - data_plane.enabled: TransferQueue's in-process "simple" backend (the image installs TransferQueue at the commit the
 #   pin's pyproject.toml names, so no pydeps).
 # - no reward_shaping (SC refuses it at the pin): a truncated answer keeps its reward instead of 0.
-# - no skip_zero_advantage_groups (NeMo-RL patch 0012, legacy async only; SC would ignore it).
+# - no skip_zero_advantage_groups, as in the baseline it is compared with (experts/stem/dev/dapo-math-minichonk.yaml).
+#   SC runs it since NeMo-RL patch 0074, with a pure GRPO loss (no KL penalty).
 # - checkpoints keep the unconsumed rollouts (save_data_plane), which SC requires with checkpointing on.
 # SC also refuses validation: the task sets grpo.val_at_start/val_at_end false and val_period 0 (experts/main.yaml,
-# which goes on top of this recipe, turns them on). It refuses data.use_multiple_dataloader too. Patches that change
+# which goes on top of this recipe, turns them on). Several dataloaders run since NeMo-RL patch 0073. Patches that change
 # grpo.py's loop (judge pool, rollout dumps, save before validation, non-finite logprob drop) do not act here;
 # preflight.sh checks the rest (backends/nemo-rl/config/preflight.sh, "single controller").
 defaults: minichonk.yaml
