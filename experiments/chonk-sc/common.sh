@@ -234,7 +234,8 @@ agent_v_agent() {
 # CTX 24576 = run V's 24k layout (20 nodes: 16 trainer EP32 + 4 vLLM, trainer data-parallel size 32);
 # CTX 16384 = the 12-node layout (8 trainer EP16, data-parallel size 16); CTX > 24576 = the long-context profile
 # (long_ctx_defaults: 20 nodes, SFT v0.2, CP8 KCP at 64K, data-parallel size 32/CP, ...). RECIPE overrides (then the
-# batch is not checked against the data-parallel size). SMOKE=1: one step, one sample per data-parallel rank (long
+# batch is not checked against the data-parallel size). SMOKE=1: one step, SMOKE=2: three steps (the medium run),
+# both one sample per data-parallel rank (long
 # context: 4 x 8, JOB_TIME 03:00:00; 10 steps: 12:00:00, both UNVERIFIED against Daint's limit for normal).
 agent_v_defaults() {
     long_ctx_defaults || return 1
@@ -252,6 +253,10 @@ agent_v_defaults() {
         : "${STEPS:=1}" "${PROMPTS:=4}" "${JOB_TIME:=03:00:00}"
     elif [[ "${SMOKE:-0}" == 1 ]]; then
         : "${STEPS:=1}" "${PROMPTS:=$(( ${AGENT_V_DP:-32} / 8 ))}" "${JOB_TIME:=02:30:00}"
+    elif [[ "${SMOKE:-0}" == 2 && "${LONG_CTX}" == 1 ]]; then
+        : "${STEPS:=3}" "${PROMPTS:=4}" "${JOB_TIME:=06:00:00}"
+    elif [[ "${SMOKE:-0}" == 2 ]]; then
+        : "${STEPS:=3}" "${PROMPTS:=$(( ${AGENT_V_DP:-32} / 8 ))}" "${JOB_TIME:=04:30:00}"
     fi
     [[ "${LONG_CTX}" != 1 ]] || : "${JOB_TIME:=12:00:00}"
     : "${STEPS:=10}" "${PROMPTS:=8}" "${SANDBOXES:=64}" "${GATEWAY_PROXY:=0}" "${MODEL_CALLS:=1}"

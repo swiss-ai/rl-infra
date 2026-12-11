@@ -34,7 +34,8 @@
 # (envs/apertus2-system-high.json, no budget), trainer CP8 with KCP (main's 64K layout; data-parallel size 4) and
 # make_sequence_length_divisible_by 16, NRL_CUDA_MEMORY_FRACTION 0.74, NRL_NCCL_TIMEOUT_MINUTES 60, 16384 tokens per
 # turn, 100 turns, agent cap 3000 s, TTL 4800 s, harbor_mask_agent_timeout, hang watchdog 3600/14400 s; STEPS 10,
-# JOB_TIME 12:00:00; SMOKE=1: 1 step, 4 x 8, JOB_TIME 03:00:00 (Daint's limit for normal: UNVERIFIED). KCP needs
+# JOB_TIME 12:00:00; SMOKE=1: 1 step, 4 x 8, JOB_TIME 03:00:00; SMOKE=2: 3 steps, 4 x 8, JOB_TIME 06:00:00
+# (Daint's limit for normal: UNVERIFIED). KCP needs
 # experiments/long-context/setup-kcp.sh once (README.md, "Long context"). The job reads a copy of the recipe made now.
 #   SMOKE=1 CTX=65536 bash experiments/chonk-sc/run-v-24k.sh      then      CTX=65536 bash experiments/chonk-sc/run-v-24k.sh
 # Up to 24576 nothing of this applies unless a knob is set (e.g. THINKING=high, SFT_CKPT=v0.2).
@@ -47,6 +48,8 @@ source "${HERE}/common.sh"
 long_ctx_defaults || exit 1
 if [[ "${LONG_CTX}" == 1 && "${SMOKE:-0}" == 1 ]]; then
     : "${STEPS:=1}" "${PROMPTS:=4}" "${JOB_TIME:=03:00:00}"
+elif [[ "${LONG_CTX}" == 1 && "${SMOKE:-0}" == 2 ]]; then
+    : "${STEPS:=3}" "${PROMPTS:=4}" "${JOB_TIME:=06:00:00}"
 elif [[ "${LONG_CTX}" == 1 ]]; then
     : "${STEPS:=10}" "${JOB_TIME:=12:00:00}"
 fi

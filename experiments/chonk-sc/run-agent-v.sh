@@ -21,13 +21,17 @@
 # Long context (CTX > 24576, e.g. CTX=65536): run-v-24k.sh's long-context profile (common.sh long_ctx_defaults:
 # SFT v0.2, thinking high, CP8 KCP at 64K, 16384 tokens per turn, 100 turns, agent cap 3000 s, OpenCode 2940 s,
 # rollout/stall timeouts 7800/8100 s, TTL 4800 s, harbor_mask_agent_timeout, memory cap 0.74, NCCL 60 min, hang
-# watchdog 3600/14400 s); SMOKE=1 = 1 step 4 x 8 JOB_TIME 03:00:00, else 10 steps 12:00:00 (Daint limit UNVERIFIED).
+# watchdog 3600/14400 s); SMOKE=1 = 1 step 4 x 8 JOB_TIME 03:00:00, SMOKE=2 = 3 steps 4 x 8 JOB_TIME 06:00:00,
+# else 10 steps 12:00:00 (Daint limit UNVERIFIED).
 #   SMOKE=1 CTX=65536 AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
 #   AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh [overrides...]
 #   DRY_RUN=1 ...   setup and the job script, no submission (launch.sh)
 # Smoke (one step, one sample per trainer data-parallel rank: 32 at 24k = 4 prompts x 8, 2 x 8 at 16k):
 #   SMOKE=1 AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
 #   = STEPS=1 PROMPTS=4 JOB_TIME=02:30:00
+# Smoke 2 (three steps, the same batch as the smoke — the medium run between the 1-step smoke and the 10-step default):
+#   SMOKE=2 AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
+#   = STEPS=3 PROMPTS=4 JOB_TIME=04:30:00 (long context 06:00:00)
 # 10 steps (the defaults): AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
 # Check first: RUNS=ov (AGENT=opencode), RUNS=pv (AGENT=pi) or RUNS=hv (AGENT=hermes) bash experiments/chonk-sc/check.sh
 # (same env as here).
