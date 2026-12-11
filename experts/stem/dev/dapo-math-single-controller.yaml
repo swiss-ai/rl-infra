@@ -24,10 +24,19 @@ grpo:
 
 # Weights go to vLLM shard to shard (nccl_reshard) instead of the default full-tensor broadcast: the broadcast
 # took 12.5-13.4 s per step in the debug run (job 5604287); SC handles a failed reshard refit and retries it.
+# NRL_XFERDTENSOR_PYTHON=1 on both sides (they must agree) takes NeMo-RL's Python reshard over plain NCCL send/recv:
+# the native nccl.m2n reshard needs NCCL device communicators, which Alps refuses (job 5605588: ncclDevCommCreate
+# invalid usage).
 policy:
   train_global_batch_size: 2048
+  megatron_cfg:
+    env_vars:
+      NRL_XFERDTENSOR_PYTHON: "1"
   generation:
     refit_transport: nccl_reshard
+    vllm_cfg:
+      env_vars:
+        NRL_XFERDTENSOR_PYTHON: "1"
 
 # The recipe's caps for 512 prompts, for 128: num_prompts_per_step x (lookahead 2 + 1).
 async_rl:
