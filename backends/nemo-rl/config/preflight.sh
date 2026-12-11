@@ -94,6 +94,12 @@ echo "  trainer: $([[ "${megatron}" == true ]] && echo "megatron TP$(r policy.me
 echo "  batch: ${prompts} prompts x ${gens} = $(( prompts * gens )) samples, global batch ${gbs} ($(( prompts * gens / gbs )) optimizer steps), micro-batch $(r policy.train_micro_batch_size)"
 echo "  length: total ${maxlen}, new tokens $(r policy.generation.max_new_tokens), packing ${packing} (train ${mb_tokens}, logprob ${lp_tokens} tokens)"
 echo "  grpo: ${max_steps:=$(r grpo.max_num_steps)} steps, val every $(r grpo.val_period) (start $(r grpo.val_at_start), end $(r grpo.val_at_end)), async ${async} (age $(r grpo.async_grpo.max_trajectory_age_steps), in-flight $(r grpo.async_grpo.in_flight_weight_updates))"
+# Validation on (any of the three) with no data.validation: NeMo-RL stops in setup unless a training dataset brings
+# its own validation split (a few built-in ones do), hence a warning.
+if [[ "$(r grpo.val_period)" =~ ^[1-9] || "$(r grpo.val_at_start)" == true || "$(r grpo.val_at_end)" == true ]] \
+    && [[ -z "$(r data.validation | grep -v '^null$')" ]]; then
+  warn "validation is on (val_period $(r grpo.val_period), start $(r grpo.val_at_start), end $(r grpo.val_at_end)) but data.validation is empty: NeMo-RL stops in setup unless the training dataset has its own validation split; set grpo.val_period=0"
+fi
 echo "  rewards: skip zero-advantage groups $(r grpo.skip_zero_advantage_groups), reward shaping $(r grpo.reward_shaping.enabled), truncated reward coefficient $(r grpo.reward_shaping.stop_properly_penalty_coef)"
 [[ -n "$(r policy.megatron_cfg.env_vars.FI_CXI_REQ_BUF_SIZE)" ]] && echo "  trainer rx buffers: request $(r policy.megatron_cfg.env_vars.FI_CXI_REQ_BUF_SIZE), overflow $(r policy.megatron_cfg.env_vars.FI_CXI_OFLOW_BUF_SIZE) bytes"
 echo "  loss: IS correction $(r loss_fn.use_importance_sampling_correction) ($(r loss_fn.truncated_importance_sampling_type) $(r loss_fn.truncated_importance_sampling_ratio)), KL $(r loss_fn.reference_policy_kl_penalty), clip $(r loss_fn.ratio_clip_min)/$(r loss_fn.ratio_clip_max), dual-clip $(r loss_fn.ratio_clip_c); advantage: normalized $(r grpo.normalize_rewards), leave-one-out $(r grpo.use_leave_one_out_baseline)"
