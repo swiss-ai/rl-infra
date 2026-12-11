@@ -10,8 +10,9 @@ The `fetch-*.sh` scripts in this directory are the original bundle builders from
 agent arrives on the read-only `/opt/rl-tools/<name>/<version>/` mount). They are kept as the
 record of how the bundles these images are built from were produced — the pinned versions,
 assets, sha256 digests and layouts — next to `build.sh`, which turns the same inputs into the
-images. Nothing on this branch invokes them; `build.sh` has its own pins and its own fetch
-paths. `fetch-chisel.sh` additionally documents where the node-side (arm64) client binary for
+images. `build.sh` invokes `fetch-openhands.sh` itself for the openhands image (it builds the
+bundle into `$WORK/openhands/` when `OPENHANDS_BUNDLE` is unset); the others it re-fetches with
+its own pins and its own fetch paths. `fetch-chisel.sh` additionally documents where the node-side (arm64) client binary for
 `CHISEL_DIR` comes from, which rl-infra's launcher no longer fetches itself.
 
 The images that are currently pulled from the registry are:
@@ -22,7 +23,7 @@ The images that are currently pulled from the registry are:
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/copilot:latest`
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/codex:latest`
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/claude-code:latest` (placeholder)
-- `rl-registry.swissai.svc.cscs.ch/rl-tools/openhands:latest` (placeholder)
+- `rl-registry.swissai.svc.cscs.ch/rl-tools/openhands:latest` (OpenHands SDK 1.66.0: python-build-standalone 3.12 + `openhands-sdk` + the coding tools, our reproducible bundle from fetch-openhands.sh; MIT)
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/antigravity:latest` (placeholder)
 
 Please notice the following:
@@ -46,7 +47,7 @@ mount point; the release's files sit unpacked in a directory named after the ver
 | `copilot:1.0.121` | `/1.0.121/copilot` (the x86_64 release asset `copilot-linux-x64.tar.gz`, unmodified; **PROPRIETARY**, the GitHub Copilot CLI License) | ~175 MB (175 MB) |
 | `codex:0.174.0` | `/0.174.0/codex` (the x86_64 release asset `codex-x86_64-unknown-linux-musl.tar.gz` — a static musl Rust binary, no Node/npm; **Apache-2.0**; the release tag is `rust-v<version>`) | ~279 MB (118 MB) |
 | `claude-code:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/anthropics/claude-code`); a placeholder, no binary, no pin | ~32 B |
-| `openhands:placeholder` | **only `/README.md` ("please fix me")** — the binary is unresolved (`github.com/All-Hands-AI/OpenHands`, MIT); a placeholder, no binary, no pin | ~32 B |
+| `openhands:1.66.0` | `/1.66.0/{python,site-packages}` our reproducible bundle (fetch-openhands.sh: python-build-standalone 3.12, `openhands-sdk` 1.66.0 + the coding tools, cross-installed for x86_64; 18,500 files, 455 MB) — MIT; the bundle's sha256 varies across build hosts (uv resolves the `>=` tool constraints), so `OPENHANDS_BUNDLE` names the tarball and no pin gates it | ~455 MB (145 MB) |
 | `antigravity:placeholder` | **only `/README.md` ("please fix me")** — the binary (`agy`) is unresolved (`github.com/google-antigravity/antigravity-cli`, proprietary); a placeholder, no binary, no pin | ~32 B |
 
 Each version directory also holds the upstream `LICENSE` (same tag) and `SHA256SUMS` of all its files.
@@ -63,7 +64,12 @@ PUSH_TO=<registry>/<project> WORK=... bash images/agent-bin/build.sh   # also pu
 
 `HERMES_BUNDLE` (required for the hermes image): the tarball `fetch-hermes.sh` writes — Hermes publishes no
 self-contained upstream release, so the image carries our bundle as the "release"; its sha256 varies across
-build hosts (fetch-hermes.sh prints it, not gates it), so no pin gates it here either. The copilot image
+build hosts (fetch-hermes.sh prints it, not gates it), so no pin gates it here either. The openhands image
+is the same idea: `fetch-openhands.sh` builds the bundle (python-build-standalone 3.12 + `openhands-sdk`
+1.66.0 + the coding tools, cross-installed for x86_64 with uv), and `build.sh` runs it itself into
+`$WORK/openhands/` when `OPENHANDS_BUNDLE` is unset (its `TMPDIR` stays off `/tmp`); the SDK prints its
+banner (`OpenHands SDK v1.66.0`) on import — the check greps it out of the read-only mount at
+`/opt/rl-tools/openhands/1.66.0/`. The copilot image
 fetches the official x86_64 release asset directly (`copilot-linux-x64.tar.gz`, the pinned sha256 in
 build.sh) — **never run the installer on an aarch64 host** (it would install the aarch64 binary, which
 cannot exec in the x86_64 sandboxes). The codex image is a placeholder: only a README.md ("please fix me"),

@@ -19,10 +19,12 @@ OPENCODE_VERSION="${OPENCODE_VERSION:-1.17.11}"
 PI_VERSION="${PI_VERSION:-1.5.2}"
 HERMES_VERSION="${HERMES_VERSION:-0.23.6}"
 COPILOT_VERSION="${COPILOT_VERSION:-1.0.121}"
+OPENHANDS_VERSION="${OPENHANDS_VERSION:-1.66.0}"
 
 # name:version -> sha256 of the release asset; add a line per new version.
-# hermes: no pin -- the bundle's sha256 varies across build hosts (fetch-hermes.sh prints it, not gates it)
-# codex, claude-code: no pin -- the placeholder images carry only a README (the binaries are unresolved)
+# hermes, openhands: no pin -- the bundle's sha256 varies across build hosts (fetch-hermes.sh /
+# fetch-openhands.sh print it, not gate it)
+# claude-code, antigravity: no pin -- the placeholder images carry only a README (the binaries are unresolved)
 declare -A SHA256=(
     [chisel:1.12.0]=f3f180f1d93aa72cce4e6386f98cc06569a0146fbd65eb4423cf83e6434bcfe6     # chisel_1.12.0_linux_amd64.gz
     [opencode:1.17.11]=36064327d5a3fba662264f5726f517eafa26d1aefb0d59bc95e66bddccf3497b  # opencode-linux-x64-baseline.tar.gz
@@ -76,11 +78,27 @@ spec() {
                  ASSET=; UNPACK=none; BIN=
                  LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (Anthropic); placeholder'
                  CHECK= ;;
-        # a placeholder: the binary is unresolved (All-Hands-AI/OpenHands, MIT); only a README
-        openhands) VERSION=placeholder; REPO=All-Hands-AI/OpenHands
-                 ASSET=; UNPACK=none; BIN=
-                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='MIT; placeholder'
-                 CHECK= ;;
+        # MIT (OpenHands/software-agent-sdk): no self-contained upstream release either -- the image
+        # carries our reproducible bundle (fetch-openhands.sh: python-build-standalone 3.12 +
+        # openhands-sdk + the coding tools, cross-installed for x86_64); the bundle's sha256 varies
+        # across build hosts (uv resolves the >= tool constraints), so no pin gates it (as hermes):
+        # OPENHANDS_BUNDLE overrides, else build.sh runs fetch-openhands.sh itself (its pinned
+        # python-build-standalone asset gates the interpreter; TMPDIR keeps its scratch off /tmp).
+        # The bundle's top-level members are python/ + site-packages/ (no wrapper dir), and the SDK
+        # prints its banner on import (stderr) -- the check greps it out of the read-only mount
+        openhands) VERSION="${OPENHANDS_VERSION}"; REPO=OpenHands/software-agent-sdk
+                 ASSET="openhands-sdk-linux-x86_64.tar.gz"; UNPACK=tar; BIN=
+                 RELEASE_TAG="v${VERSION}"
+                 MOUNT=/opt/rl-tools/openhands
+                 LICENSE_FILE=LICENSE; LICENSE_GREP='MIT License'; LICENSES=MIT
+                 CHECK="HOME=/tmp PYTHONPATH=./site-packages ./python/bin/python3 -c 'import openhands.sdk' 2>&1 | grep -o 'OpenHands SDK v[0-9.]*'"
+                 local ohdir="${WORK}/openhands"
+                 if [[ ! -s "${ohdir}/${VERSION}/${ASSET}" ]]; then
+                     mkdir -p "${ohdir}/tmp"
+                     OPENHANDS_DIR="${ohdir}" OPENHANDS_VERSION="${VERSION}" TMPDIR="${ohdir}/tmp" \
+                         bash "${HERE}/fetch-openhands.sh"
+                 fi
+                 LOCAL_ASSET="${OPENHANDS_BUNDLE:-${ohdir}/${VERSION}/${ASSET}}" ;;
         # a placeholder: the binary (agy) is unresolved (google-antigravity/antigravity-cli, proprietary);
         # only a README
         antigravity) VERSION=placeholder; REPO=google-antigravity/antigravity-cli
@@ -90,7 +108,8 @@ spec() {
         *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex, claude-code, openhands, antigravity)" >&2; exit 1 ;;
     esac
     SUM="${SHA256[$1:${VERSION}]:-}"
-    # the placeholders (codex, claude-code) carry no binary and no pin; hermes' bundle digest varies across build hosts
+    # the placeholders (claude-code, antigravity) carry no binary and no pin; the hermes and openhands
+    # bundle digests vary across build hosts
     if [[ "${UNPACK}" != none && -z "${LOCAL_ASSET:-}" ]]; then
         [[ -n "${SUM}" ]] || { echo "ERROR: no pinned sha256 for $1 ${VERSION}; add it to SHA256 in $0" >&2; exit 1; }
     fi
@@ -119,7 +138,7 @@ build_one() {
 
     local archive="${WORK}/${name}-${VERSION}.oci.tar"
 
-    # codex, claude-code: the placeholders carry only a README (the binaries are unresolved); no asset, no licence, no pin
+    # claude-code, antigravity: the placeholders carry only a README (the binaries are unresolved); no asset, no licence, no pin
     if [[ "${UNPACK}" == none ]]; then
         rm -rf "${ctx}"; mkdir -p "${ctx}/root"
         printf 'please fix me\n' > "${ctx}/root/README.md"
@@ -182,7 +201,8 @@ build_one() {
 
     if [[ "${SKIP_TEST:-0}" != 1 ]]; then
         # what a pod does: the image mounted read-only at a path, used from another container
-        local m="/opt/agent-bin/${name}"
+        # (MOUNT: the pod's real mount point when it differs from the default here)
+        local m="${MOUNT:-/opt/agent-bin/${name}}"
         podman run --rm --platform linux/amd64 --mount "type=image,source=${image},destination=${m}" "${TEST_IMAGE}" \
             sh -euc "cd ${m}/${VERSION}
                      echo \"files: \$(grep -c . SHA256SUMS), \$(du -sh . | cut -f1)\"
