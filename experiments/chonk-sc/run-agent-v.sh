@@ -157,10 +157,12 @@ done
 for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC COPILOT_VERSION COPILOT_TIMEOUT_SEC CODEX_VERSION CODEX_TIMEOUT_SEC; do
     [[ -z "${!v:-}" ]] || export "${v}"
 done
-# chisel: the client runs on the node (linux arm64, from CHISEL_DIR — staged by the agent-image
-# build on the agent-image-volumes branch, images/agent-bin); the server in each pod is Breithorn's
-# mounted linux amd64 binary (tunnel-sc.yaml). Every agent is mounted the same way (image volumes).
+# chisel: the client runs on the node (linux arm64, from CHISEL_DIR — fetched here by fetch-chisel.sh,
+# the repo's own launcher flow: the node client belongs to the repo, the pods' chisel to the images);
+# the server in each pod is Breithorn's mounted linux amd64 binary (tunnel-sc.yaml, the agent-image-volumes
+# OCI images at /opt/rl-tools/chisel/<version>/chisel). Every agent is mounted the same way (image volumes).
 export CHISEL_VERSION="${CHISEL_VERSION:-1.12.0}" CHISEL_DIR="${CHISEL_DIR:-${SCRATCH}/chisel}"
+bash "${APERTUS2_DIR}/fetch-chisel.sh"
 case "${AGENT}" in
     pi) AGENT_IN_POD="/opt/rl-tools/pi/${PI_VERSION:-1.5.2}/pi/pi (mounted)" ;;
     hermes) AGENT_IN_POD="/opt/rl-tools/hermes/${HERMES_VERSION:-0.23.6}/bin/hermes (mounted)" ;;

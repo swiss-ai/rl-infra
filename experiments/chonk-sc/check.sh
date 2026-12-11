@@ -160,7 +160,7 @@ if [[ "${AV_RUNS}" == 1 ]]; then
     echo "  note  chisel and the agent in the pods: Breithorn's read-only mounts under /opt/rl-tools (each pod checks they are there and logs their --version)"
     # the client runs on the node (GH200: linux arm64); the pods' chisel is mounted
     f="${CHISEL_DIR}/chisel_${CHISEL_VERSION:-1.12.0}_linux_arm64"
-    [[ -x "${f}" ]] && echo "  ok    chisel client for the node ${f}" || echo "  note  ${f} missing (the agent-image build on the agent-image-volumes branch fetches it: images/agent-bin)"
+    [[ -x "${f}" ]] && echo "  ok    chisel client for the node ${f}" || echo "  note  ${f} missing (run-agent-v.sh fetches it: fetch-chisel.sh, needs internet)"
     [[ -r "${RL_REGISTRY_CRED_FILE}" && -s "${RL_REGISTRY_CRED_FILE}" ]] && echo "  ok    registry credentials file ${RL_REGISTRY_CRED_FILE} (not read)" \
         || echo "  WARN  no registry credentials file ${RL_REGISTRY_CRED_FILE} (the verified images are private)"
     # long context: the KCP inputs (common.sh kcp_setup; experiments/long-context/setup-kcp.sh) and how the launchers

@@ -133,8 +133,8 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
   read-only into every sandbox (image volumes built from `images/agent-bin/` on branch `agent-image-volumes`, at
   `/opt/rl-tools/<name>/<version>/`); `tunnel-sc.yaml` and the agent overlays use them (Gym 0049, `pod_install` /
   `opencode_install`: `mounted`), nothing is uploaded. The chisel client runs on the training node, so `CHISEL_DIR`
-  must hold the node's architecture (linux arm64 on GH200; staged by the agent-image build on the agent-image-volumes
-  branch). A cluster without these mounts: mount the same images.
+  must hold the node's architecture (linux arm64 on GH200; staged by fetch-chisel.sh, the repo's launcher flow).
+  A cluster without these mounts: mount the same images.
 - **Another sandbox backend:** harbor_agent's sandbox environment uses Gym's sandbox providers; the tunnel needs
   the provider's `sandbox.endpoint(port)` to carry WebSockets. Only OpenSandbox has been tried.
 

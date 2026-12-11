@@ -18,7 +18,7 @@
 #     2026-11-27, the rl-infra images/agent-bin image volumes) at /opt/rl-tools/chisel/<version>/chisel; nothing is
 #     uploaded; only a missing binary fails the start, its --version is in the "model_tunnel ... up" log line.
 #   - on the node (client, linux arm64: Daint's GH200 nodes are aarch64): chisel_dir/chisel_<version>_linux_arm64,
-#     fetched by the agent-image build (images/agent-bin, the agent-image-volumes branch); the only one
+#     fetched by fetch-chisel.sh (the repo's own launcher flow, pinned sha256); the only one
 #     chisel_dir still has to provide.
 
 env:
