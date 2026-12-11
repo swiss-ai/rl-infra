@@ -1,6 +1,7 @@
 # STEM: DAPO-Math on MiniChonk after SFT with NeMo-RL's Single-Controller path (recipes/minichonk-single-controller.yaml),
 # the first SC trial. DAPO-Math-17K (deduplicated) alone in the math environment, graded on the claim frame; 128 prompts
-# x 16 answers per step (global batch 2,048), staleness 2, context 16K, 30 steps, a checkpoint every 10.
+# x 16 answers per step (global batch 2,048), staleness 2, context 16K, 30 steps, a checkpoint every 10; weights to vLLM
+# by nccl_reshard.
 #   DRY_RUN=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml   nodes, overrides, preflight; no job
 #   DEBUG=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml     3 steps, no checkpoints
 #   bash run.sh experts/stem/dev/dapo-math-single-controller.yaml             cheap: 1 trainer + 1 vLLM node
@@ -21,8 +22,12 @@ grpo:
   val_at_end: false
   val_period: 0
 
+# Weights go to vLLM shard to shard (nccl_reshard) instead of the default full-tensor broadcast: the broadcast
+# took 12.5-13.4 s per step in the debug run (job 5604287); SC handles a failed reshard refit and retries it.
 policy:
   train_global_batch_size: 2048
+  generation:
+    refit_transport: nccl_reshard
 
 # The recipe's caps for 512 prompts, for 128: num_prompts_per_step x (lookahead 2 + 1).
 async_rl:
