@@ -1,0 +1,34 @@
+# Experimental Qwen3.8 CQ policy. Requires a staged BF16 checkpoint and prepared datasets.
+# The 16-GPU topology follows the pinned NeMo-RL functional smoke; IF workload is unverified.
+defaults:
+  - ../base.yaml
+  - cq-judges.yaml
+cluster:
+  num_nodes: 4
+data:
+  shuffle: false
+policy:
+  max_total_sequence_length: 32768
+  generation:
+    max_new_tokens: 8192
+    vllm_cfg:
+      max_model_len: ${policy.max_total_sequence_length}
+  tokenizer:
+    chat_template: default
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 16
+  max_rollout_turns: 10
+  val_period: 5
+  max_val_samples: null
+  val_batch_size: null
+checkpointing:
+  checkpoint_must_save_by: 00:11:40:00
+  ft_keep_latest_k: 2
+recipe: experts/instruction-following/dev/recipes/qwen3.8-27b.yaml
+context: 32768
+size: ''
+job_time: '12:00:00'
+pydeps:
+  - flash-linear-attention==0.5.2
+  - fla-core==0.5.2
