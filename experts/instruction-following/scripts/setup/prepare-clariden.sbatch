@@ -29,6 +29,10 @@ export SCRATCH IMAGE_WORK="$APERTUS2_IMAGE_MASTER"
 bash "$EXPERT_DIR/scripts/setup/prepare_checkout.sh" "$NEMO_RL_DIR"
 export IFGYM_PREPARED_CHECKOUT=1
 SKIP_VLLM_IMAGE=1 bash "$BACKEND_DIR/setup/setup.sh"
+if [[ ${IFGYM_PREPARE_QWEN_COMPAT:-0} == 1 ]]; then
+    git -C "$BRIDGE_DIR" -c user.name=emma_anastassova -c user.email=emma_anastassova@epfl.ch am -3 \
+        "$EXPERT_DIR/scripts/setup/patches/0001-qwen-postprocess-compat.patch"
+fi
 bash "$BACKEND_DIR/setup/setup-gym.sh"
 if [[ -n "${IFGYM_PREPARE_EXPORT:-}" ]]; then
     export DST="$IFGYM_RUNTIME_ROOT/models/$(basename "$IFGYM_PREPARE_EXPORT")"

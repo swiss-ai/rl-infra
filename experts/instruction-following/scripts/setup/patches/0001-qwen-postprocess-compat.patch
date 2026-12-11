@@ -1,0 +1,42 @@
+From 83d2ba6cd191d0550f0c581badfa8fd9102c6ff1 Mon Sep 17 00:00:00 2001
+From: emma_anastassova <emma_anastassova@epfl.ch>
+Date: Fri, 11 Dec 2026 21:10:08 +0100
+Subject: [PATCH] match qwen post-processing to pinned megatron
+
+The pinned Megatron model accepts the padding mask in the decoder. Its post-processing method does not accept the newer padding and output processor keywords. Keep the decoder mask and reject unsupported optional features explicitly.
+---
+ .../bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py   | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py b/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+index 8fc570c6..45595b97 100644
+--- a/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
++++ b/src/megatron/bridge/models/qwen_vl/modelling_qwen3_vl/text_model.py
+@@ -250,6 +250,8 @@ class Qwen3VLGPTModel(GPTModel):
+         postprocess_packed_seq_params = (
+             _get_mtp_packed_seq_params(packed_seq_params) if self.mtp_process else packed_seq_params
+         )
++        if self.mtp_process or output_processor is not None or output_processor_context is not None:
++            raise RuntimeError("Qwen post-processing options require a newer Megatron-Core")
+         result = self._postprocess(
+             hidden_states=hidden_states,
+             input_ids=input_ids,
+@@ -262,15 +264,12 @@ class Qwen3VLGPTModel(GPTModel):
+             loss_mask=loss_mask,
+             decoder_input=decoder_input,
+             attention_mask=attention_mask,
+-            padding_mask=padding_mask,
+             inference_params=inference_params,
+             packed_seq_params=postprocess_packed_seq_params,
+             sequence_len_offset=sequence_len_offset,
+             runtime_gather_output=runtime_gather_output,
+             extra_block_kwargs=extra_block_kwargs,
+             inference_context=inference_context,
+-            output_processor=output_processor,
+-            output_processor_context=output_processor_context,
+         )
+ 
+         if _shadow_embedding:
+-- 
+2.43.0
+
