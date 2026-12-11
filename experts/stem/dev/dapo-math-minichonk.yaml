@@ -1,0 +1,51 @@
+# STEM: DAPO-Math on MiniChonk after SFT with NeMo-RL's usual GRPO loop (recipes/minichonk.yaml), the baseline of
+# dapo-math-single-controller.yaml: the same data, batch, length, staleness and steps, and the settings the Single
+# Controller refuses turned off here too (validation, reward shaping, skipping zero-advantage groups), so that the two
+# runs differ only in the controller. 128 prompts x 16 answers per step (global batch 2,048), context 16K, 30 steps.
+#   DRY_RUN=1 bash run.sh experts/stem/dev/dapo-math-minichonk.yaml   nodes, overrides, preflight; no job
+#   DEBUG=1 bash run.sh experts/stem/dev/dapo-math-minichonk.yaml     3 steps, no checkpoints
+#   bash run.sh experts/stem/dev/dapo-math-minichonk.yaml             cheap: 1 trainer + 1 vLLM node
+recipe: recipes/minichonk.yaml
+size: cheap
+context: 16384
+job_time: "10:00:00"
+
+grpo:
+  num_prompts_per_step: 128
+  max_num_steps: 30
+  max_num_epochs: 1
+  val_at_start: false
+  val_at_end: false
+  val_period: 0
+  skip_zero_advantage_groups: false
+  reward_shaping:
+    enabled: false
+
+policy:
+  train_global_batch_size: 2048
+
+checkpointing:
+  save_period: 10
+
+data:
+  _override_: true
+  max_input_seq_length: 4096
+  drop_long_prompts: true
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: false
+  train:
+    dataset_name: DAPOMath17K
+    deduplicate: true
+  validation: null
+  default:
+    prompt_file: null
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+    processor: apertus2_math_data_processor
+    env_name: math
+
+env:
+  math:
+    num_workers: 8
+    math_verify_impl: hf_math_verify
+    reward_frame: claim

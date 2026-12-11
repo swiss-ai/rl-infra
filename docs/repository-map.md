@@ -62,6 +62,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `stem/dev/gsm8k.yaml`, `stem/dev/dapo-math.yaml` | run | GSM8K and DAPO-Math on the pretraining checkpoint (the quick start) |
 | `stem/dev/gsm8k-sft.yaml`, `dapo-math-sft.yaml`, `dapo-gsm8k-sft.yaml` | run | The same on an SFT checkpoint; DAPO + GSM8K 70/30 mix |
 | `stem/dev/dapo-math-single-controller.yaml` | run | DAPO-Math on MiniChonk with NeMo-RL's Single-Controller path (`recipes/minichonk-single-controller.yaml`, `script: examples/run_grpo_single_controller.py`); no validation |
+| `stem/dev/dapo-math-minichonk.yaml` | run | Its baseline on the usual GRPO loop (`recipes/minichonk.yaml`): the same data, batch and steps, with what SC refuses turned off |
 | `stem/dev/chem-rdkit-sft.yaml`, `stem/dev/reasoning-gym-sft.yaml` | run | Single-environment tasks: chemistry alone, Reasoning Gym alone (older layout) |
 | `stem/archive/run5-32k-job1299180.yaml` | history | Run 5 at 32K (job 1299180) in the expert layout; its merged config equals the run's |
 | `stem/archive/stem-mix-run1.yaml` … `run5.yaml`, `-run3-base`, `-run3-sciworld`, `-enigmata`, `-openqa-judge` | history | Task files of the STEM runs 1-5 and their trials, as they ran |
