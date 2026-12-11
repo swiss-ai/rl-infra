@@ -1,0 +1,18 @@
+# One agent binary as a data-only image, mounted read-only into sandbox pods as a Kubernetes image volume.
+# Nothing runs from this image: no OS, no shell, no entrypoint; only the files build.sh staged under root/:
+#   /<version>/...         the release's files, unpacked (modes as in the release)
+#   /<version>/LICENSE     the upstream licence, from the same tag
+#   /<version>/SHA256SUMS  checksums of every file above, for `sha256sum -c` inside the pod
+# Versioned directories let one image carry several versions later, so an update never changes the files a
+# running training uses. Build with build.sh (it fetches and verifies the inputs, squashes to one layer).
+FROM scratch
+ARG NAME
+ARG VERSION
+ARG SOURCE
+ARG LICENSES
+LABEL org.opencontainers.image.title="${NAME}" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="${NAME} ${VERSION} (linux/amd64) as files for an image volume; mount it, do not run it" \
+      org.opencontainers.image.licenses="${LICENSES}" \
+      org.opencontainers.image.source="${SOURCE}"
+COPY root/ /
