@@ -371,7 +371,7 @@ index 000000000..111111111
 +        self._config_overlay = hermes_config or {}
 +        self._toolsets = toolsets
 +        self._install_method = hermes_install
-+        self._hermes_bin = str(hermes_bin) if mounted else HERMES_BIN
++        self._hermes_bin = str(hermes_bin)
 +
 +    @staticmethod
 +    def name() -> str:
