@@ -30,8 +30,9 @@ bash "$EXPERT_DIR/scripts/setup/prepare_checkout.sh" "$NEMO_RL_DIR"
 export IFGYM_PREPARED_CHECKOUT=1
 SKIP_VLLM_IMAGE=1 bash "$BACKEND_DIR/setup/setup.sh"
 if [[ ${IFGYM_PREPARE_QWEN_COMPAT:-0} == 1 ]]; then
-    git -C "$BRIDGE_DIR" -c user.name=emma_anastassova -c user.email=emma_anastassova@epfl.ch am -3 \
-        "$EXPERT_DIR/scripts/setup/patches/0001-qwen-postprocess-compat.patch"
+    patch="$EXPERT_DIR/scripts/setup/patches/0001-qwen-postprocess-compat.patch"
+    git -C "$BRIDGE_DIR" apply --index "$patch"
+    sha256sum "$patch" > "$IFGYM_RUNTIME_ROOT/qwen-bridge-patch.sha256"
 fi
 bash "$BACKEND_DIR/setup/setup-gym.sh"
 if [[ -n "${IFGYM_PREPARE_EXPORT:-}" ]]; then
