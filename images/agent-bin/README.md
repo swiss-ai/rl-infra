@@ -1,6 +1,19 @@
 # Agent Binaries as Image Volumes
 Instead of downloading the binary of the harness and `chisel` (reverse proxy) in every sandbox, they are already there.
 This is done by mounting images in `/opt/rl-tools/${name}`.
+
+## The fetch scripts (relocated from rl-infra `backends/nemo-rl/apertus2/`, 2026-12-11)
+
+The `fetch-*.sh` scripts in this directory are the original bundle builders from the rl-infra
+`chonk-sc-*` branches, relocated here when the upload distribution was removed from that repo
+(the OCI images replace it entirely: nothing is uploaded into the sandboxes any more, every
+agent arrives on the read-only `/opt/rl-tools/<name>/<version>/` mount). They are kept as the
+record of how the bundles these images are built from were produced — the pinned versions,
+assets, sha256 digests and layouts — next to `build.sh`, which turns the same inputs into the
+images. Nothing on this branch invokes them; `build.sh` has its own pins and its own fetch
+paths. `fetch-chisel.sh` additionally documents where the node-side (arm64) client binary for
+`CHISEL_DIR` comes from, which rl-infra's launcher no longer fetches itself.
+
 The images that are currently pulled from the registry are:
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/opencode:latest`
 - `rl-registry.swissai.svc.cscs.ch/rl-tools/pi:latest`
