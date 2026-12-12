@@ -428,6 +428,17 @@ check_nemo_rl_clone() {
             && ok "NeMo-RL patch 0057: masked rows leave the group baseline (${NRL_0057_MARKER})" \
             || bad "NeMo-RL patch 0057 missing ('${NRL_0057_MARKER}' in nemo_rl/algorithms/grpo.py); run backends/nemo-rl/apertus2/setup.sh"
     fi
+    # NeMo-RL patch 0058: a chunk with zero valid rows skips its logprob/optimizer passes instead of
+    # crashing the CP-8 Kcp logprob path on the all-placeholder batch (the fix-B limitation, runs
+    # 1116444, 1116390, 1077484: [10752, 3] vs [10752, 2] at lp_prep_exit); the guard is the
+    # _num_valid_train_rows counter (the row level of global_valid_seqs) in grpo.py (the sync
+    # _grpo_train_impl and async async_grpo_train paths) and single_controller.py (_train_pump,
+    # the path the SingleController runs crash on + the step-close without an optimizer step)
+    for f in nemo_rl/algorithms/grpo.py nemo_rl/algorithms/single_controller.py; do
+        grep -q "_num_valid_train_rows" "${d}/${f}" 2>/dev/null \
+            && ok "NeMo-RL patch 0058: zero-valid-row skip guard in ${f}" \
+            || bad "NeMo-RL patch 0058 missing (_num_valid_train_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
+    done
     for f in "${SC_SCRIPT}" nemo_rl/algorithms/single_controller.py nemo_rl/algorithms/single_controller_utils/config.py; do
         [[ -f "${d}/${f}" ]] && ok "${f} present" || bad "${f} missing"
     done

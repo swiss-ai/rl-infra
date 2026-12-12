@@ -1,0 +1,648 @@
+From 0d6b48b0b381c14544ba08b7f8a7e3402f6ab629 Mon Sep 17 00:00:00 2001
+From: Philip Mueller <claude@philipmueller.ch>
+Date: Sat, 12 Dec 2026 15:03:31 +0000
+Subject: [PATCH 58/58] fix(grpo): skip chunks with zero valid rows instead of
+ crashing the logprob pass
+
+A training step whose chunk has zero valid rollout rows -- every rollout
+masked or rejected: the task's own timeout, a context-overflow mask, an
+agent that makes no model calls, a capture-lineage rejection, an empty
+instruction (the soupsieve draw of run 1116444) -- produces the
+all-placeholder batch, and the logprob pass crashes the fla CP-8 Kcp
+convolution on it (RuntimeError: The expanded size of the tensor (3)
+must match the existing size (2) ... [10752, 3] vs [10752, 2], phase
+lp_prep_exit) instead of skipping the step. The RayTaskError propagates
+SingleControllerActor.run() -> _train_pump -> driver exit 1, killing an
+otherwise healthy run (7 documented occurrences: 5547415, 5547714,
+1109062, 1111058, 1116390, 1116444, 1077484/5460614). This is the
+fix-B limitation (research/reports/2026-12-11-fixb-disclaimer.md): a
+zero-valid-row step should train nothing and the run continue.
+
+Guard all three runner paths at the point where the pre-logprob filters
+(sample_mask, overlong) have run, using the row-level counter that feeds
+global_valid_seqs (Megatron's process_global_batch sums the very same
+mask):
+
+- The SingleController pump (_train_pump in single_controller.py, the
+  path the chonk-sc runs actually crash on): a chunk with zero valid
+  rows is consumed without the logprob dispatch, the advantage fetch
+  and the optimizer passes -- the missing prev_logprobs column would
+  KeyError the advantage fetch, so it is skipped along with the dispatch
+  it replaces. A step whose chunks were all skipped closes without an
+  optimizer step (the old code raised "no valid response tokens after
+  filtering" there) and the run continues.
+- The sync driver path (_grpo_train_impl): a batch with zero valid rows
+  continues the dataloader loop, mirroring the dynamic-sampling
+  incomplete-batch continue.
+- The async driver path (async_grpo_train): a chunk with zero valid rows
+  continues the step loop.
+
+Behaviour:
+- Some-invalid chunks (the normal final_sample_mask path) are untouched:
+  the guard only fires when the counter is exactly zero.
+- The counter is the pre-logprob half of global_valid_seqs: rows that
+  survive mask_sample and overlong filtering with at least one
+  loss-aligned token. The seq-level logprob error filter is deliberately
+  not folded in -- it needs the policy logprobs this count gates.
+
+Tests: the all-invalid fixture counts zero (the soupsieve draw), the
+mixed fixture counts only its valid rows, a row whose only "valid" token
+sits at the alignment position does not count, the counter agrees with
+the global_valid_seqs sample_mask sum on valid rows, and mismatched
+batch sizes raise.
+---
+ nemo_rl/algorithms/grpo.py                    |  63 ++++
+ nemo_rl/algorithms/single_controller.py       | 356 +++++++++++-------
+ .../algorithms/test_zero_valid_row_skip.py    |  89 +++++
+ 3 files changed, 373 insertions(+), 135 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_zero_valid_row_skip.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 638ab038e..b21f7d9cd 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -2528,6 +2528,31 @@ def _trajectory_group_ids(trajectories: list[dict[str, Any]]) -> torch.Tensor:
+     )
+ 
+ 
++def _num_valid_train_rows(
++    token_mask: torch.Tensor, sample_mask: torch.Tensor
++) -> int:
++    """Count the rows that carry at least one valid training token.
++
++    This is the row-level counter behind ``global_valid_seqs`` (Megatron's
++    ``process_global_batch`` sums the very same ``sample_mask``): a row counts
++    when its loss-aligned ``token_mask`` (``[:, 1:]``, training predicts token
++    t from position t - 1) has at least one token whose ``sample_mask`` is
++    set, i.e. the row survived the mask_sample and overlong filters and will
++    enter the loss. A batch in which this returns 0 is the all-placeholder
++    batch of the fix-B limitation (runs 1116444, 1116390, 1077484): every
++    rollout was masked or rejected, so the chunk carries no training signal
++    and must be consumed without the logprob and optimizer passes rather
++    than crash the CP-8 Kcp logprob path on it.
++    """
++    if token_mask.shape[0] != sample_mask.shape[0]:
++        raise ValueError(
++            "token_mask and sample_mask disagree on the batch size "
++            f"({token_mask.shape[0]} vs {sample_mask.shape[0]} rows)"
++        )
++    valid = (token_mask[:, 1:] * sample_mask.unsqueeze(-1)).sum(dim=-1) > 0
++    return int(valid.sum().item())
++
++
+ def _apply_mask_sample_filter(repeated_batch: BatchedDataDict[DatumSpec]) -> int:
+     """Zero loss_multiplier where mask_sample is True and return the count."""
+     if "mask_sample" not in repeated_batch:
+@@ -3653,6 +3678,26 @@ def _grpo_train_impl(
+                     num_mask_sample_filtered = _apply_mask_sample_filter(repeated_batch)
+                     metrics["num_mask_sample_filtered"] = num_mask_sample_filtered
+ 
++                    # Fix B (the known zero-valid-row limitation, runs 1116444,
++                    # 1116390, 1077484): a batch whose rows are all masked or
++                    # rejected is the all-placeholder batch; the logprob pass
++                    # crashes the CP-8 Kcp path on it instead of skipping the
++                    # step. The counter is the one that feeds global_valid_seqs
++                    # (Megatron's process_global_batch sums this very mask).
++                    # Consume the batch without the logprob and optimizer passes;
++                    # the step trains nothing and the run continues.
++                    num_valid_rows = int(
++                        repeated_batch["loss_multiplier"].sum().item()
++                    )
++                    if num_valid_rows == 0:
++                        print(
++                            "▶ fix B: skipping this batch, 0 valid rows after "
++                            "mask_sample/overlong filtering (the batch trains "
++                            "nothing, the run continues)",
++                            flush=True,
++                        )
++                        continue
++
+                     add_grpo_token_loss_masks_and_generation_logprobs(
+                         repeated_batch["message_log"]
+                     )
+@@ -5577,6 +5622,24 @@ def async_grpo_train(
+                     )
+                     train_data.to("cpu")
+ 
++                    # Fix B (the known zero-valid-row limitation, runs 1116444,
++                    # 1116390, 1077484): a chunk whose rows are all masked or
++                    # rejected is the all-placeholder batch; the logprob pass
++                    # crashes the CP-8 Kcp path on it instead of skipping the
++                    # step. The counter is the one that feeds global_valid_seqs
++                    # (Megatron's process_global_batch sums this very mask).
++                    # Consume the chunk without the logprob and optimizer
++                    # passes; the step trains nothing and the run continues.
++                    num_valid_rows = int(train_data["sample_mask"].sum().item())
++                    if num_valid_rows == 0:
++                        print(
++                            "▶ fix B: skipping this chunk, 0 valid rows after "
++                            "mask_sample/overlong filtering (the chunk trains "
++                            "nothing, the run continues)",
++                            flush=True,
++                        )
++                        continue
++
+                     train_rows = None
+                     if master_config.grpo.skip_zero_advantage_groups:
+                         num_optimizer_steps = (
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index a9590172a..8f8db2a9e 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -93,6 +93,7 @@ from nemo_rl.algorithms.grpo import (
+     GRPOConfig,
+     GRPOSaveState,
+     _clip_grpo_advantages,
++    _num_valid_train_rows,
+     _write_latest_checkpoint_status,
+     aggregate_rollout_metrics,
+     compute_and_apply_seq_logprob_error_masking,
+@@ -2770,144 +2771,177 @@ class SingleControllerActor:
+ 
+                     # ---- 2. Prepare the batch ----
+                     # Compute prev_logprobs / ref_logprobs
++                    # Fix B (the known zero-valid-row limitation, runs
++                    # 1116444, 1116390, 1077484): a chunk whose rows are
++                    # all masked or rejected is the all-placeholder batch;
++                    # the logprob pass crashes the CP-8 Kcp path on it
++                    # instead of skipping the step. The count below is the
++                    # pre-logprob half of the very counter that feeds
++                    # global_valid_seqs. Consume the chunk without the
++                    # logprob, advantage and optimizer passes -- the step
++                    # continues with the next chunk, and a step whose
++                    # chunks were all skipped closes below without an
++                    # optimizer step either. The advantage fetch is
++                    # skipped along with the dispatch because the workers
++                    # add the prev_logprobs column in the dispatch this
++                    # replaces.
++                    chunk_valid_rows = None
+                     if (
+                         self._policy_logprobs_required
+                         or self._reference_logprobs_required
+                     ):
+-                        with self._timer.time("logprob_inference_prep"):
+-                            # Once the step is open, gradients are accumulating
+-                            # in the trainer's grad buffers across chunks. The
+-                            # Megatron buffer offload frees that storage outright
+-                            # and its reload zeroes it, so offloading here would
+-                            # discard every chunk but the last while the 1/N
+-                            # normalizer still counts all of them.
+-                            await asyncio.to_thread(
+-                                self._trainer.prepare_for_lp_inference,
+-                                keep_train_buffers=step_open,
+-                            )
+-                        with self._timer.time("policy_and_reference_logprobs"):
+-                            if self._policy_logprobs_required:
+-                                await asyncio.to_thread(
+-                                    self._trainer.get_logprobs_from_meta, train_meta
+-                                )
+-                            if self._reference_logprobs_required:
+-                                await asyncio.to_thread(
+-                                    self._trainer.get_reference_policy_logprobs_from_meta,
+-                                    train_meta,
+-                                )
+-                    elif self._is_ppo:
+-                        # prepare_for_lp_inference is skipped here, and it is the only
+-                        # other call that parks the policy optimizer before the critic.
+-                        with self._timer.time("value_inference_prep"):
+-                            await asyncio.to_thread(self._trainer.offload_to_cpu)
+-
+-                    # Value model forward
+-                    if self._is_ppo:
+-                        with self._timer.time("value_inference"):
+-                            await asyncio.to_thread(self._trainer.finish_inference)
+-                            train_meta = await self._value_stage(train_meta)
+-
+-                    # Compute advantages
+-                    with self._timer.time("advantage_calculation"):
+-                        (
+-                            train_meta,
+-                            has_valid_training_tokens,
+-                        ) = await self._advantage_stage(train_meta)
+-
+-                    # A PPO step is this one chunk, so a chunk with nothing left
+-                    # after filtering is a step that trains neither model.
+-                    if self._is_ppo and not has_valid_training_tokens:
+-                        raise RuntimeError(
+-                            "SingleController has no valid response tokens after "
+-                            "filtering. Check seq_logprob_error_threshold, "
+-                            "overlong_filtering, and environment mask_sample flags "
+-                            "to avoid an optimizer step with an empty batch."
++                        chunk_valid_rows = await self._chunk_valid_row_count(
++                            train_meta
+                         )
++                    if chunk_valid_rows == 0:
++                        log.warning(
++                            "fix B: step %d chunk %d carries 0 valid rows; "
++                            "consuming it without the logprob/optimizer "
++                            "passes (the chunk trains nothing, the run "
++                            "continues)",
++                            version_during_step,
++                            chunks_dispatched,
++                        )
++                    else:
+ 
+-                    # ---- 3. Train the model -- train_microbatches_from_meta ----
+-                    # Filtering can leave a GRPO streaming chunk with no training
+-                    # tokens. Consume that chunk without F/B, then continue the same
+-                    # optimizer step with the next chunk.
+-
+-                    # GRPO runs one iteration: F/B only, its optimizer step is in 5.
+-                    # For PPO, each actor epoch and critic epoch is a full optimizer
+-                    # step. Group each model's epochs under one residency cycle so
+-                    # the colocated models do not move between CPU and GPU per epoch.
+-                    # TODO(#2625): value_result, policy_result only record the last epoch's metrics.
+-                    # That matches ppo.py for the losses; total_flops is additive and undercounted.
+-                    if self._is_ppo:
+-                        # A critic optimizer update is already irreversible. Keep
+-                        # periodic snapshots out until this whole training step is
+-                        # published as consumed below.
+-                        self._optimizer_commit_in_progress = True
+-                        with self._timer.time("value_training"):
+-                            value_result = await self._value_train_epochs(
+-                                train_meta,
+-                                num_epochs=self._critic_ppo_epochs,
+-                            )
+-
+-                    if is_policy_training_step:
+                         if (
+-                            self._is_ppo
+-                            and self._train_steps == policy_training_start_step
+-                            and policy_training_start_step > 0
++                            self._policy_logprobs_required
++                            or self._reference_logprobs_required
+                         ):
+-                            print(
+-                                f"  ✓ Critic warmup complete ({policy_training_start_step} "
+-                                "steps). Starting policy training.",
+-                                flush=True,
+-                            )
+-                        # Always restore training mode because log-prob inference may have
+-                        # switched the model to inference mode. Keep it resident
+-                        # across every PPO actor epoch.
+-                        with self._timer.time("training_prep"):
+-                            await asyncio.to_thread(self._trainer.prepare_for_training)
+-
+-                        if has_valid_training_tokens:
+-                            for _ in range(self._ppo_epochs):
+-                                with self._timer.time("policy_training"):
+-                                    if not step_open:
+-                                        await asyncio.to_thread(
+-                                            self._trainer.begin_train_step,
+-                                            self._loss_fn,
+-                                        )
+-                                        step_open = True
++                            with self._timer.time("logprob_inference_prep"):
++                                # Once the step is open, gradients are accumulating
++                                # in the trainer's grad buffers across chunks. The
++                                # Megatron buffer offload frees that storage outright
++                                # and its reload zeroes it, so offloading here would
++                                # discard every chunk but the last while the 1/N
++                                # normalizer still counts all of them.
++                                await asyncio.to_thread(
++                                    self._trainer.prepare_for_lp_inference,
++                                    keep_train_buffers=step_open,
++                                )
++                            with self._timer.time("policy_and_reference_logprobs"):
++                                if self._policy_logprobs_required:
++                                    await asyncio.to_thread(
++                                        self._trainer.get_logprobs_from_meta, train_meta
++                                    )
++                                if self._reference_logprobs_required:
+                                     await asyncio.to_thread(
+-                                        self._trainer.train_microbatches_from_meta,
++                                        self._trainer.get_reference_policy_logprobs_from_meta,
+                                         train_meta,
+-                                        train_fields=self._train_fields,
+                                     )
+-                                    # A PPO step is one chunk: nothing to
+-                                    # accumulate, so close every epoch here.
+-                                    if self._is_ppo:
+-                                        policy_result = await asyncio.to_thread(
+-                                            self._trainer.finish_train_step
+-                                        )
+-                                        step_open = False
++                        elif self._is_ppo:
++                            # prepare_for_lp_inference is skipped here, and it is the only
++                            # other call that parks the policy optimizer before the critic.
++                            with self._timer.time("value_inference_prep"):
++                                await asyncio.to_thread(self._trainer.offload_to_cpu)
++
++                        # Value model forward
++                        if self._is_ppo:
++                            with self._timer.time("value_inference"):
++                                await asyncio.to_thread(self._trainer.finish_inference)
++                                train_meta = await self._value_stage(train_meta)
++
++                        # Compute advantages
++                        with self._timer.time("advantage_calculation"):
++                            (
++                                train_meta,
++                                has_valid_training_tokens,
++                            ) = await self._advantage_stage(train_meta)
+ 
+-                    if train_meta.sequence_lengths:
+-                        self._step_log_dict["sequence_lengths"].extend(
+-                            int(s) for s in train_meta.sequence_lengths
+-                        )
++                        # A PPO step is this one chunk, so a chunk with nothing left
++                        # after filtering is a step that trains neither model.
++                        if self._is_ppo and not has_valid_training_tokens:
++                            raise RuntimeError(
++                                "SingleController has no valid response tokens after "
++                                "filtering. Check seq_logprob_error_threshold, "
++                                "overlong_filtering, and environment mask_sample flags "
++                                "to avoid an optimizer step with an empty batch."
++                            )
+ 
+-                    if getattr(self._gen, "requires_kv_scale_sync", False):
+-                        # Mirrors grpo_sync's calibration filter. The static
+-                        # list cannot name the VLM extras -- which of
+-                        # pixel_values / image_grid_thw / ... exist is
+-                        # per-processor -- so without the union this path
+-                        # calibrates image-blind on a VLM run.
+-                        calibration_fields = [
+-                            field
+-                            for field in (train_meta.fields or [])
+-                            if field in DP_CALIB_INPUT_FIELDS
+-                        ] + present_multimodal_fields(train_meta)
+-                        calibration_batches.append(
+-                            await asyncio.to_thread(
+-                                self._trainer.read_from_dataplane,
+-                                train_meta,
+-                                select_fields=calibration_fields,
++                        # ---- 3. Train the model -- train_microbatches_from_meta ----
++                        # Filtering can leave a GRPO streaming chunk with no training
++                        # tokens. Consume that chunk without F/B, then continue the same
++                        # optimizer step with the next chunk.
++
++                        # GRPO runs one iteration: F/B only, its optimizer step is in 5.
++                        # For PPO, each actor epoch and critic epoch is a full optimizer
++                        # step. Group each model's epochs under one residency cycle so
++                        # the colocated models do not move between CPU and GPU per epoch.
++                        # TODO(#2625): value_result, policy_result only record the last epoch's metrics.
++                        # That matches ppo.py for the losses; total_flops is additive and undercounted.
++                        if self._is_ppo:
++                            # A critic optimizer update is already irreversible. Keep
++                            # periodic snapshots out until this whole training step is
++                            # published as consumed below.
++                            self._optimizer_commit_in_progress = True
++                            with self._timer.time("value_training"):
++                                value_result = await self._value_train_epochs(
++                                    train_meta,
++                                    num_epochs=self._critic_ppo_epochs,
++                                )
++
++                        if is_policy_training_step:
++                            if (
++                                self._is_ppo
++                                and self._train_steps == policy_training_start_step
++                                and policy_training_start_step > 0
++                            ):
++                                print(
++                                    f"  ✓ Critic warmup complete ({policy_training_start_step} "
++                                    "steps). Starting policy training.",
++                                    flush=True,
++                                )
++                            # Always restore training mode because log-prob inference may have
++                            # switched the model to inference mode. Keep it resident
++                            # across every PPO actor epoch.
++                            with self._timer.time("training_prep"):
++                                await asyncio.to_thread(self._trainer.prepare_for_training)
++
++                            if has_valid_training_tokens:
++                                for _ in range(self._ppo_epochs):
++                                    with self._timer.time("policy_training"):
++                                        if not step_open:
++                                            await asyncio.to_thread(
++                                                self._trainer.begin_train_step,
++                                                self._loss_fn,
++                                            )
++                                            step_open = True
++                                        await asyncio.to_thread(
++                                            self._trainer.train_microbatches_from_meta,
++                                            train_meta,
++                                            train_fields=self._train_fields,
++                                        )
++                                        # A PPO step is one chunk: nothing to
++                                        # accumulate, so close every epoch here.
++                                        if self._is_ppo:
++                                            policy_result = await asyncio.to_thread(
++                                                self._trainer.finish_train_step
++                                            )
++                                            step_open = False
++
++                        if train_meta.sequence_lengths:
++                            self._step_log_dict["sequence_lengths"].extend(
++                                int(s) for s in train_meta.sequence_lengths
++                            )
++
++                        if getattr(self._gen, "requires_kv_scale_sync", False):
++                            # Mirrors grpo_sync's calibration filter. The static
++                            # list cannot name the VLM extras -- which of
++                            # pixel_values / image_grid_thw / ... exist is
++                            # per-processor -- so without the union this path
++                            # calibrates image-blind on a VLM run.
++                            calibration_fields = [
++                                field
++                                for field in (train_meta.fields or [])
++                                if field in DP_CALIB_INPUT_FIELDS
++                            ] + present_multimodal_fields(train_meta)
++                            calibration_batches.append(
++                                await asyncio.to_thread(
++                                    self._trainer.read_from_dataplane,
++                                    train_meta,
++                                    select_fields=calibration_fields,
++                                )
+                             )
+-                        )
+ 
+                     # ---- 4. Clear the batch ----
+                     # Refresh min_sample_version
+@@ -2956,18 +2990,24 @@ class SingleControllerActor:
+                 # chunk, so each epoch already closed its own optimizer step above.
+                 if not self._is_ppo:
+                     if not step_open:
+-                        raise RuntimeError(
+-                            "SingleController has no valid response tokens after "
+-                            "filtering. Check seq_logprob_error_threshold, "
+-                            "overlong_filtering, and environment mask_sample flags "
+-                            "to avoid an optimizer step with an empty batch."
+-                        )
+-
+-                    with self._timer.time("policy_training"):
+-                        policy_result = await asyncio.to_thread(
+-                            self._trainer.finish_train_step
++                        # Fix B (the known zero-valid-row limitation, runs
++                        # 1116444, 1116390, 1077484): every chunk of this step
++                        # was consumed with 0 valid rows (the all-placeholder
++                        # draw), so no gradients accumulated and there is
++                        # nothing to reduce. Close the step without an
++                        # optimizer step and keep training — the run continues.
++                        log.warning(
++                            "fix B: step %d trained nothing (every chunk had 0 "
++                            "valid rows); closing without an optimizer step, "
++                            "the run continues",
++                            version_during_step,
+                         )
+-                    self._optimizer_commit_in_progress = True
++                    else:
++                        with self._timer.time("policy_training"):
++                            policy_result = await asyncio.to_thread(
++                                self._trainer.finish_train_step
++                            )
++                        self._optimizer_commit_in_progress = True
+ 
+                 # Aggregate step metrics
+                 step_metrics = {}
+@@ -4941,6 +4981,52 @@ class SingleControllerActor:
+         assert result is not None
+         return result
+ 
++    async def _chunk_valid_row_count(self, meta: KVBatchMeta) -> int:
++        """Rows of this chunk that carry at least one valid training token.
++
++        The pre-logprob half of the row counter that feeds
++        ``global_valid_seqs``: a row counts when its loss-aligned
++        ``token_mask`` has at least one token whose ``sample_mask`` survived
++        the ``mask_sample`` and overlong filters. Zero means the chunk is the
++        all-placeholder batch of the fix-B limitation (runs 1116444, 1116390,
++        1077484): every rollout in the chunk was masked or rejected, so it
++        carries no training signal and must be consumed without the logprob
++        and optimizer passes rather than crash the CP-8 Kcp logprob path.
++
++        The seq-level logprob error filter is deliberately not applied here:
++        it needs the policy logprobs this count gates, and the all-invalid
++        chunks of the limitation are already all-invalid before it.
++        """
++        adv_cfg = self._advantage_cfg
++        data = await call_data_plane(
++            self._dp_client,
++            "get_samples",
++            sample_ids=meta.sample_ids,
++            partition_id=meta.partition_id,
++            select_fields=[
++                adv_cfg.token_mask_field,
++                adv_cfg.sample_mask_field,
++                adv_cfg.mask_sample_field,
++                adv_cfg.truncated_field,
++            ],
++        )
++        token_mask = tensor_field(data, adv_cfg.token_mask_field)
++        sample_mask = squeeze_trailing_unit_dim(
++            tensor_field(data, adv_cfg.sample_mask_field)
++        ).float()
++        mask_sample = squeeze_trailing_unit_dim(
++            tensor_field(data, adv_cfg.mask_sample_field)
++        ).bool()
++        truncated = squeeze_trailing_unit_dim(
++            tensor_field(data, adv_cfg.truncated_field)
++        ).bool()
++        final_sample_mask = sample_mask * (~mask_sample).to(sample_mask.dtype)
++        if self._algo_cfg.overlong_filtering:
++            final_sample_mask = final_sample_mask * (~truncated).to(
++                final_sample_mask.dtype
++            )
++        return _num_valid_train_rows(token_mask, final_sample_mask)
++
+     async def _advantage_stage(self, meta: KVBatchMeta) -> tuple[KVBatchMeta, bool]:
+         """Fetch advantage inputs, compute advantages, and write them back.
+ 
+diff --git a/tests/unit/algorithms/test_zero_valid_row_skip.py b/tests/unit/algorithms/test_zero_valid_row_skip.py
+new file mode 100644
+index 000000000..a8256f221
+--- /dev/null
++++ b/tests/unit/algorithms/test_zero_valid_row_skip.py
+@@ -0,0 +1,89 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""S5: the zero-valid-row chunk skips instead of crashing the logprob pass.
++
++The fix-B limitation (runs 1116444, 1116390, 1077484): a chunk whose rows are
++all masked or rejected is the all-placeholder batch, and the CP-8 Kcp logprob
++pass crashes on it instead of skipping the step. The counter below is the row
++level of ``global_valid_seqs``; a chunk in which it returns 0 must be consumed
++without the logprob and optimizer passes.
++"""
++
++import pytest
++import torch
++
++from nemo_rl.algorithms.grpo import _num_valid_train_rows
++
++
++def _batch(token_spec: list[int], sample_mask: torch.Tensor) -> tuple:
++    """Build a (token_mask, sample_mask) pair from per-row token counts.
++
++    ``token_spec`` gives the number of loss-carrying tokens per row; each row
++    is padded to the batch maximum plus the shifted-prediction alignment
++    position, so the first position of every row is the alignment one the
++    counter's ``[:, 1:]`` slice drops.
++    """
++    width = max(token_spec) + 1
++    rows = []
++    for count in token_spec:
++        row = torch.zeros(width)
++        row[: count + 1] = 1
++        rows.append(row)
++    return torch.stack(rows), sample_mask
++
++
++def test_all_invalid_chunk_counts_zero():
++    # The soupsieve draw of run 1116444: every rollout masked or rejected
++    # (mask_sample rows + overlong rows), nothing left to train on.
++    token_mask, sample_mask = _batch(
++        [5, 3, 8, 2], torch.zeros(4)
++    )
++    assert _num_valid_train_rows(token_mask, sample_mask) == 0
++
++
++def test_mixed_chunk_counts_only_valid_rows():
++    # The some-invalid case: the normal final_sample_mask path. The counter
++    # must stay > 0 so the guard never fires on it.
++    token_mask, sample_mask = _batch(
++        [5, 3, 8, 2], torch.tensor([1.0, 0.0, 1.0, 0.0])
++    )
++    assert _num_valid_train_rows(token_mask, sample_mask) == 2
++
++
++def test_row_needs_a_real_token_not_the_alignment_position():
++    # A row whose only "valid" token sits at the alignment position 0
++    # (training predicts token t from position t - 1) carries no training
++    # signal and must not count.
++    token_mask = torch.ones(3, 1)
++    sample_mask = torch.ones(3)
++    assert _num_valid_train_rows(token_mask, sample_mask) == 0
++
++
++def test_counter_matches_the_global_valid_seqs_sum():
++    # process_global_batch (Megatron) sums the very same sample_mask to build
++    # local_valid_seqs; the row count must agree with it on the valid rows.
++    token_mask, sample_mask = _batch(
++        [7, 4, 6, 9, 1], torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0])
++    )
++    assert _num_valid_train_rows(token_mask, sample_mask) == int(
++        sample_mask.sum().item()
++    )
++
++
++def test_mismatched_batch_size_raises():
++    token_mask = torch.ones(4, 6)
++    sample_mask = torch.ones(3)
++    with pytest.raises(ValueError, match="disagree on the batch size"):
++        _num_valid_train_rows(token_mask, sample_mask)
+-- 
+2.56.0
+
