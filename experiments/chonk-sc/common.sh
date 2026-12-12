@@ -461,6 +461,20 @@ check_nemo_rl_clone() {
             && ok "NeMo-RL patch 0059: divisibility pad in ${f}" \
             || bad "NeMo-RL patch 0059 missing (_pad_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
     done
+    # NeMo-RL patch 0060 (from kpitas/test_opencode, his 0059): async vLLM generation pauses
+    # (mode="keep", clear_cache=recompute_kv_cache_after_weight_updates) immediately before
+    # the _sync_weights refit collective and resumes in a finally -- async engines scheduling
+    # forward passes while DP/EP ranks enter the refit broadcast deadlock NCCL AB-BA
+    # (EngineDeadError/RefitAborted, his DP=4/EP=4 Clariden nodes); the pause/resume is scoped
+    # to the refit leader workers when the refit membership excludes dead shards. On our sync
+    # sampler (in_order, lookahead 0) nothing is in flight at _sync_weights: a cheap no-op
+    # that also folds the KV reset into the pause; load-bearing for the async run C
+    grep -q "_should_pause_generation_for_refit" "${d}/nemo_rl/algorithms/single_controller.py" 2>/dev/null \
+        && ok "NeMo-RL patch 0060: generation pauses around the refit (_should_pause_generation_for_refit)" \
+        || bad "NeMo-RL patch 0060 missing (_should_pause_generation_for_refit in nemo_rl/algorithms/single_controller.py); run backends/nemo-rl/apertus2/setup.sh"
+    grep -q "pause_generation_async.remote" "${d}/nemo_rl/models/generation/vllm/vllm_generation.py" 2>/dev/null \
+        && ok "NeMo-RL patch 0060: the pause scoped to the refit leader workers" \
+        || bad "NeMo-RL patch 0060 missing (pause_generation_async.remote in nemo_rl/models/generation/vllm/vllm_generation.py); run backends/nemo-rl/apertus2/setup.sh"
     for f in "${SC_SCRIPT}" nemo_rl/algorithms/single_controller.py nemo_rl/algorithms/single_controller_utils/config.py; do
         [[ -f "${d}/${f}" ]] && ok "${f} present" || bad "${f} missing"
     done
@@ -604,6 +618,18 @@ check_gym_capture() {
     grep -q "def _stream_served_response" "${g}/nemo_gym/base_responses_api_model.py" 2>/dev/null \
         && ok "Gym patch 0023: streaming requests are replayed as SSE under capture" \
         || bad "Gym patch 0023 missing (_stream_served_response in nemo_gym/base_responses_api_model.py)"
+    # 0064 (from kpitas/test_opencode, his 0050): all turns of a rollout land on the same vLLM DP
+    # engine -- the capture middleware binds the /ng-rollout/<id>/ prefix into rollout_context
+    # (base_responses_api_model.py, __call__ -> _call_http) and _resolve_client hashes
+    # rollout_id -> x-session-id header -> session cookie (vllm_model/app.py). Without it a
+    # cookie-less client (every in-pod harness through the tunnel: OpenCode/Bun, pi, hermes,
+    # copilot, codex, openhands) gets a fresh session UUID each turn, a random engine per turn
+    # whenever len(_clients) > 1, and the engine prefix cache never hits -- the whole history
+    # re-prefilled every turn (calls_per_rollout 8-34 at 64K)
+    grep -q "async def _call_http" "${g}/nemo_gym/base_responses_api_model.py" 2>/dev/null \
+        && grep -q "current_rollout_id" "${g}/responses_api_models/vllm_model/app.py" 2>/dev/null \
+        && ok "Gym patch 0064: rollout-sticky vLLM engine routing (rollout_context in the middleware, rollout_id in _resolve_client)" \
+        || bad "Gym patch 0064 missing (_call_http in nemo_gym/base_responses_api_model.py, current_rollout_id in responses_api_models/vllm_model/app.py)"
     for f in nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
              responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml; do
         [[ -f "${g}/${f}" ]] && ok "${f} present" || bad "${f} missing (OpenSandbox commits, setup-gym.sh)"
