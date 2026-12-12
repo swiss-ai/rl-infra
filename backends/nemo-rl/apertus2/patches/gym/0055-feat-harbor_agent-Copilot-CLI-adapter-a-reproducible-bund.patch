@@ -3,7 +3,7 @@ new file mode 100644
 index 000000000..111111111
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,208 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
