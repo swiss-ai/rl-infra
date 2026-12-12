@@ -7,7 +7,11 @@
 # (train_data_step*.jsonl under logger.log_dir), or the run already has a checkpoint
 # (step_* under checkpointing.checkpoint_dir), so a resumed attempt that fails in its first
 # step is retried too. A failure before any of that is taken as a setup or configuration
-# error and not retried. Without a logger.log_dir argument, running for DRIVER_RETRY_MIN_S
+# error and not retried, with one exception: a crash in UCCL-EP's CXI setup at the first
+# training step (a segfault in CxiTransport::init, inside libfabric's domain creation, on a
+# random trainer rank; seen in 2 of about 15 runs with UCCL-EP in December 2026) is retried,
+# and the retry runs with grpo.val_at_start=false (the failed attempt logged the step-0
+# validation already). Without a logger.log_dir argument, running for DRIVER_RETRY_MIN_S
 # (default 1800 s) counts instead.
 # Before a retry it waits until Ray reports all GPUs free again. NeMo-RL measures
 # checkpoint_must_save_by from the driver's own start, so a retry gets that override
@@ -20,6 +24,7 @@ set -uo pipefail
 RETRIES="${DRIVER_RETRIES:-2}"
 MIN_S="${DRIVER_RETRY_MIN_S:-1800}"
 KEY=checkpointing.checkpoint_must_save_by
+UCCL_CRASH="in CxiTransport::init"
 deadline_s=""
 log_dir=""
 ckpt_dir=""
@@ -35,6 +40,7 @@ for a in "$@"; do
   [[ "${a}" == logger.log_dir=* ]] && log_dir="${a#*=}"
   [[ "${a}" == checkpointing.checkpoint_dir=* ]] && ckpt_dir="${a#*=}"
 done
+job_dir="$(dirname "$(readlink -f /proc/$$/fd/1)")"
 total_steps=0
 marker="$(mktemp)"
 trap 'rm -f "${marker}"' EXIT
@@ -42,23 +48,32 @@ attempt=0
 while true; do
   start=${SECONDS}
   touch "${marker}"
+  crashes_before="$(grep -c "${UCCL_CRASH}" "${job_dir}/ray-driver.log" 2>/dev/null)"
   echo "[driver_retry] attempt ${attempt} started $(date +%FT%T)"
   "$@"
   rc=$?
   ran=$(( SECONDS - start ))
   echo "[driver_retry] attempt ${attempt} exited with ${rc} after ${ran}s"
   (( rc == 0 )) && exit 0
-  job_dir="$(dirname "$(readlink -f /proc/$$/fd/1)")"
   if [[ -f "${job_dir}/ray-driver.log" ]]; then
     echo "[driver_retry] failure report: $(bash "$(dirname "$0")/failure_report.sh" "${job_dir}" "${log_dir}" "${marker}" "${attempt}")"
   fi
+  crashes_after="$(grep -c "${UCCL_CRASH}" "${job_dir}/ray-driver.log" 2>/dev/null)"
+  uccl_crash=0
+  (( ${crashes_after:-0} > ${crashes_before:-0} )) && uccl_crash=1
   if (( attempt >= RETRIES )); then echo "[driver_retry] no retries left"; exit "${rc}"; fi
   if [[ -n "${log_dir}" ]]; then
     steps=$(find "${log_dir}" -name 'train_data_step*.jsonl' -newer "${marker}" 2>/dev/null | wc -l)
     total_steps=$(( total_steps + steps ))
     ckpts=$(ls -d "${ckpt_dir:-/nonexistent}"/step_* 2>/dev/null | wc -l)
     echo "[driver_retry] attempt ${attempt} completed ${steps} training step(s) before failing (${total_steps} in this allocation, ${ckpts} checkpoint(s) in the run)"
-    if (( total_steps == 0 && ckpts == 0 )); then echo "[driver_retry] no step completed and no checkpoint yet, not retrying"; exit "${rc}"; fi
+    if (( total_steps == 0 && ckpts == 0 )); then
+      if (( uccl_crash )); then
+        echo "[driver_retry] the attempt crashed in UCCL-EP's CXI setup (${UCCL_CRASH}); retrying without the step-0 validation"
+      else
+        echo "[driver_retry] no step completed and no checkpoint yet, not retrying"; exit "${rc}"
+      fi
+    fi
   elif (( ran < MIN_S )); then
     echo "[driver_retry] failed within ${MIN_S}s, not retrying"; exit "${rc}"
   fi
@@ -80,5 +95,13 @@ while true; do
     done
     set -- "${args[@]}"
     echo "[driver_retry] ${KEY}=${new} for this attempt"
+  fi
+  if (( uccl_crash )); then
+    args=()
+    for a in "$@"; do
+      [[ "${a}" == grpo.val_at_start=* || "${a}" == ++grpo.val_at_start=* ]] || args+=("${a}")
+    done
+    set -- "${args[@]}" grpo.val_at_start=false
+    echo "[driver_retry] grpo.val_at_start=false for this attempt"
   fi
 done
