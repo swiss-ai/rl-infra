@@ -1,0 +1,179 @@
+# STEM expert on Chonk SFT v0.3 at 64K, run 10: run 8 (chonk-sftv03-stem-64k-run8.yaml: sequence-level loss,
+# strict grading of mathematics claims, batch std for the advantage, the audited data of clean2, truncated answers at
+# reward 0, 16 trainer + 32 vLLM nodes, no judge, the same shares of a step) with one change, the length rule:
+#   Hard prompts (8 or fewer of 16 answers correct) get no length decay. Prompts with 9 to 15 correct answers keep
+#   the 8 shortest correct answers at reward 1 and decay the others to zero advantage at the longest correct answer
+#   (no correct answer negative). Prompts with 16 correct answers decay their longest quarter with run 8's slope.
+#   Reason (goals of 2026-12-12): the length pressure must not stop the long reasoning that hard problems need;
+#   shorter correct answers are preferred only where some answers are wrong, with the 8 shortest equal so that short
+#   guesses gain nothing; solved prompts get a mild push against their longest answers; less overall pressure than
+#   run 8. Replayed on run 8's answers (rl-failure-analysis/run10/zeroadv_replay7.md): long correct answers keep 100%
+#   of their weight with 5 to 8 correct (run 8: 90%), 85% with 9 to 12, 89% with 13 to 15; push towards shorter
+#   answers -5,467 per step (run 8: -6,061, no rule: -4,275).
+# Shares of a step as in run 5: DAPO 120, NuminaMath 184, multiple choice 96, Reasoning Gym 32, Enigmata 16,
+# ScienceWorld 32, chemistry 32.
+# Checkpoints: weights every 20 steps (experts/main.yaml).
+#   APERTUS2_IMAGE_MASTER=/capstor/store/cscs/swissai/infra01/users/dmelikidze/containers/nemo-rl-apertus2-cfcfede4-ucclfix.aarch64.sqsh \
+#   RUN=sftv03-stem-64k-run10-48n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
+#   bash run.sh experts/stem/dev/chonk-sftv03-stem-64k-run10.yaml
+recipe: recipes/chonk-sftv03.yaml
+size: ultra
+job_time: "3-00:00:00"
+context: 65536
+# Extra Python packages for the job (run.sh installs them in an overlay of their own): reasoning-gym, which scores
+# Reasoning Gym in the math environment (0.1.25, as Gym's reasoning_gym server resolves; 0.1.19 lacks coin_flip,
+# kakurasu and survo), and its dependencies the image lacks (it has numpy, sympy, matplotlib, pyyaml, pytz, rich
+# and tabulate). pycosat has no wheels and compiles in the job (gcc-13 and the Python 3.12 headers are in the image).
+pydeps:
+  - reasoning-gym==0.1.25
+  - arckit==0.1.0
+  - drawsvg==2.4.2
+  - bfi==1.0.4
+  - cellpylib==2.4.0
+  - magiccube==0.3.0
+  - pycosat==0.6.6
+  - pyfiglet==1.0.2
+  - zss==1.2.0
+
+# Thinking level per dataset: the system frame its prompts start with. The data entries below refer to these keys,
+# so a run file changes a level by overriding one key here. ScienceWorld's frame also declares the act tool.
+frames:
+  default: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-high.json
+  reasoning_gym: ${frames.default}
+  chemistry: ${frames.default}
+  scienceworld: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system-sciworld-act-high.json
+
+grpo:
+  # Enigmata at 16 prompts per step uses 2,160 of its 4,002 rows.
+  max_num_steps: 135
+  max_num_epochs: 1
+  # 960 AIME + 1,584 GPQA-Diamond + 246 chemistry.
+  val_batch_size: 2790
+  max_val_samples: 2790
+  # ScienceWorld turns (at most 50 actions per episode); the single-turn environments end after one.
+  max_rollout_turns: 60
+  # Length rule (NeMo-RL patch 0071), by the number of correct answers of the prompt group (of 16), in groups
+  # whose rewards are 0 and 1 (truncated answers keep reward 0):
+  #   up to 8 correct: no decay, every correct answer keeps reward 1;
+  #   9 to 15 correct: the 8 shortest correct answers keep 1; the reward of the others falls linearly with
+  #   length down to the group's mean reward at the longest correct answer (zero advantage there, no correct
+  #   answer below it);
+  #   16 correct: the longest quarter of the answers falls from 1 at the length of the 12th shortest (52,429
+  #   tokens at the latest) to 0.5 at 65,536 tokens, run 8's slope; they get a negative advantage.
+  # Groups with graded rewards are not decayed.
+  reward_shaping:
+    length_decay_group_floor: zero_advantage
+    length_decay_full_reward_count: 8
+    length_decay_min_correct: 9
+    length_decay_all_correct_fraction: 0.25
+    length_decay_start: 52429
+    length_decay_end: 65536
+    length_decay_floor: 0.5
+  adv_estimator:
+    batch_std_normalization: true
+
+loss_fn:
+  # Sequence-level loss: the loss of an answer is the mean over its tokens, and the step averages
+  # the answers. An answer then counts once, whatever its length (run 5: every token counted, so
+  # an answer truncated at 65,536 tokens weighed five times a finished wrong answer).
+  token_level_loss: false
+
+data:
+  _override_: true
+  # Reasoning Gym prompts reach 3.6k tokens; chemistry prompts at most 1,897 characters.
+  max_input_seq_length: 4096
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: true
+  custom_dataloader: examples.custom_dataloader.custom_dataloader.example_custom_dataloader
+  # Prompts per step from each dataset (512 in all).
+  num_prompts_per_dataloader:
+    clean2-dapo_clean: 120
+    clean2-numina_clean: 184
+    clean2-mcqa_science_cs: 96
+    clean2-reasoning_gym: 32
+    train-enigmata_v1: 16
+    scienceworld-sciworld_act_train: 32
+    chem_faithful-train: 32
+  train:
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/clean2/dapo_clean.jsonl
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/clean2/numina_clean.jsonl
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/clean2/mcqa_science_cs.jsonl
+      env_name: math_default
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/clean2/reasoning_gym.jsonl
+      env_name: reasoning_gym
+      system_prompt_file: ${frames.reasoning_gym}
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/enigmata/train/enigmata_v1.jsonl
+      env_name: enigmata
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/scienceworld/sciworld_act_train.jsonl
+      processor: apertus2_sciworld_data_processor
+      system_prompt_file: ${frames.scienceworld}
+      env_name: scienceworld
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/chem_faithful/train.jsonl
+      system_prompt_file: ${frames.chemistry}
+  validation:
+    - dataset_name: DAPOMathAIME2024
+      split: test
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/gpqa_diamond_x8.jsonl
+      env_name: math_default
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/chem_faithful/validation.jsonl
+      system_prompt_file: ${frames.chemistry}
+  default:
+    prompt_file: null
+    system_prompt_file: ${frames.default}
+    processor: apertus2_math_data_processor
+    env_name: math
+
+env:
+  # Math answers (DAPO, NuminaMath, chemistry): NeMo-RL's math environment, grading the claim frame of the output.
+  math:
+    reward_frame: claim
+    # Strict grading of the claim (NeMo-RL patch 0066).
+    claim_grading: strict
+  # Multiple-choice questions: the same environment class, grading the option letter in the claim.
+  math_default:
+    num_workers: 8
+    verifier_type: claim_multichoice
+    reward_frame: claim
+  # Reasoning Gym: the math environment with each task's scorer (NeMo-RL patch 0034), on the claim.
+  reasoning_gym:
+    num_workers: 8
+    verifier_type: reasoning_gym
+    reward_frame: claim
+  # Enigmata puzzles (handover/enigmata-integration.md): each task's own verifier on the claim frame, on the reply
+  # when the claim is empty. Exceptions and timeouts score 0 and are counted.
+  enigmata:
+    repo_dir: ${oc.env:RL_DATA_DIR}/stem-rl/enigmata/repo
+    num_workers: 16
+    reward_frame: claim
+    fallback_frame: reply
+    timeout_s: 10.0
+    hard_timeout_s: 120.0
+    log_every: 1024
+    stats_path: ${logger.log_dir}/enigmata_stats.jsonl
+    stats_text_chars: 0
+  # ScienceWorld: one JVM per worker (about 1.3 GB, heap 3 GB), started from the JRE and package in your home. Reward
+  # is the episode's last score / 100, clipped to [0, 1]; an episode the simulator loses is masked from the loss.
+  scienceworld:
+    num_workers: 32
+    placement_group_prefix: grpo_inference_cluster
+    java_path: ${oc.env:RL_USER_HOME}/sciworld/jre/bin/java
+    package_path: ${oc.env:RL_USER_HOME}/sciworld/pydeps
+    jvm_heap: 3g
+    tokenizer_path: ${policy.model_name}
+    simplifications: teleportAction,openDoors,openContainers,selfWateringFlowerPots
+    max_actions: 50
+    max_calls_per_turn: 1
+    idle_timeout_s: 1800
+    call_timeout_s: 300
+    max_observation_chars: null
