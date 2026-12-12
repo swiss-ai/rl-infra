@@ -76,6 +76,7 @@ index 000000000..111111111
 +POLICY_MODEL_BASE_URL = "http://127.0.0.1:8000/v1"
 +
 +DEFAULT_VERSION = "1.0.121"  # a Copilot CLI release tag (the pinned upstream release with the x86_64 asset)
++INSTALL_DIR = f"/opt/rl-tools/copilot/{DEFAULT_VERSION}"  # the mounted image volume (the binary's parent)
 +COPILOT_BIN = "copilot"
 +INSTALL_METHODS = ("mounted",)
 +
