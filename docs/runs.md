@@ -951,3 +951,27 @@ EXIT_ITERS=3 DEBUG=1 NODES=4 TP=2 PP=2 CP=2 EP=8 GBS=16 SFT_EXTRA_ARGS='--num-la
   the chonk-sft launcher's offloading flags (`backends/megatron-sft/README.md`).
 - MegaChonk has not run at full size (64 nodes) from this repository. The MegaChonk SFT v1 run (64 nodes, 2026-11-22/23)
   started from an HF-to-Megatron import of iteration 96,000 with BF16 grouped experts.
+
+## Chonk SFT v0.2 with a KL penalty against the reference policy
+
+Task `experts/stem/dev/kl-check.yaml`: DAPO-Math, 16 prompts x 16 answers, KL coefficient 0.001 (k3), tier lite (8
+trainer nodes with the optimizer state on the host, 4 vLLM nodes), 3 debug steps on highprio2, with NeMo-RL patches
+0072 (the reference model's GPU copy is freed after its weights reach the host) and 0073 (`NRL_REFERENCE_ON_GPU`: the
+reference weights, and the policy's weights during the reference pass, stay on the GPU).
+
+```bash
+PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 DEBUG=1 bash run.sh experts/stem/dev/kl-check.yaml
+```
+
+- **32K** (CP 4), job 4162998: three steps. `train/kl_penalty` 0.00063 at step 3, generation KL error 0.0018,
+  reward 0.57, 0.71, 0.73, 3-4 of 256 answers truncated. Steps 2 and 3 spent 24 s and 16 s on the policy and
+  reference log-probs against 40 s and 32 s of training (step 1: 453 s with compilation). At least 28 GB of host
+  memory stayed free on every trainer node.
+- **8K** (the task at `context: 8192`), job 4162799: three steps, `train/kl_penalty` 0.00061 at step 3, log-probs 12 s
+  and 9 s against training 22 s and 15 s, at least 24 GB of host memory free.
+- **Without the patches** the penalty did not run. On size budget (4 trainer + 2 vLLM nodes, job 4161698) the reference
+  model's GPU copy stayed allocated after loading, and the last pipeline stage ran out of GPU memory when the policy's
+  grad buffer came back (66.8 GiB held). On tier lite with the reference weights in host memory (jobs 4161839,
+  4162068) the trainer nodes ran out of host memory in the first optimizer step (436 of 450 GB); memory-mapping them
+  from scratch did not help (job 4162071, Ray's processes died with SIGBUS). Size budget is not tested with the
+  patches.

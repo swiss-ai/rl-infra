@@ -1,0 +1,68 @@
+From 30b688d33dafc38d8bbf876459fedb469b5d0b77 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Sat, 12 Dec 2026 02:37:41 +0100
+Subject: [PATCH 73/73] Megatron worker: reference pass without host copies
+ (NRL_REFERENCE_ON_GPU)
+
+KL runs (reference_policy_kl_penalty > 0) on Chonk SFT v0.2 with 8 trainer nodes and the optimizer state on the
+host ran the trainer nodes out of host memory in the first optimizer step (436 of 450 GB; rl-infra jobs 4161839,
+4162068): the reference weights stayed in host memory (about 43 GB per node), and every reference pass made
+another host copy of the policy weights to swap them back.
+
+- use_reference_model keeps the backup of the policy weights on their device (the GPU, about 11 GB per GPU);
+  NRL_REFERENCE_BACKUP_ON_CPU=1 restores the host copy.
+- NRL_REFERENCE_ON_GPU=1 moves the reference weights to the GPU after loading (_extra_state entries stay on the
+  host), so a KL run takes no more host memory than a run without KL.
+
+Runs without a KL penalty load no reference model and are unchanged.
+---
+ .../policy/workers/megatron_policy_worker.py  | 23 +++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 678872ff5..7628b7420 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -783,6 +783,18 @@ class MegatronPolicyWorkerImpl(
+             log_gpu_memory_diagnostics(
+                 label="after_ref_model_free", worker_type="MegatronPolicyWorker"
+             )
++            # NRL_REFERENCE_ON_GPU=1: keep the reference weights on the GPU (as many bytes as the rank's bf16
++            # weights, about 11 GB per GPU for Chonk on 8 trainer nodes) instead of host memory, for layouts whose
++            # hosts are full with the CPU-offloaded optimizer state. _extra_state entries stay on the host.
++            if os.environ.get("NRL_REFERENCE_ON_GPU", "0") == "1":
++                for name, item in list(self.reference_state_dict.items()):
++                    if isinstance(item, torch.Tensor) and "_extra_state" not in name:
++                        self.reference_state_dict[name] = item.to(device="cuda")
++                torch.cuda.synchronize()
++                gc.collect()
++                log_gpu_memory_diagnostics(
++                    label="after_ref_model_on_gpu", worker_type="MegatronPolicyWorker"
++                )
+             self.model = self.move_model(self.model, "cuda")
+             log_gpu_memory_diagnostics(
+                 label="after_ref_model", worker_type="MegatronPolicyWorker"
+@@ -2806,11 +2818,18 @@ class MegatronPolicyWorkerImpl(
+             self.disable_forward_pre_hook()
+ 
+         with torch.no_grad():
+-            # Save original references
++            # Save original references. The copy stays on the weights' device (the GPU) unless
++            # NRL_REFERENCE_BACKUP_ON_CPU=1: a host copy of every rank's weights at each reference pass
++            # (about 43 GB per node for Chonk on 8 trainer nodes) on top of the reference weights overflows
++            # the host when the optimizer state is there as well.
++            backup_on_cpu = os.environ.get("NRL_REFERENCE_BACKUP_ON_CPU", "0") == "1"
+             model_state_dict = {}
+             for name, item in self.model.state_dict().items():
+                 if isinstance(item, torch.Tensor):
+-                    item = item.detach().to(device="cpu", non_blocking=True, copy=True)
++                    if backup_on_cpu:
++                        item = item.detach().to(device="cpu", non_blocking=True, copy=True)
++                    else:
++                        item = item.detach().clone()
+                 model_state_dict[name] = item
+ 
+             # Swap reference state into self.model. Use _apply_state_dict_to_model
+-- 
+2.43.0
+

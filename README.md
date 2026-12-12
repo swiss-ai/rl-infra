@@ -169,6 +169,29 @@ starts, so leave the clone of a queued job alone. A thinking level, a mix or a c
 run file; a list such as `data.train` is replaced whole when files merge, which is why `base.yaml`
 refers to `frames.<dataset>` and run files override those keys.
 
+### KL penalty against the reference policy
+
+The recipes train without a KL term (`loss_fn.reference_policy_kl_penalty: 0`), and NeMo-RL then loads no
+reference model. A task turns the penalty on with a positive coefficient, and on Chonk also keeps the reference
+weights on the GPU:
+
+```yaml
+policy:
+  megatron_cfg:
+    env_vars:
+      NRL_REFERENCE_ON_GPU: "1"
+loss_fn:
+  reference_policy_kl_penalty: 0.001
+```
+
+NeMo-RL then keeps a copy of the starting weights and computes their log-probs for every training batch; the
+penalty is logged as `train/kl_penalty`. On Chonk the host memory of the trainer nodes is mostly taken by the
+optimizer state, and with the reference weights there as well (about 43 GB per node on 8 trainer nodes) the nodes
+ran out of host memory in the first optimizer step. `NRL_REFERENCE_ON_GPU` (NeMo-RL patch 0073) puts them on the GPU
+instead, about 11 GB per GPU on 8 trainer nodes, and the policy's weights stay on the GPU while the reference pass
+runs. `experts/stem/dev/kl-check.yaml` is a short run with the penalty on DAPO-Math; its results at 8K and 32K are
+in `docs/runs.md`.
+
 ## Developing NeMo-RL changes
 
 The NeMo-RL a run uses is the swiss-ai fork at the commit in `backends/nemo-rl/env/pin`, the PRs

@@ -1,0 +1,41 @@
+From c74cbcd336ce338b3552a470453581225fdad6b9 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Fri, 11 Dec 2026 22:58:12 +0100
+Subject: [PATCH 72/73] Megatron worker: free the reference model's GPU copy
+ before the policy moves back
+
+setup_reference_model_state builds the reference model on the GPU (weights and DDP grad buffer), copies its
+weights to the host and returns; the GPU copy stays in reference cycles until Python's garbage collector runs.
+Moving the policy back to the GPU then ran out of memory on Chonk SFT v0.2 at size budget (PP4 x EP4): the
+last stage held 66.8 GiB when the policy's 24.6 GiB grad buffer was reallocated (rl-infra job 4161698).
+Collect and empty the cache in between; only runs with reference_policy_kl_penalty > 0 load a reference model.
+---
+ .../models/policy/workers/megatron_policy_worker.py  | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 6170a4994..678872ff5 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -771,6 +771,18 @@ class MegatronPolicyWorkerImpl(
+                     self, "_pre_load_checkpoint_hook", None
+                 ),
+             )
++            # setup_reference_model_state builds the reference model on the GPU (weights and DDP grad buffer) and
++            # copies its weights to the host; the GPU copy is left in reference cycles. Free it before the policy
++            # moves back, or the policy's grad buffer finds no room on a full GPU.
++            log_gpu_memory_diagnostics(
++                label="after_ref_model_load", worker_type="MegatronPolicyWorker"
++            )
++            torch.cuda.synchronize()
++            gc.collect()
++            torch.cuda.empty_cache()
++            log_gpu_memory_diagnostics(
++                label="after_ref_model_free", worker_type="MegatronPolicyWorker"
++            )
+             self.model = self.move_model(self.model, "cuda")
+             log_gpu_memory_diagnostics(
+                 label="after_ref_model", worker_type="MegatronPolicyWorker"
+-- 
+2.43.0
+
