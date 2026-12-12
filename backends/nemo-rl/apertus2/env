@@ -30,7 +30,9 @@ PYDEPS_GYM_PKGS=(openai==2.44.0 devtools==0.13.0 yappi==1.7.6 pydot==4.0.1 astto
 # illegal memory accesses in EP combine). It is not in JFrog; the master is its backup. A site
 # may run it from the master in place (APERTUS2_IMAGE_WORK = APERTUS2_IMAGE_MASTER).
 : "${IMAGE_MASTER:=${APERTUS2_IMAGE_MASTER:-}}"
-: "${IMAGE_WORK:=${APERTUS2_IMAGE_WORK:-${SCRATCH}/container-images/nemo-rl-apertus2-cfcfede4-ucclfix.sqsh}}"
+# ucclfix2 (2026-12-12): the first build with both UCCL patches; the earlier ucclfix image lacks the lock around
+# the libfabric CXI setup across the UCCL-EP proxy threads (crash in CxiTransport::init at the first training step).
+: "${IMAGE_WORK:=${APERTUS2_IMAGE_WORK:-${SCRATCH}/container-images/nemo-rl-apertus2-cfcfede4-ucclfix2.sqsh}}"
 
 # Standalone Apertus2 vLLM image (alps-extended-images#67) for serving tests outside NeMo-RL.
 : "${VLLM_IMAGE_REF:=${APERTUS2_REGISTRY:+${APERTUS2_REGISTRY}/vllm-apertus2-cuda@sha256:2daf3b1906ab62291c00b6a78d9eaa8aa85aad792abffb6695dc89ce9dcc9e05}}"
