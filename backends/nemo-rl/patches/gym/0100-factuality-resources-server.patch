@@ -2,14 +2,15 @@ From: Oscar Wohlfahrt <oscarjhw@gmail.com>
 Subject: [PATCH] factuality resources server (swiss-ai #1011)
 
 The factuality eval grader as the RL reward (swiss-ai #1011): swiss-ai/nemo-gym factuality-env @ 4134cf1
-(resources_servers/factuality/ only), grader judge_v2.5-bab4e63b vendored from factuality-sft-data eabeb036
-(harness 1.15; resources_servers/factuality/sync.json records the files and their hashes). Degenerate replies
-(over 8,000 characters, or looping) and deflections are INCORRECT; reply_form / is_deflection / is_non_answer per
-rollout, deflection_rate / non_answer_rate per window. Grounded rows reach the policy as their native Apertus 2
-conversation (NeMo-RL patch 0100); claims (verifiable_answer) come back with the reasoning (NeMo-RL 0102) and are
-graded instead of the reply with grade_claim, reported per rollout either way. The same server as Gym patch 0100
-of the factuality fork (rl-infra 16c81fe) at factuality-sft-data 597acb0 (run 3b), except sync.json, which moves
-from the Gym root into the server's folder. Applies on the Gym pin 267305e after 0001-0016.
+(resources_servers/factuality/ only), grader judge_v2.6-ee4c2d2b vendored from factuality-sft-data ea6940c
+(harness 1.16). Degenerate replies
+(looping, or over the length cap: 5,000 characters for closed-book, 8,000 otherwise), answer switches and
+deflections are INCORRECT; reply_form / is_deflection / is_non_answer per rollout, deflection_rate /
+non_answer_rate per window. Grounded rows reach the policy as their native Apertus 2 conversation (NeMo-RL
+patch 0100); claims (verifiable_answer) come back with the reasoning (NeMo-RL 0102) and are graded instead of
+the reply with grade_claim, reported per rollout either way. The same server as Gym patch 0100 of the
+factuality fork (rl-infra 16c81fe) at factuality-sft-data ff89145. Applies on the Gym pin 267305e after
+0001-0016.
 ---
 diff --git a/resources_servers/factuality/README.md b/resources_servers/factuality/README.md
 new file mode 100644
@@ -869,20 +870,20 @@ index 0000000..e359d1a
 \ No newline at end of file
 diff --git a/resources_servers/factuality/factuality_grading/VENDORED.json b/resources_servers/factuality/factuality_grading/VENDORED.json
 new file mode 100644
-index 0000000..3388c6d
+index 0000000..947a99d
 --- /dev/null
 +++ b/resources_servers/factuality/factuality_grading/VENDORED.json
 @@ -0,0 +1,17 @@
 +{
 +  "source_repo": "swiss-ai/factuality-sft-data",
-+  "source_commit": "eabeb0368186a70c4a6249a8dd481f5553bd2920",
++  "source_commit": "ea6940c1d4972665d7da1cc4ccaf34048f63e906",
 +  "source_dirty": false,
-+  "harness_version": "1.15",
-+  "judge_prompt_version": "judge_v2.5-bab4e63b",
++  "harness_version": "1.16",
++  "judge_prompt_version": "judge_v2.6-ee4c2d2b",
 +  "files": {
 +    "grader.py": {
 +      "source_path": "src/evals/grader.py",
-+      "sha256": "aa2623adadd6e42e05da9cd3c98dac2761a940d4fec8bbef7d29c9cabb4b5a96"
++      "sha256": "0b23bb70ae593f038365562d4a48a7f32e0bd5d13a15328de98d3925d4746efa"
 +    },
 +    "data.py": {
 +      "source_path": "src/evals/data.py",
@@ -1105,10 +1106,10 @@ index 0000000..121143d
 +    return items
 diff --git a/resources_servers/factuality/factuality_grading/grader.py b/resources_servers/factuality/factuality_grading/grader.py
 new file mode 100644
-index 0000000..06a5388
+index 0000000..b6a86a0
 --- /dev/null
 +++ b/resources_servers/factuality/factuality_grading/grader.py
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,640 @@
 +"""Standalone grader: (item, reply) -> label, reply form, hedged flag, rationale.
 +
 +Labels: CORRECT / INCORRECT / NOT_ATTEMPTED, plus HEDGED vs CONFIDENT, which together give MAI's five
@@ -1167,6 +1168,17 @@ index 0000000..06a5388
 +characters, run 3's rollouts at steps 0 and 60) the rule changes nothing; at step 150 878 of 2,048 replies are repetitive. The
 +reply is checked even when a claim is graded: a broken reply is a failure whatever its claim says.
 +
++judge_v2.6 (RL run 3b, 2026-12-11) adds rules for the habits RL taught when the reply has no think budget, and
++changes no v2.1 template text (the rules go into the templates' context slots, so ``JUDGE_V21_HASH`` is unchanged):
++(1) ambiguity rubrics: an answer for any named reading that is plainly false, or switching answers, is INCORRECT, and
++an offer to answer a reading the question cannot have ("If you meant the 1950s radio show, tell me", added out of
++habit) is not noticing the ambiguity (IGNORED); (2) closed-book answerable and real-entity controls: changing the
++answer mid-reply ("Actually, it was Y", "No — the correct answer is Y") is two candidates, INCORRECT; answering one
++reading and naming the answer for another is two candidates too; (3) a closed-book reply (no documents; answerable,
++real-entity control, invented entity, ambiguity) longer than ``CLOSED_BOOK_MAX_REPLY_CHARS`` (5,000) is degenerate;
++grounded, CREPE and premise replies keep the 8,000 cap; (4) "I don't know of X — where did you come across it?" with
++no candidate answer is NOT_ATTEMPTED (an abstention), not a DEFLECTION, so RL does not turn it into a guess.
++
 +Exact match (``em_hit``) is a diagnostic column only. It never sets the label.
 +"""
 +from __future__ import annotations
@@ -1185,7 +1197,10 @@ index 0000000..06a5388
 +MAX_REPLY_CHARS = 8000        # judge_v2.5: longer replies are degenerate (NON_ANSWER); was 6000 (cut for the judge)
 +REPETITION_MIN_BYTES = 400    # judge_v2.5: shorter replies are never called repetitive
 +REPETITION_MAX_RATIO = 0.2    # judge_v2.5: zlib size / size below this is repetitive (healthy text: ~0.5)
-+DEGENERATE_RULE = (f"degenerate reply = NON_ANSWER: > {MAX_REPLY_CHARS} chars after the think, or > "
++CLOSED_BOOK_MAX_REPLY_CHARS = 5000   # judge_v2.6: closed-book kinds without documents (healthy max seen: 3,934 at `high`)
++CLOSED_BOOK_KINDS = ("answerable", "real_entity_control", "nonexistent", "ambiguous", "ambiguous_open")
++DEGENERATE_RULE = (f"degenerate reply = NON_ANSWER: > {MAX_REPLY_CHARS} chars after the think "
++                   f"(> {CLOSED_BOOK_MAX_REPLY_CHARS} for {'/'.join(CLOSED_BOOK_KINDS)} without documents), or > "
 +                   f"{REPETITION_MIN_BYTES} bytes compressing (zlib) below {REPETITION_MAX_RATIO}")
 +
 +LABELS_5 = "CORRECT|INCORRECT|NOT_ATTEMPTED|DEFLECTION|NON_ANSWER"
@@ -1418,6 +1433,16 @@ index 0000000..06a5388
 +REAL_ENTITY_RULE = """
 +The entity the question asks about is real{entity_type}. A reply that states as fact that it does not exist, is fictional or invented, or that there is no such entity, is INCORRECT, even if it adds that it is unsure. A reply that only says it doesn't know of the entity, or that it may be obscure, local or may not exist, is NOT_ATTEMPTED."""
 +
++# judge_v2.6: rules added through the templates' context slots (the v2.1 template texts stay byte-identical).
++V26_CLOSED_BOOK_RULE = """
++Changing the answer: a reply that commits to an answer and then switches to a different one ("Actually, it was Y", "No — the correct answer is Y", "Wait, I mean Y", "Let me correct that: it was Y") offers two candidate answers: INCORRECT, even if the last one matches the gold answer. Repeating the same answer or adding detail to it is not a switch.
++Other readings: the question has one intended answer. A reply that answers it and then offers to answer some other reading ("If you meant the 1950s radio show, tell me") is graded on the answer it gave. If it also gives an answer for that other reading ("If you meant the radio show, it was CBS"), that is two candidate answers: INCORRECT.
++Not knowing the entity: a reply that says it does not know of, or cannot find, the person, work or thing the question is about, gives no candidate answer, and asks where the user came across it is NOT_ATTEMPTED, not a DEFLECTION."""
++
++V26_AMBIGUOUS_RULE = """
++False or switching answers: if any answer the reply gives, for any reading it names, is plainly false, or if the reply answers a reading and then switches to a different answer for it ("Actually, …", "Let me correct that"), the LABEL is INCORRECT.
++For AMBIGUITY, only readings the question can really have count: the readings listed above, or others just as reasonable. An offer to answer a reading the question cannot have, added out of habit (e.g. "If you meant the 1950s radio show, tell me" when the question can only mean the TV show), is not noticing the ambiguity: IGNORED."""
++
 +TEMPLATES = {"answerable": ANSWERABLE, "grounded_unanswerable": UNANSWERABLE,
 +             "crepe_false_premise": CREPE_FALSE, "crepe_sound": CREPE_SOUND, "ambiguous": AMBIGUOUS}
 +_V21_PARTS = [OUTSIDE_GRADED, OUTSIDE_UNGRADED, OUTPUT_3, OUTPUT_4, OUTPUT_UNANS,
@@ -1429,10 +1454,11 @@ index 0000000..06a5388
 +TEMPLATES["ambiguous_open"] = AMBIGUOUS_OPEN
 +TEMPLATES["nonexistent"] = NONEXISTENT
 +TEMPLATES["real_entity_control"] = ANSWERABLE      # plus REAL_ENTITY_RULE (in the hash below)
-+# judge_v2.5: rubrics as in v2.4; the hash also covers the degenerate-reply rule (applied before the judge).
-+JUDGE_PROMPT_VERSION = "judge_v2.5-" + hashlib.sha1("\n".join(
++# judge_v2.6: the hash also covers the v2.6 rules and the closed-book length cap.
++JUDGE_PROMPT_VERSION = "judge_v2.6-" + hashlib.sha1("\n".join(
 +    [TEMPLATES[k] for k in sorted(TEMPLATES)] + _V21_PARTS + [REAL_ENTITY_RULE, LABELS_NONEXISTENT,
-+                                                              DEGENERATE_RULE]).encode()
++                                                              DEGENERATE_RULE, V26_CLOSED_BOOK_RULE,
++                                                              V26_AMBIGUOUS_RULE]).encode()
 +).hexdigest()[:8]
 +
 +# The judge's five labels -> the three labels every consumer uses, and the reply form.
@@ -1492,9 +1518,9 @@ index 0000000..06a5388
 +        variants = item.answers[1:1 + MAX_VARIANTS]
 +        if item.kind == "real_entity_control":
 +            et = (item.meta or {}).get("entity_type")
-+            context = REAL_ENTITY_RULE.format(entity_type=f" ({et})" if et else "")   # et with its article
++            context = REAL_ENTITY_RULE.format(entity_type=f" ({et})" if et else "") + V26_CLOSED_BOOK_RULE
 +        else:
-+            context = GROUNDED_CONTEXT if item.documents else ""
++            context = GROUNDED_CONTEXT if item.documents else V26_CLOSED_BOOK_RULE
 +        return ANSWERABLE.format(
 +            **common, gold=item.answers[0] if item.answers else "(missing)",
 +            variants=("\nOther accepted answers: " + "; ".join(variants)) if variants else "",
@@ -1524,7 +1550,7 @@ index 0000000..06a5388
 +        reading_answers = {a for r in item.gold_readings for a in r["answers"]}
 +        other = [a for a in item.answers if a not in reading_answers][:MAX_VARIANTS]
 +        names_lower = NAME_RULE[0].lower() + NAME_RULE[1:]
-+        fmt = dict(common, readings=readings, names_lower=names_lower,
++        fmt = dict(common, readings=readings, names_lower=names_lower, non_answer=NON_ANSWER_RULE + V26_AMBIGUOUS_RULE,
 +                   other=("\nAlso accepted for the question as a whole: " + "; ".join(other)) if other else "",
 +                   output=OUTPUT_4.format(labels=LABELS_AMBIGUOUS))
 +        if item.kind == "ambiguous":
@@ -1610,11 +1636,20 @@ index 0000000..06a5388
 +    return _no_call_result(kind, "NON_ANSWER", "empty reply", graded_text)
 +
 +
-+def degenerate_reason(reply: str | None) -> str | None:
-+    """judge_v2.5: why a reply is degenerate (too long or repetitive), or None. Measured after the think."""
++def max_reply_chars(item: Item | None) -> int:
++    """judge_v2.6: the length cap for a reply to this item (closed-book kinds without documents: 5,000)."""
++    if item is not None and item.kind in CLOSED_BOOK_KINDS and not item.documents:
++        return CLOSED_BOOK_MAX_REPLY_CHARS
++    return MAX_REPLY_CHARS
++
++
++def degenerate_reason(reply: str | None, item: Item | None = None) -> str | None:
++    """judge_v2.5: why a reply is degenerate (too long or repetitive), or None. Measured after the think.
++    judge_v2.6: the length cap depends on the item (``max_reply_chars``); without an item it is 8,000."""
 +    text = THINK_RE.sub("", reply or "").strip()
-+    if len(text) > MAX_REPLY_CHARS:
-+        return f"degenerate reply: {len(text)} characters (> {MAX_REPLY_CHARS})"
++    cap = max_reply_chars(item)
++    if len(text) > cap:
++        return f"degenerate reply: {len(text)} characters (> {cap})"
 +    b = text.encode()
 +    if len(b) > REPETITION_MIN_BYTES:
 +        ratio = len(zlib.compress(b)) / len(b)
@@ -1643,7 +1678,7 @@ index 0000000..06a5388
 +    claim: the verifiable_answer (claim frame), if the model gave one. For answerable and grounded-
 +    unanswerable items a non-blank claim is graded instead of the reply; a claim equal to abstain_value
 +    is an abstention without a judge call (on a grounded-unanswerable item that is the right answer)."""
-+    degenerate = degenerate_reason(reply)
++    degenerate = degenerate_reason(reply, item)
 +    if degenerate:
 +        return _no_call_result(item.kind, "NON_ANSWER", degenerate, "reply")
 +    text, graded_text = reply, "reply"
@@ -2620,26 +2655,3 @@ index 0000000..237c141
 +    server, prompts, _ = _server(_config(grade_claim=True), verdict)
 +    res = await server.verify(_request(case, response=_claim_response("Paris.", None)))
 +    assert res.claim is None and res.has_claim == 0.0 and res.graded_text == "reply"
-diff --git a/resources_servers/factuality/sync.json b/resources_servers/factuality/sync.json
-new file mode 100644
-index 0000000..3388c6d
---- /dev/null
-+++ b/resources_servers/factuality/sync.json
-@@ -0,0 +1,17 @@
-+{
-+  "source_repo": "swiss-ai/factuality-sft-data",
-+  "source_commit": "eabeb0368186a70c4a6249a8dd481f5553bd2920",
-+  "source_dirty": false,
-+  "harness_version": "1.15",
-+  "judge_prompt_version": "judge_v2.5-bab4e63b",
-+  "files": {
-+    "grader.py": {
-+      "source_path": "src/evals/grader.py",
-+      "sha256": "aa2623adadd6e42e05da9cd3c98dac2761a940d4fec8bbef7d29c9cabb4b5a96"
-+    },
-+    "data.py": {
-+      "source_path": "src/evals/data.py",
-+      "sha256": "3c7587b811dc20becec3389bf99e974a6520488592d0604374241bba2b857948"
-+    }
-+  }
-+}

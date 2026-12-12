@@ -3,6 +3,8 @@
 # match run 3's smoke on the old fork (fc-smoke-v03-2: correct ~70%, abstain ~8%, wrong ~22% in windows 5-7); the
 # steps after show this recipe's memory and step time on the budget trainer.
 #   DEBUG=1 bash run.sh experts/knowledge/dev/port-16k-budget.yaml grpo.max_num_steps=6
-defaults: ../base.yaml
+defaults:
+  - ../base.yaml
+  - /capstor/store/cscs/swissai/infra01/datasets/factuality-expert/rl/mixes/run3/v1/task.yaml
 size: budget
 context: 16384

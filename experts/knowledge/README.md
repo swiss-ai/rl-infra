@@ -6,7 +6,7 @@ are built in `swiss-ai/factuality-sft-data` (`src/rl/`); this folder holds what 
 
 | File | What it does |
 |---|---|
-| `base.yaml` | The official run: Chonk SFT v0.3, 128K on 8 + 8 + 2 judge nodes, the mix named in `defaults` (run 3's until run 4's exists) |
+| `base.yaml` | The official run (run 4): Chonk SFT v0.3, 128K on 8 + 8 + 2 judge nodes, grader v2.6, 100 steps with a checkpoint and validation every 10, the mix `mixes/run4/v1` |
 | `dev/port-16k-budget.yaml` | Port check: run 3's mix at 16K on the budget size (below) |
 | `dev/long-128k.yaml` | Long-context smoke: long MuSiQue up to 122,880 prompt tokens at 128K (below) |
 | `scripts/mix_task.py` | Checks a mix folder in the store and writes its `task.yaml` (rows, shares of a step, system frame) |
