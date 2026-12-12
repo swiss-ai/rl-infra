@@ -1,0 +1,52 @@
+# GRPO with a KL penalty against the reference policy on Chonk SFT v0.2: DAPO-Math only, 16 prompts x 16 answers.
+#   DEBUG=1 bash run.sh experts/stem/dev/kl-check.yaml
+defaults: ../base.yaml
+recipe: recipes/chonk-sftv02.yaml
+size: lite
+context: 32768
+job_time: "02:00:00"
+
+grpo:
+  num_prompts_per_step: 16
+  max_val_samples: 960
+  val_batch_size: 960
+
+policy:
+  train_global_batch_size: 256
+  megatron_cfg:
+    env_vars:
+      NRL_REFERENCE_ON_GPU: "1"
+
+loss_fn:
+  reference_policy_kl_penalty: 0.001
+
+data:
+  _override_: true
+  max_input_seq_length: 1024
+  drop_long_prompts: true
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: true
+  custom_dataloader: examples.custom_dataloader.custom_dataloader.example_custom_dataloader
+  num_prompts_per_dataloader:
+    DAPOMath17K: 16
+  train:
+    - dataset_name: DAPOMath17K
+      deduplicate: true
+  validation:
+    - dataset_name: DAPOMathAIME2024
+      split: test
+  default:
+    prompt_file: null
+    system_prompt_file: ${frames.default}
+    processor: apertus2_math_data_processor
+    env_name: math
+
+env:
+  _override_: true
+  should_log_nemo_gym_responses: false
+  train_dump_text_only: true
+  math:
+    num_workers: 8
+    math_verify_impl: hf_math_verify
+    reward_frame: claim
