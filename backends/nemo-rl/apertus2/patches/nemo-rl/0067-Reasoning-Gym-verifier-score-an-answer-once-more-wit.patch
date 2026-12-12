@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 9 Dec 2026 05:00:00 +0100
+Subject: [PATCH] Reasoning Gym verifier: score an answer once more without LaTeX formatting
+
+The task scorers compare text, so a correct answer written as \frac{3257}{5940}, $1/6$ or \text{...} scores 0
+against 3257/5940. An answer that does not score 1 is scored a second time in its plain form (plain_answer). A
+score can only rise from 0 to 1, and only when the task's own scorer accepts the plain form.
+---
+diff --git a/nemo_rl/environments/reasoning_gym_verifier.py b/nemo_rl/environments/reasoning_gym_verifier.py
+--- a/nemo_rl/environments/reasoning_gym_verifier.py
++++ b/nemo_rl/environments/reasoning_gym_verifier.py
+@@ -27,6 +27,8 @@
+ - complex_arithmetic and number_sorting refuse answers with nan or inf: their tolerance checks
+   give 1 to NaN (exp(-nan) and abs(nan - x) > tol are both read as a match).
+ - Each scorer call runs under a SIGALRM timeout when the worker method runs on the main thread.
++- An answer that does not score 1 is scored once more without LaTeX formatting (plain_answer): the
++  scorers compare text, so \\frac{3}{4} fails against 3/4.
+ """
+ 
+ import json
+@@ -58,6 +60,10 @@
+ 
+ _ANSWER_TAG = re.compile(r"<answer>(.*?)</answer>", re.S)
+ _NAN_OR_INF = re.compile(r"(?i)\b(nan|inf|infinity)\b")
++_LATEX_FRAC = re.compile(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}")
++_LATEX_TEXT = re.compile(r"\\(?:text|mathrm|textbf|mathbf|textit)\s*\{([^{}]*)\}")
++_LATEX_SIZING = re.compile(r"\\(?:left|right|displaystyle)(?![a-zA-Z])")
++_LATEX_SPACING = re.compile(r"\\[,;: ]|\\q?quad(?![a-zA-Z])")
+ 
+ 
+ def _last_boxed(text: str) -> str | None:
+@@ -91,6 +97,43 @@
+     return text
+ 
+ 
++def plain_answer(answer: str) -> str:
++    """The answer without LaTeX formatting, for scorers that compare text.
++
++    Removes outer math delimiters, unwraps ``\\text{}`` and similar macros, writes
++    ``\\frac{a}{b}`` as ``a/b`` and drops LaTeX sizing and spacing commands.
++
++    Args:
++        answer: The extracted answer.
++
++    Returns:
++        The plain form; the stripped answer when there is nothing to remove.
++    """
++    text = answer.strip()
++    if len(text) > 4 and text.startswith("$$") and text.endswith("$$"):
++        text = text[2:-2].strip()
++    elif (
++        len(text) > 2
++        and text.startswith("$")
++        and text.endswith("$")
++        and "$" not in text[1:-1]
++    ):
++        text = text[1:-1].strip()
++    elif text.startswith("\\(") and text.endswith("\\)"):
++        text = text[2:-2].strip()
++    elif text.startswith("\\[") and text.endswith("\\]"):
++        text = text[2:-2].strip()
++    previous = None
++    while previous != text:
++        previous = text
++        text = _LATEX_TEXT.sub(lambda match: match.group(1), text)
++        text = _LATEX_FRAC.sub(
++            lambda match: match.group(1) + "/" + match.group(2), text
++        )
++    text = _LATEX_SIZING.sub("", text.replace("\\!", ""))
++    return _LATEX_SPACING.sub(" ", text).strip()
++
++
+ class _Timeout(BaseException):
+     """Not an Exception, so a scorer's own `except Exception` cannot swallow it."""
+ 
+@@ -132,6 +175,9 @@
+             signal.alarm(TIMEOUT_S)
+         try:
+             score = float(self._score_fn(task)(answer=answer, entry=entry))
++            plain = plain_answer(answer)
++            if score < 1.0 and plain and plain != answer:
++                score = float(self._score_fn(task)(answer=plain, entry=entry))
+         finally:
+             if on_main:
+                 signal.alarm(0)
+diff --git a/tests/unit/environments/test_reasoning_gym_verifier.py b/tests/unit/environments/test_reasoning_gym_verifier.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/environments/test_reasoning_gym_verifier.py
+@@ -0,0 +1,48 @@
++import pytest
++
++from nemo_rl.environments.reasoning_gym_verifier import extract_answer, plain_answer
++
++
++@pytest.mark.parametrize(
++    "answer, expected",
++    [
++        ("3257/5940", "3257/5940"),
++        ("\\frac{3257}{5940}", "3257/5940"),
++        ("\\dfrac{1}{6}", "1/6"),
++        ("\\tfrac{5}{12}", "5/12"),
++        ("$\\frac{1}{6}$", "1/6"),
++        ("$$\\frac{1}{6}$$", "1/6"),
++        ("\\(\\frac{1}{6}\\)", "1/6"),
++        ("\\text{SIR DO NOT COUNT ON ME}", "SIR DO NOT COUNT ON ME"),
++        ("x = \\frac{-3}{4}", "x = -3/4"),
++        ("\\left(\\frac{1}{2}\\right)", "(1/2)"),
++        ("\\displaystyle \\frac{7}{9}", "7/9"),
++        ("3\\,000", "3 000"),
++        # Nothing to remove: the answer is returned as it is.
++        ("42", "42"),
++        ("07:00:44.978", "07:00:44.978"),
++        ("1 2 3\n4 5 6", "1 2 3\n4 5 6"),
++        # Left alone: a numerator with braces, and dollars inside the text.
++        ("\\frac{\\sqrt{2}}{2}", "\\frac{\\sqrt{2}}{2}"),
++        ("$5$ and $6$", "$5$ and $6$"),
++    ],
++)
++def test_plain_answer(answer, expected):
++    assert plain_answer(answer) == expected
++
++
++@pytest.mark.parametrize(
++    "text, expected",
++    [
++        ("<answer>3/4</answer>", "3/4"),
++        ("\\boxed{\\frac{3}{4}}", "\\frac{3}{4}"),
++        ("  3/4  ", "3/4"),
++        ("", None),
++    ],
++)
++def test_extract_answer(text, expected):
++    assert extract_answer(text) == expected
++
++
++def test_plain_answer_of_an_extracted_fraction():
++    assert plain_answer(extract_answer("\\boxed{\\frac{3257}{5940}}")) == "3257/5940"

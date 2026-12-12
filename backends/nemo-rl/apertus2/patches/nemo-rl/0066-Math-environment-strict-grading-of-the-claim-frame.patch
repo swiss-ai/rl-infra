@@ -1,0 +1,518 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 9 Dec 2026 05:00:00 +0100
+Subject: [PATCH] Math environment: strict grading of the claim frame
+
+env.math.claim_grading: strict grades the claim frame as one LaTeX expression (wrapped in \boxed{} like the
+ground truth) after removing an "Answer:" label, math delimiters and an outer \boxed{}, and rejects a claim that
+lists several answers when the ground truth is a single value. null (the default) keeps the plain-text grading.
+The reply frame is graded as before.
+---
+diff --git a/examples/configs/grpo_math_1B.yaml b/examples/configs/grpo_math_1B.yaml
+--- a/examples/configs/grpo_math_1B.yaml
++++ b/examples/configs/grpo_math_1B.yaml
+@@ -562,6 +562,9 @@
+     math_verify_impl: "hf_math_verify"
+     # With output_format apertus2, the frame the reward grades: "claim" or "reply"
+     reward_frame: null
++    # How a claim frame is graded: null passes it as plain text; "strict" grades it as one LaTeX
++    # expression and rejects a claim that lists several answers for a single-valued ground truth
++    claim_grading: null
+ 
+ logger:
+   log_dir: "logs"  # Base directory for all logs
+diff --git a/nemo_rl/environments/math_environment.py b/nemo_rl/environments/math_environment.py
+--- a/nemo_rl/environments/math_environment.py
++++ b/nemo_rl/environments/math_environment.py
+@@ -51,6 +51,10 @@
+     # Frame of the Apertus 2 format the reward grades: "claim" or "reply". The other
+     # frame is verified too, as a metric. None grades the whole response as text.
+     reward_frame: NotRequired[str | None]
++    # How the math verifier grades a claim frame. None passes the claim as plain text.
++    # "strict" grades the claim as one LaTeX expression and rejects a claim that lists
++    # several answers when the ground truth is a single value.
++    claim_grading: NotRequired[str | None]
+ 
+ 
+ @contextlib.contextmanager
+@@ -88,6 +92,160 @@
+     return extracted_prediction[0] if extracted_prediction else None
+ 
+ 
++_LATEX_SPACING = r"\\[,;:! ]|\\q?quad(?![a-zA-Z])"
++_CLAIM_EDGE = re.compile(rf"^(?:{_LATEX_SPACING}|\s)+|(?:{_LATEX_SPACING}|\s)+$")
++_CLAIM_SPACING = re.compile(rf"{_LATEX_SPACING}|~")
++_CLAIM_LABEL = re.compile(
++    r"^(?:the\s+)?(?:final\s+)?answer(?:\s+is\b|\s*[:=])\s*", re.IGNORECASE
++)
++_CLAIM_TEXT_LABEL = re.compile(
++    r"^\\text\s*\{\s*(?:the\s+)?(?:final\s+)?answer(?:\s+is)?\s*[:=]?\s*\}\s*",
++    re.IGNORECASE,
++)
++_CLAIM_BOXED = re.compile(r"\\boxed\s*\{(.*)\}", re.DOTALL)
++_TEXT_MACRO = re.compile(
++    r"\\(?:text|mathrm|textbf|mathbf|textit|operatorname)\s*\{([^{}]*)\}"
++)
++_THOUSANDS = re.compile(r"\s*\\?\$?\s*-?\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*")
++# CJK separators: \uff0c \u3001 \uff1b (commas, semicolon), \u6216 ("or"), \u548c ("and").
++_LIST_SEPARATOR = re.compile(
++    r"[,;\uff0c\u3001\uff1b]|\\lor(?![a-zA-Z])|\\vee(?![a-zA-Z])"
++    r"|(?<![a-zA-Z\\])(?:or|and)(?![a-zA-Z])|[\u6216\u548c]"
++)
++_WORD_OR = re.compile(r"(?<![a-zA-Z\\])or(?![a-zA-Z])|\u6216")
++_PLUS_MINUS = re.compile(r"\\pm(?![a-zA-Z])|\\mp(?![a-zA-Z])|\u00b1")
++_APPROX = re.compile(r"\\approx(?![a-zA-Z])|\u2248")
++
++
++def _braces_balanced(text: str) -> bool:
++    depth = 0
++    for char in text:
++        depth += (char == "{") - (char == "}")
++        if depth < 0:
++            return False
++    return depth == 0
++
++
++def normalize_claim(claim: str) -> str:
++    """Strip what surrounds the answer in a claim frame.
++
++    Removes an "Answer:" label (plain or inside ``\\text{}``), math delimiters, an
++    outer ``\\boxed{}``, LaTeX spacing at the edges and one final period. A degree
++    sign is written as ``^\\circ``, which the verifier parses.
++
++    Args:
++        claim: The text of the claim frame.
++
++    Returns:
++        The answer as the model wrote it, without its wrapping.
++    """
++    text = claim.replace("\u00b0", "^\\circ").strip()
++    for _ in range(4):
++        before = text
++        text = _CLAIM_TEXT_LABEL.sub("", _CLAIM_LABEL.sub("", text))
++        text = _CLAIM_EDGE.sub("", text).strip()
++        if text.startswith("\\displaystyle"):
++            text = text[len("\\displaystyle") :].strip()
++        if len(text) > 4 and text.startswith("$$") and text.endswith("$$"):
++            text = text[2:-2].strip()
++        elif (
++            len(text) > 2
++            and text.startswith("$")
++            and text.endswith("$")
++            and "$" not in text[1:-1]
++        ):
++            text = text[1:-1].strip()
++        elif text.count("$") == 1 and text.startswith("$"):
++            text = text[1:].strip()
++        elif text.startswith("\\(") and text.endswith("\\)"):
++            text = text[2:-2].strip()
++        elif text.startswith("\\[") and text.endswith("\\]"):
++            text = text[2:-2].strip()
++        boxed = _CLAIM_BOXED.fullmatch(text)
++        if boxed and _braces_balanced(boxed.group(1)):
++            text = boxed.group(1).strip()
++        if text.endswith(".") and not text.endswith(".."):
++            text = text[:-1].strip()
++        if text == before:
++            break
++    return text
++
++
++def _flatten_text_macros(text: str) -> str:
++    # A negative thin space joins the digit groups of a number: 33,\!340,\!000.
++    text = text.replace("\\!", "")
++    return _CLAIM_SPACING.sub(
++        " ", _TEXT_MACRO.sub(lambda match: " " + match.group(1) + " ", text)
++    )
++
++
++def lists_several_answers(text: str) -> bool:
++    """Tell whether a claim offers more than one answer.
++
++    True for a comma, a semicolon, "and", ``\\lor``, ``\\vee`` or an unpaired ``|``
++    outside every bracket, and for the word "or" anywhere; their Chinese forms count
++    as well. A number with thousands separators is one answer.
++
++    Args:
++        text: A normalized claim.
++
++    Returns:
++        Whether the claim lists several answers.
++    """
++    flat = _flatten_text_macros(text).replace("\\left", "").replace("\\right", "")
++    if _THOUSANDS.fullmatch(flat):
++        return False
++    if _WORD_OR.search(flat):
++        return True
++    depth = 0
++    top_level = []
++    for char in flat:
++        if char in "([{":
++            depth += 1
++            top_level.append(" ")
++        elif char in ")]}":
++            depth = max(0, depth - 1)
++            top_level.append(" ")
++        else:
++            top_level.append(char if depth == 0 else " ")
++    outside = "".join(top_level)
++    return bool(_LIST_SEPARATOR.search(outside)) or outside.count("|") % 2 == 1
++
++
++def _ground_truth_is_a_list(ground_truth: str) -> bool:
++    flat = _flatten_text_macros(ground_truth)
++    if _PLUS_MINUS.search(flat):
++        return True
++    return not _THOUSANDS.fullmatch(flat) and bool(_LIST_SEPARATOR.search(flat))
++
++
++def strict_claim_candidates(claim: str, ground_truth: str) -> list[str]:
++    """Return the expressions a strictly graded claim may be verified as.
++
++    The claim is normalized. When the ground truth is a single value, a claim that
++    lists several answers has no candidate, so "12 or 13" does not pass for 13. A
++    claim that ends in an approximation ("\\sqrt{12.74} \\approx 3.57") may also be
++    verified as its last value.
++
++    Args:
++        claim: The text of the claim frame.
++        ground_truth: The reference answer.
++
++    Returns:
++        The candidate expressions, empty when the claim cannot be correct.
++    """
++    answer = normalize_claim(claim)
++    if not answer:
++        return []
++    if not _ground_truth_is_a_list(ground_truth) and lists_several_answers(answer):
++        return []
++    candidates = [answer]
++    approximation = _APPROX.split(answer)[-1].strip()
++    if approximation and approximation != answer:
++        candidates.append(approximation)
++    return candidates
++
++
+ @ray.remote  # pragma: no cover
+ class HFVerifyWorker:
+     def __init__(self) -> None:
+@@ -137,9 +295,23 @@
+                         extracted_answer = reward_dict["pred"]
+                     elif kwargs.get("math_verify_impl") == "hf_math_verify":
+                         ground_truth_parsable = "\\boxed{" + ground_truth + "}"
+-                        ret_score, extracted_answer = self.verify_func(
+-                            [ground_truth_parsable], [response]
+-                        )
++                        if kwargs.get("claim_grading") == "strict":
++                            # The claim is wrapped like the ground truth: both are
++                            # parsed as LaTeX (plain text is read number by number).
++                            ret_score, extracted_answer = 0.0, None
++                            for candidate in strict_claim_candidates(
++                                response, ground_truth
++                            ):
++                                ret_score, extracted_answer = self.verify_func(
++                                    [ground_truth_parsable],
++                                    ["\\boxed{" + candidate + "}"],
++                                )
++                                if float(ret_score) > 0:
++                                    break
++                        else:
++                            ret_score, extracted_answer = self.verify_func(
++                                [ground_truth_parsable], [response]
++                            )
+                     else:
+                         raise ValueError(
+                             f"Unknown math_verify_impl: {math_verify_impl}. Expected 'hf_math_verify' or 'dapo_math_verify'."
+@@ -484,6 +656,22 @@
+             f"{verifier_type=} must be a string but was {type(verifier_type)}"
+         )
+ 
++        claim_grading = cfg.get("claim_grading")
++        if claim_grading not in (None, "strict"):
++            raise ValueError(
++                f"Unknown claim_grading {claim_grading!r}: expected null or 'strict'."
++            )
++        if claim_grading is not None and (
++            verifier_type != "math"
++            or cfg.get("reward_frame") is None
++            or cfg.get("math_verify_impl") not in (None, "hf_math_verify")
++        ):
++            raise ValueError(
++                "claim_grading: strict grades the claim frame with the 'math' verifier "
++                "and hf_math_verify: set reward_frame, and leave verifier_type and "
++                "math_verify_impl at these values."
++            )
++
+         worker_cls = self.WORKER_CLASS_DICT[verifier_type]
+         self.workers = [
+             worker_cls.options(  # type: ignore # (decorated with @ray.remote)
+@@ -559,8 +747,18 @@
+         responses: list[str],
+         ground_truths: list[str],
+         return_extracted_answer: bool,
++        claim_grading: str | None,
+     ) -> tuple[list[float], list[str | None] | None]:
+-        """Verify responses on the workers, returning scores and extracted answers."""
++        """Verify responses on the workers, returning scores and extracted answers.
++
++        ``claim_grading`` is the env's setting when the responses are claim frames and
++        None for any other text.
++        """
++        verify_kwargs = {
++            "math_verify_impl": self.cfg.get("math_verify_impl", "hf_math_verify")
++        }
++        if claim_grading is not None:
++            verify_kwargs["claim_grading"] = claim_grading
+         chunked_assistant_response_batch = chunk_list_to_workers(
+             responses, self.num_workers
+         )
+@@ -577,7 +775,7 @@
+                 chunk,
+                 ground_truth_chunk,
+                 return_extracted_answer,
+-                math_verify_impl=self.cfg.get("math_verify_impl", "hf_math_verify"),
++                **verify_kwargs,
+             )
+             for i, (chunk, ground_truth_chunk) in enumerate(
+                 zip(chunked_assistant_response_batch, chunked_ground_truths)
+@@ -614,6 +812,9 @@
+             [frame_text(output, side_frame) for output in outputs],
+             [m["ground_truth"] for m in metadata],
+             return_extracted_answer=False,
++            claim_grading=self.cfg.get("claim_grading")
++            if side_frame == "claim"
++            else None,
+         )
+         claim_scores, reply_scores = (
+             (reward_scores, side_scores)
+@@ -678,7 +879,12 @@
+             ]
+ 
+         results, extracted_answers = self._verify(
+-            assistant_response_batch, ground_truths, return_extracted_answer
++            assistant_response_batch,
++            ground_truths,
++            return_extracted_answer,
++            claim_grading=self.cfg.get("claim_grading")
++            if reward_frame == "claim"
++            else None,
+         )
+         if outputs is not None:
+             metadata = self._add_frame_metrics(outputs, metadata, reward_frame, results)
+diff --git a/tests/unit/environments/test_math_environment.py b/tests/unit/environments/test_math_environment.py
+--- a/tests/unit/environments/test_math_environment.py
++++ b/tests/unit/environments/test_math_environment.py
+@@ -593,6 +593,7 @@
+             # The verifier must read the frame, not this text.
+             "content": "<|out|>think<|hdr|>The answer is 41.<|/out|>",
+             "apertus2_output": Apertus2Output(
++                think=None,
+                 claim=claim,
+                 reply=reply,
+                 calls=[],
+@@ -691,3 +692,194 @@
+         env.shutdown.remote()
+         ray.kill(env)
+         time.sleep(0.2)
++
++
++# ============================================================================
++# Strict grading of the claim frame
++# ============================================================================
++
++
++@pytest.mark.parametrize(
++    "claim, expected",
++    [
++        ("13", "13"),
++        (" 13. ", "13"),
++        ("Answer: 13", "13"),
++        ("The final answer is $13$", "13"),
++        ("\\text{Answer: }$211$", "211"),
++        ("\\boxed{13}", "13"),
++        ("$$\\frac{1}{2}$$", "\\frac{1}{2}"),
++        ("\\(x=13\\)", "x=13"),
++        ("\\,13\\,", "13"),
++        ("\\displaystyle \\sqrt{2}", "\\sqrt{2}"),
++        ("25°", "25^\\circ"),
++        ("0.333...", "0.333..."),
++        ("", ""),
++    ],
++)
++def test_normalize_claim(claim, expected):
++    from nemo_rl.environments.math_environment import normalize_claim
++
++    assert normalize_claim(claim) == expected
++
++
++@pytest.mark.parametrize(
++    "text, expected",
++    [
++        ("13", False),
++        ("12 or 13", True),
++        ("12 \\text{ or } 13", True),
++        ("12, 13", True),
++        ("12; 13", True),
++        ("12 and 13", True),
++        ("12 | 13", True),
++        ("12 \\lor 13", True),
++        ("12 \\vee 13", True),
++        ("13 \\text{ (or possibly 12)}", True),
++        ("n=5,\\ K=13", True),
++        ("1,2,\\ldots,100", True),
++        # Chinese "or" and the Chinese comma.
++        ("0\\text{或}-1", True),
++        ("0，-1", True),
++        # One answer: thousands separators, tuples, sets, intervals, absolute values.
++        ("1,234,567", False),
++        ("33,\\!340,\\!000", False),
++        ("\\$1,250", False),
++        ("(1, 2)", False),
++        ("\\{1, 2\\}", False),
++        ("[0, 1)", False),
++        ("|x| + 1", False),
++        ("\\frac{1}{2}", False),
++        ("x \\le 13", False),
++        ("\\,10\\,", False),
++        ("f(x)=x^2 \\text{ for } x>0", False),
++    ],
++)
++def test_lists_several_answers(text, expected):
++    from nemo_rl.environments.math_environment import lists_several_answers
++
++    assert lists_several_answers(text) is expected
++
++
++@pytest.mark.parametrize(
++    "claim, ground_truth, expected",
++    [
++        ("Answer: 13", "13", ["13"]),
++        ("12 or 13", "13", []),
++        ("1, 2, 3, \\dots, 100", "13", []),
++        ("", "13", []),
++        # A ground truth with several values accepts a list.
++        ("2, 3", "2, 3", ["2, 3"]),
++        ("x=2 \\text{ or } x=3", "2, 3", ["x=2 \\text{ or } x=3"]),
++        ("2, -2", "\\pm 2", ["2, -2"]),
++        # An approximation may be graded as its last value.
++        (
++            "\\sqrt{12.74} \\approx 3.57",
++            "3.57",
++            ["\\sqrt{12.74} \\approx 3.57", "3.57"],
++        ),
++        ("\\approx 13", "13", ["\\approx 13", "13"]),
++    ],
++)
++def test_strict_claim_candidates(claim, ground_truth, expected):
++    from nemo_rl.environments.math_environment import strict_claim_candidates
++
++    assert strict_claim_candidates(claim, ground_truth) == expected
++
++
++@pytest.fixture(scope="module")
++def strict_claim_env():
++    """Create a MathEnvironment that grades the claim frame strictly."""
++    env = create_env(
++        "math", {"num_workers": 2, "reward_frame": "claim", "claim_grading": "strict"}
++    )
++    yield env
++    env.shutdown.remote()
++    ray.kill(env)
++    time.sleep(0.2)
++
++
++# (ground truth, claim, reward under claim_grading: strict)
++STRICT_CLAIM_CASES = [
++    ("13", "13", 1.0),
++    ("13", "Answer: 13", 1.0),
++    ("13", "\\text{Answer: }$13$", 1.0),
++    ("13", "x=13", 1.0),
++    ("13", "\\frac{26}{2}", 1.0),
++    ("13", "12", 0.0),
++    # Several answers for a single-valued ground truth.
++    ("13", "12 or 13", 0.0),
++    ("13", "12, 13", 0.0),
++    ("13", "12 \\lor 13", 0.0),
++    ("13", "1,2,3,4,5,6,7,8,9,10,11,12,13", 0.0),
++    ("-1", "0\\text{或}-1", 0.0),
++    # Wrong answers that contain the ground truth's number.
++    ("13", "x \\le 13", 0.0),
++    ("13", "13\\sqrt{2}", 0.0),
++    ("13", "\\pm 13", 0.0),
++    # One answer written with a thousands separator or a degree sign.
++    ("33340000", "33,\\!340,\\!000", 1.0),
++    ("25", "25°", 1.0),
++    # LaTeX that plain-text grading does not parse.
++    ("\\frac{1}{2}", "\\frac12", 1.0),
++    ("\\frac{\\sqrt{3}}{3}", "\\frac{1}{\\sqrt3}", 1.0),
++    ("5-6\\ln 2", "5-6\\ln2", 1.0),
++    ("n-1", "n-1", 1.0),
++    ("(0,1)", "(0,1)", 1.0),
++    # A ground truth with several values.
++    ("2, 3", "3, 2", 1.0),
++    ("2, 3", "2", 0.0),
++    ("2, 3", "1,2,3,4,5", 0.0),
++    ("\\pm 2", "2, -2", 1.0),
++    ("3.57", "\\sqrt{12.74} \\approx 3.57", 1.0),
++]
++
++
++def test_strict_claim_grading_sets_the_reward(strict_claim_env):
++    conversations = [
++        _frames_conversation(claim, "It is \\boxed{" + ground_truth + "}.")
++        for ground_truth, claim, _ in STRICT_CLAIM_CASES
++    ]
++    metadata = [
++        {"ground_truth": ground_truth} for ground_truth, _, _ in STRICT_CLAIM_CASES
++    ]
++    result = ray.get(strict_claim_env.step.remote(conversations, metadata))
++
++    assert result.rewards.tolist() == [reward for _, _, reward in STRICT_CLAIM_CASES]
++    # The reply frame keeps the plain-text grading.
++    metrics = [m["frame_metrics"] for m in result.metadata]
++    assert [m["reply_correct"] for m in metrics] == [1.0] * len(STRICT_CLAIM_CASES)
++
++
++def test_plain_claim_grading_is_unchanged_by_default(claim_env):
++    conversations = [
++        _frames_conversation("12 or 13", "It is \\boxed{13}."),
++        _frames_conversation("\\frac12", "It is \\boxed{\\frac{1}{2}}."),
++    ]
++    metadata = [{"ground_truth": "13"}, {"ground_truth": "\\frac{1}{2}"}]
++    result = ray.get(claim_env.step.remote(conversations, metadata))
++
++    assert result.rewards.tolist() == [1.0, 0.0]
++
++
++@pytest.mark.parametrize(
++    "cfg",
++    [
++        {"num_workers": 1, "reward_frame": "claim", "claim_grading": "lenient"},
++        {"num_workers": 1, "claim_grading": "strict"},
++        {
++            "num_workers": 1,
++            "reward_frame": "claim",
++            "claim_grading": "strict",
++            "verifier_type": "claim_multichoice",
++        },
++    ],
++)
++def test_claim_grading_settings_fail_loudly(cfg):
++    env = create_env("math", cfg)
++    try:
++        with pytest.raises(Exception, match="claim_grading"):
++            ray.get(env.step.remote([], []))
++    finally:
++        ray.kill(env)
++        time.sleep(0.2)
+diff --git a/tests/unit/reference_configs/grpo_math_1B.yaml b/tests/unit/reference_configs/grpo_math_1B.yaml
+--- a/tests/unit/reference_configs/grpo_math_1B.yaml
++++ b/tests/unit/reference_configs/grpo_math_1B.yaml
+@@ -531,6 +531,7 @@
+     num_workers: 8
+     math_verify_impl: "hf_math_verify"
+     reward_frame: null
++    claim_grading: null
+ 
+ logger:
+   log_dir: "logs"  # Base directory for all logs

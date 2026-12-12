@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Thu, 10 Dec 2026 03:40:00 +0100
+Subject: [PATCH] Async GRPO: scale for skipped zero-advantage groups with the sequence-level loss
+
+With grpo.skip_zero_advantage_groups only the rows of prompt groups with differing rewards are trained, and
+their advantages are scaled so that the update equals that of the full batch. The scale was the kept share
+of loss tokens, which fits the token-level loss. The sequence-level loss (loss_fn.token_level_loss: false)
+divides by the number of rows: the scale is now the kept share of rows in that case. Unchanged for the
+token-level loss.
+---
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -2502,6 +2502,26 @@
+     return torch.sort(rows).values
+ 
+ 
++def _kept_loss_share(
++    train_data: BatchedDataDict[Any],
++    train_rows: list[int],
++    token_level: bool,
++) -> torch.Tensor:
++    """Share of the loss divisor that the rows in ``train_rows`` hold.
++
++    An optimizer step divides its loss by the loss tokens of its rows (token-level
++    loss) or by the number of its rows (sequence-level loss). When only ``train_rows``
++    are trained, scaling their advantages by this share gives the update that the full
++    batch would have given.
++    """
++    sample_mask = train_data["sample_mask"].float()
++    if token_level:
++        weight = (train_data["token_mask"] * sample_mask.unsqueeze(-1)).sum(dim=-1)
++    else:
++        weight = sample_mask
++    return weight[train_rows].sum() / weight.sum().clamp(min=1)
++
++
+ # Kept in the batch so row selection and dynamic-sampling caches preserve it.
+ PROMPT_GROUP_IDS_KEY = "prompt_group_ids"
+ 
+@@ -5815,14 +5835,14 @@
+                         )
+                     else:
+                         # Each optimizer step divides its loss by the loss tokens of its
+-                        # rows; scaling the advantages by the kept share of loss tokens
+-                        # gives the update the full batch would have given.
++                        # rows (token-level loss) or by their number (sequence-level
++                        # loss); scaling the advantages by the kept share of that
++                        # divisor gives the update the full batch would have given.
+                         trained_data = train_data.select_indices(train_rows)
+-                        loss_mask = train_data["token_mask"] * train_data[
+-                            "sample_mask"
+-                        ].unsqueeze(-1)
+-                        kept_share = loss_mask[train_rows].sum() / loss_mask.sum().clamp(
+-                            min=1
++                        kept_share = _kept_loss_share(
++                            train_data,
++                            train_rows,
++                            master_config.loss_fn.token_level_loss,
+                         )
+                         trained_data["advantages"] = (
+                             trained_data["advantages"] * kept_share
+diff --git a/tests/unit/algorithms/test_kept_loss_share.py b/tests/unit/algorithms/test_kept_loss_share.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/algorithms/test_kept_loss_share.py
+@@ -0,0 +1,77 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Scale of the advantages when only the prompt groups with differing rewards are trained."""
++
++import pytest
++import torch
++
++from nemo_rl.algorithms.grpo import _kept_loss_share
++from nemo_rl.algorithms.utils import masked_mean
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++
++
++def _data(tokens, sample_mask=None):
++    token_mask = torch.zeros(len(tokens), max(tokens))
++    for row, n in enumerate(tokens):
++        token_mask[row, :n] = 1
++    if sample_mask is None:
++        sample_mask = torch.ones(len(tokens))
++    return BatchedDataDict({"token_mask": token_mask, "sample_mask": sample_mask})
++
++
++def test_token_level_loss_uses_the_share_of_loss_tokens():
++    data = _data([10, 30, 60, 100])
++    assert _kept_loss_share(data, [2, 3], True).item() == pytest.approx(160 / 200)
++
++
++def test_sequence_level_loss_uses_the_share_of_rows():
++    data = _data([10, 30, 60, 100])
++    assert _kept_loss_share(data, [2, 3], False).item() == pytest.approx(0.5)
++
++
++def test_rows_out_of_the_loss_do_not_count():
++    data = _data([10, 30, 60, 100], torch.tensor([1.0, 0.0, 1.0, 1.0]))
++    assert _kept_loss_share(data, [2, 3], True).item() == pytest.approx(160 / 170)
++    assert _kept_loss_share(data, [2, 3], False).item() == pytest.approx(2 / 3)
++
++
++def test_all_rows_kept_gives_one():
++    data = _data([10, 30, 60])
++    assert _kept_loss_share(data, [0, 1, 2], True).item() == pytest.approx(1.0)
++    assert _kept_loss_share(data, [0, 1, 2], False).item() == pytest.approx(1.0)
++
++
++@pytest.mark.parametrize("token_level", [True, False])
++def test_scaled_loss_of_the_kept_rows_equals_the_loss_of_the_full_batch(token_level):
++    # Rows 0 and 1 have advantage 0 (a prompt group with equal rewards) and are left out.
++    tokens = [10, 30, 60, 100]
++    data = _data(tokens)
++    advantages = torch.tensor([0.0, 0.0, 1.5, -0.5])
++    per_token = torch.rand(4, 100)
++    rows = [2, 3]
++    mask, sample_mask = data["token_mask"], data["sample_mask"]
++
++    def loss(adv, keep):
++        values = per_token[keep] * adv[keep].unsqueeze(-1)
++        if token_level:
++            return masked_mean(values, mask[keep], global_normalization_factor=mask[keep].sum())
++        return masked_mean(
++            masked_mean(values, mask[keep], dim=-1),
++            sample_mask[keep],
++            global_normalization_factor=sample_mask[keep].sum(),
++        )
++
++    full = loss(advantages, [0, 1, 2, 3])
++    kept = loss(advantages * _kept_loss_share(data, rows, token_level), rows)
++    assert kept.item() == pytest.approx(full.item(), rel=1e-5)

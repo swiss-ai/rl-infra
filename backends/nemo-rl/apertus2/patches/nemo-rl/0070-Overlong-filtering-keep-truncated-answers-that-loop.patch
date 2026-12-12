@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Thu, 10 Dec 2026 04:20:00 +0100
+Subject: [PATCH] Overlong filtering: keep truncated answers that loop in the loss
+
+New setting grpo.overlong_filtering_keep_loops (off by default), for use with grpo.overlong_filtering. A
+truncated answer that ends in a loop stays in the loss; only the truncated answers that were still
+producing new text are left out of it. Loop: at least half of the 16-token windows in the last 2,000
+generated tokens occurred earlier in the answer, or 3,000 consecutive tokens were sampled with a
+probability above 0.99 (the early-stopping rule of MiniMax-M1). Each step prints the counts and, for the
+answers left out, how close they are to either limit.
+---
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ import gc
+ import json
++import math
+ import os
+ import time
+ import warnings
+@@ -361,6 +362,12 @@
+     # Legacy async config block; SC reads its async knobs from `async_rl` instead.
+     async_grpo: AsyncGRPOConfig | None = Field(default_factory=AsyncGRPOConfig)
+     overlong_filtering: bool = False
++    # With overlong_filtering: a truncated answer that ends in a loop stays in the
++    # loss (reward and weight as without the filtering); only the truncated answers
++    # that were still producing new text are left out. A loop is an answer whose
++    # ending repeats earlier text of the same answer, or whose ending was sampled
++    # with a probability near 1 token after token (see _looping_rows).
++    overlong_filtering_keep_loops: bool = False
+     # Async GRPO only: leave prompt groups whose rewards are all equal (zero
+     # advantage, so zero gradient) out of the logprob and training passes. The
+     # advantages of the trained rows are scaled so each optimizer step equals the
+@@ -2577,6 +2584,117 @@
+     return num_masked
+ 
+ 
++# Loop test of a truncated answer (overlong_filtering_keep_loops).
++# Repetition: share of the 16-token windows in the last 2,000 generated tokens that
++# occurred earlier in the same answer; a loop at one half or more. On the recorded
++# answers of earlier runs the share is under 0.05 for answers that keep reasoning and
++# above 0.95 for verbatim loops.
++LOOP_REPEAT_WINDOW = 16
++LOOP_REPEAT_TAIL = 2000
++LOOP_REPEAT_SHARE = 0.5
++# Probability: 3,000 consecutive tokens sampled with a probability above 0.99 each,
++# the early-stopping rule of MiniMax-M1 (arXiv 2506.13585).
++LOOP_PROBABILITY = 0.99
++LOOP_PROBABILITY_RUN = 3000
++
++
++def _tail_repeat_share(
++    token_ids: torch.Tensor,
++    window: int = LOOP_REPEAT_WINDOW,
++    tail: int = LOOP_REPEAT_TAIL,
++) -> float:
++    """Share of the windows in the last ``tail`` tokens that occurred earlier in the sequence."""
++    ids = token_ids.flatten().to(torch.int64)
++    if ids.numel() <= window:
++        return 0.0
++    # One 64-bit hash per window (the products wrap around), then the first position of
++    # each hash value.
++    multipliers = torch.tensor(
++        [pow(1000003, k, 2**61 - 1) for k in range(window)], dtype=torch.int64
++    )
++    hashes = (ids.unfold(0, window, 1) * multipliers).sum(dim=-1)
++    _, inverse = torch.unique(hashes, return_inverse=True)
++    position = torch.arange(hashes.numel())
++    first = torch.full((int(inverse.max().item()) + 1,), hashes.numel()).scatter_reduce(
++        0, inverse, position, reduce="amin"
++    )
++    repeated = first[inverse] < position
++    return repeated[-tail:].float().mean().item()
++
++
++def _longest_high_probability_run(
++    logprobs: torch.Tensor, probability: float = LOOP_PROBABILITY
++) -> int:
++    """Length of the longest run of consecutive tokens sampled above ``probability``."""
++    high = logprobs.flatten() > math.log(probability)
++    if not bool(high.any()):
++        return 0
++    padded = torch.cat([torch.tensor([False]), high, torch.tensor([False])]).int()
++    change = padded[1:] - padded[:-1]
++    starts = torch.nonzero(change == 1).flatten()
++    ends = torch.nonzero(change == -1).flatten()
++    return int((ends - starts).max().item())
++
++
++def _looping_rows(
++    message_logs: list[LLMMessageLogType | VLMMessageLogType],
++    truncated: torch.Tensor,
++    repeat_share: float = LOOP_REPEAT_SHARE,
++    probability_run: int = LOOP_PROBABILITY_RUN,
++    window: int = LOOP_REPEAT_WINDOW,
++    tail: int = LOOP_REPEAT_TAIL,
++) -> torch.Tensor:
++    """Rows of ``truncated`` whose last generated message ends in a loop.
++
++    A truncated answer is a loop when at least ``repeat_share`` of the windows in its
++    last ``tail`` generated tokens occurred earlier in it, or when it contains
++    ``probability_run`` consecutive tokens sampled with a probability above
++    LOOP_PROBABILITY. Prints the counts and, for the answers not flagged, how close
++    they are to either limit.
++    """
++    truncated = torch.as_tensor(truncated).bool()
++    loops = torch.zeros_like(truncated)
++    by_repeat = by_run = 0
++    other_shares: list[float] = []
++    other_runs: list[int] = []
++    for row in torch.nonzero(truncated).flatten().tolist():
++        generated = [
++            message
++            for message in message_logs[row]
++            if message["role"] == "assistant" and "generation_logprobs" in message
++        ]
++        if not generated:
++            continue
++        share = _tail_repeat_share(generated[-1]["token_ids"], window, tail)
++        run = _longest_high_probability_run(generated[-1]["generation_logprobs"])
++        repeat_hit, run_hit = share >= repeat_share, run >= probability_run
++        by_repeat += repeat_hit
++        by_run += run_hit
++        if repeat_hit or run_hit:
++            loops[row] = True
++        else:
++            other_shares.append(share)
++            other_runs.append(run)
++    num_truncated = int(truncated.sum().item())
++    num_loops = int(loops.sum().item())
++    line = (
++        f"[INFO] overlong filtering: {num_truncated} truncated answers, {num_loops} kept "
++        f"in the loss as loops (repetition {by_repeat}, probability run {by_run}), "
++        f"{num_truncated - num_loops} left out"
++    )
++    if other_shares:
++        shares = torch.tensor(other_shares)
++        runs = torch.tensor(other_runs, dtype=torch.float32)
++        line += (
++            f"; left out: repetition share median {shares.median().item():.3f}, "
++            f"p90 {shares.quantile(0.9).item():.3f}, max {shares.max().item():.3f}; "
++            f"longest probability run median {int(runs.median().item())}, "
++            f"p90 {int(runs.quantile(0.9).item())}, max {int(runs.max().item())}"
++        )
++    print(line, flush=True)
++    return loops
++
++
+ def _should_log_nemo_gym_responses(master_config: MasterConfig) -> bool:
+     """Whether NeMo Gym is responsible for full response logging.
+ 
+@@ -3677,6 +3795,10 @@
+ 
+                         if isinstance(truncated, list):
+                             truncated = torch.tensor(truncated, dtype=torch.bool)
++                        if master_config.grpo.overlong_filtering_keep_loops:
++                            truncated = truncated.bool() & ~_looping_rows(
++                                repeated_batch["message_log"], truncated
++                            )
+ 
+                         loss_multiplier[truncated] = 0
+                         repeated_batch["loss_multiplier"] = loss_multiplier
+@@ -5576,6 +5698,10 @@
+ 
+                             if isinstance(truncated, list):
+                                 truncated = torch.tensor(truncated, dtype=torch.bool)
++                            if master_config.grpo.overlong_filtering_keep_loops:
++                                truncated = truncated.bool() & ~_looping_rows(
++                                    repeated_batch["message_log"], truncated
++                                )
+ 
+                             loss_multiplier[truncated] = 0
+                             repeated_batch["loss_multiplier"] = loss_multiplier
+diff --git a/tests/unit/algorithms/test_overlong_keep_loops.py b/tests/unit/algorithms/test_overlong_keep_loops.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/algorithms/test_overlong_keep_loops.py
+@@ -0,0 +1,144 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Truncated answers that loop stay in the loss (grpo.overlong_filtering_keep_loops)."""
++
++import math
++
++import pytest
++import torch
++
++from nemo_rl.algorithms import grpo
++from nemo_rl.algorithms.grpo import (
++    GRPOConfig,
++    _longest_high_probability_run,
++    _looping_rows,
++    _tail_repeat_share,
++)
++
++LOW, HIGH = math.log(0.5), math.log(0.999)
++
++
++def _message(ids, logprobs=None, role="assistant"):
++    message = {"role": role, "token_ids": torch.as_tensor(ids)}
++    if logprobs is not None:
++        message["generation_logprobs"] = torch.as_tensor(logprobs, dtype=torch.float32)
++    return message
++
++
++def _logs(rows):
++    return [
++        [_message([1, 2, 3], role="user"), _message(ids, logprobs)]
++        for ids, logprobs in rows
++    ]
++
++
++NEW = torch.arange(400)
++LOOP = torch.cat([torch.arange(100), torch.arange(10, 20).repeat(30)])
++LOW_400 = torch.full((400,), LOW)
++
++
++def test_off_by_default_and_the_limits():
++    assert GRPOConfig.model_fields["overlong_filtering_keep_loops"].default is False
++    assert (grpo.LOOP_REPEAT_WINDOW, grpo.LOOP_REPEAT_TAIL) == (16, 2000)
++    assert grpo.LOOP_REPEAT_SHARE == 0.5
++    assert (grpo.LOOP_PROBABILITY, grpo.LOOP_PROBABILITY_RUN) == (0.99, 3000)
++
++
++def test_new_text_has_no_repetition():
++    assert _tail_repeat_share(torch.arange(5000)) == 0.0
++
++
++def test_verbatim_loop_is_fully_repeated():
++    # 3,000 new tokens, then a loop of 50 tokens for 5,000 tokens.
++    ids = torch.cat([torch.arange(3000), torch.arange(100, 150).repeat(100)])
++    assert _tail_repeat_share(ids) == pytest.approx(1.0)
++
++
++def test_loop_in_the_second_half_of_the_tail():
++    # 10,000 new tokens, then a loop of 20 tokens for 1,000 tokens: about half of the last
++    # 2,000 windows repeat (the first pass over the seam of the loop does not).
++    ids = torch.cat([torch.arange(10000), torch.arange(500, 520).repeat(50)])
++    assert _tail_repeat_share(ids) == pytest.approx(970 / 2000)
++
++
++def test_short_sequences():
++    assert _tail_repeat_share(torch.arange(10)) == 0.0
++    assert _tail_repeat_share(torch.tensor([7] * 40)) == pytest.approx(24 / 25)
++
++
++def test_longest_high_probability_run():
++    logprobs = torch.tensor([LOW] * 5 + [HIGH] * 7 + [LOW] + [HIGH] * 3)
++    assert _longest_high_probability_run(logprobs) == 7
++    assert _longest_high_probability_run(torch.tensor([LOW] * 4)) == 0
++    assert _longest_high_probability_run(torch.tensor([HIGH] * 9)) == 9
++    # A probability of exactly 0.99 is not above the limit.
++    assert _longest_high_probability_run(torch.tensor([math.log(0.99)] * 9)) == 0
++
++
++def test_looping_rows_flags_repetition_or_a_probability_run(capsys):
++    high_run = torch.cat([torch.full((300,), LOW), torch.full((100,), HIGH)])
++    logs = _logs(
++        [(NEW, LOW_400), (LOOP, LOW_400), (NEW, high_run), (NEW, LOW_400), (LOOP, LOW_400)]
++    )
++    truncated = torch.tensor([True, True, True, False, False])
++    loops = _looping_rows(logs, truncated, probability_run=80, window=4, tail=100)
++    assert loops.tolist() == [False, True, True, False, False]
++    out = capsys.readouterr().out
++    assert (
++        "3 truncated answers, 2 kept in the loss as loops (repetition 1, probability "
++        "run 1), 1 left out" in out
++    )
++    assert "repetition share median 0.000" in out
++
++
++def test_only_the_last_generated_message_is_tested():
++    # An earlier generated turn loops; the truncated last turn does not.
++    earlier = torch.arange(10, 20).repeat(40)
++    logs = [
++        [
++            _message([1, 2, 3], role="user"),
++            _message(earlier, LOW_400),
++            _message([5] * 50, role="user"),
++            _message(torch.arange(1000, 1400), LOW_400),
++        ]
++    ]
++    assert _looping_rows(logs, torch.tensor([True]), window=4, tail=100).tolist() == [
++        False
++    ]
++
++
++def test_row_without_a_generated_message_is_not_a_loop():
++    logs = [[_message([1, 2, 3], role="user")]]
++    assert _looping_rows(logs, torch.tensor([True])).tolist() == [False]
++
++
++def test_filter_leaves_out_only_the_truncated_answers_that_do_not_loop():
++    # As the training loops apply it.
++    truncated = torch.tensor([True, True, False])
++    logs = _logs([(NEW, LOW_400), (LOOP, LOW_400), (NEW, LOW_400)])
++    loss_multiplier = torch.ones(3)
++    left_out = truncated.bool() & ~_looping_rows(logs, truncated, window=4, tail=100)
++    loss_multiplier[left_out] = 0
++    assert loss_multiplier.tolist() == [0.0, 1.0, 1.0]
++
++
++def test_default_limits_on_answers_of_full_length():
++    generator = torch.Generator().manual_seed(0)
++    new = torch.randint(0, 50000, (65536,), generator=generator)
++    loop = torch.cat([new[:40000], new[39000:39200].repeat(128)])[:65536]
++    low = torch.full((65536,), LOW)
++    flags = _looping_rows(_logs([(new, low), (loop, low)]), torch.tensor([True, True]))
++    assert flags.tolist() == [False, True]
++    sure = torch.cat([torch.full((60000,), LOW), torch.full((5536,), HIGH)])
++    assert _looping_rows(_logs([(new, sure)]), torch.tensor([True])).tolist() == [True]

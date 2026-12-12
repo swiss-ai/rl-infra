@@ -1,0 +1,412 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Wed, 9 Dec 2026 05:00:00 +0100
+Subject: [PATCH] Length decay: the pass rate of the prompt group as floor
+
+New setting grpo.reward_shaping.length_decay_group_floor: pass_rate (off by default). In a prompt group with
+correct and other answers, the reward of a correct answer falls linearly from 1 at the length of the group's
+ranked correct answer (length_decay_group_start_fraction) to the group's share of correct answers at
+length_decay_end tokens. With rewards of 0 and 1 the group mean is at most that share, so a correct answer
+never gets a negative advantage. Groups with only correct answers and groups with fewer correct answers than
+the rank are not decayed; there is no latest start. The other settings behave as before.
+---
+diff --git a/nemo_rl/algorithms/reward_functions.py b/nemo_rl/algorithms/reward_functions.py
+--- a/nemo_rl/algorithms/reward_functions.py
++++ b/nemo_rl/algorithms/reward_functions.py
+@@ -12,7 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ import math
+-from typing import TypeVar
++from typing import Literal, TypeVar
+ 
+ import torch
+ from pydantic import BaseModel
+@@ -50,7 +50,7 @@
+     # Length decay of positive rewards. A reward above zero is multiplied by a factor that is 1 up to
+     # length_decay_start tokens (prompt and answer together), falls linearly to length_decay_floor at
+     # length_decay_end tokens and stays there. Rewards of zero or below are left as they are. Applied
+-    # after the rules above; off while length_decay_start is None.
++    # after the rules above; off while length_decay_start and length_decay_group_floor are None.
+     length_decay_start: int | None = None
+     length_decay_end: int | None = None
+     length_decay_floor: float = 0.5
+@@ -60,6 +60,14 @@
+     # rank keep their reward. length_decay_start is then the latest start; it is also the start
+     # of a group with fewer correct answers than that rank.
+     length_decay_group_start_fraction: float | None = None
++    # Floor of the length decay relative to the prompt group (off while None). "pass_rate": the
++    # floor of a group is its share of correct answers, so with rewards of 0 and 1 a correct
++    # answer is never below the mean reward of its group. A group with fewer correct answers
++    # than the rank of length_decay_group_start_fraction, or with only correct answers, is not
++    # decayed, and the start of a group is its ranked correct answer without a latest start.
++    # Needs length_decay_group_start_fraction and length_decay_end; length_decay_start must be
++    # unset and length_decay_floor is not used.
++    length_decay_group_floor: Literal["pass_rate"] | None = None
+ 
+ 
+ def _apply_truncation_shaping(
+@@ -233,6 +241,124 @@
+     return starts, num_from_rank
+ 
+ 
++def _length_decay_pass_rate_groups(
++    lengths: torch.Tensor,
++    rewards: torch.Tensor,
++    truncated: torch.Tensor | None,
++    group_ids: torch.Tensor,
++    fraction: float,
++    end: int,
++) -> tuple[torch.Tensor, torch.Tensor, int, int, int]:
++    """Start and floor of the decay of each sample, with its group's pass rate as floor.
++
++    The correct answers of a group (positive reward, not truncated) are ordered by length. In a
++    group with at least ``ceil(fraction * group size)`` correct answers and at least one answer
++    that is not correct, the start is the length at that rank and the floor is the share of
++    correct answers in the group. The other groups are not decayed (floor 1): fewer correct
++    answers than the rank, only correct answers, or a ranked answer at ``end`` tokens. Returns
++    the starts, the floors, and the numbers of groups that are decayed, that have fewer correct
++    answers than the rank, and that have only correct answers.
++    """
++    starts = torch.zeros(lengths.shape, device=lengths.device)
++    floors = torch.ones(lengths.shape, device=lengths.device)
++    correct = rewards > 0
++    if truncated is not None:
++        correct = correct & ~truncated
++    _, group = torch.unique(group_ids.to(lengths.device), dim=0, return_inverse=True)
++    group = group.flatten()
++    num_decayed = num_few_correct = num_all_correct = 0
++    for g in range(int(group.max().item()) + 1):
++        members = group == g
++        size = int(members.sum().item())
++        rank = max(1, math.ceil(fraction * size - 1e-9))
++        correct_lengths = lengths[members & correct]
++        num_correct = correct_lengths.numel()
++        if num_correct < rank:
++            num_few_correct += 1
++            continue
++        if num_correct == size:
++            num_all_correct += 1
++            continue
++        at_rank = float(torch.sort(correct_lengths).values[rank - 1].item())
++        if at_rank >= end:
++            continue
++        starts[members] = at_rank
++        floors[members] = num_correct / size
++        num_decayed += 1
++    return starts, floors, num_decayed, num_few_correct, num_all_correct
++
++
++def _apply_pass_rate_length_decay(
++    batch: BatchedDataDict,
++    cfg: RewardShapingConfig,
++    group_ids: torch.Tensor | None,
++) -> BatchedDataDict:
++    """Length decay whose floor is the pass rate of the prompt group.
++
++    Used with ``length_decay_group_floor: pass_rate``. In a group with correct and other answers, a correct answer keeps its reward up to the length
++    of the group's correct answer of rank ``ceil(length_decay_group_start_fraction * group
++    size)``; beyond it the reward falls linearly to the group's share of correct answers at
++    ``length_decay_end`` tokens. With rewards of 0 and 1 the mean reward of a group is at most
++    that share: every correct answer keeps a non-negative advantage, and a shorter one is never
++    below a longer one. A group whose answers are all correct keeps equal rewards (zero
++    advantage), and a group with fewer correct answers than the rank is not decayed.
++    """
++    fraction, end = cfg.length_decay_group_start_fraction, cfg.length_decay_end
++    if fraction is None or end is None:
++        raise ValueError(
++            "length_decay_group_floor needs length_decay_group_start_fraction and "
++            "length_decay_end"
++        )
++    if cfg.length_decay_start is not None:
++        raise ValueError(
++            "length_decay_group_floor does not use length_decay_start (the start of a group is "
++            "its ranked correct answer, without a latest start); leave length_decay_start unset"
++        )
++    assert 0 < fraction <= 1, (
++        f"length_decay_group_start_fraction must be in (0, 1], got {fraction}"
++    )
++    assert end > 0, f"length_decay_end must be positive, got {end}"
++    if group_ids is None:
++        raise ValueError(
++            "length_decay_group_floor needs the prompt group ids of the batch "
++            "(apply_reward_shaping(..., group_ids=...)); this training loop does not pass them"
++        )
++
++    rewards = batch["total_reward"]
++    lengths = _sequence_token_lengths(batch).to(rewards.device)
++    assert len(lengths) == len(rewards), (
++        "The number of messages in the batch must match the number of rewards"
++    )
++    assert len(group_ids) == len(rewards), (
++        "The number of group ids in the batch must match the number of rewards"
++    )
++    truncated = batch.get("truncated")
++    if truncated is not None:
++        truncated = torch.as_tensor(truncated, dtype=torch.bool).to(rewards.device)
++    starts, floors, num_decayed_groups, num_few_correct, num_all_correct = (
++        _length_decay_pass_rate_groups(
++            lengths, rewards, truncated, group_ids, fraction, end
++        )
++    )
++    depth = ((lengths.float() - starts) / (end - starts)).clamp(0.0, 1.0)
++    factor = (1.0 - (1.0 - floors) * depth).to(rewards.dtype)
++    decayed = (rewards > 0) & (factor < 1)
++    batch["total_reward"] = torch.where(rewards > 0, rewards * factor, rewards)
++    num_decayed = int(decayed.sum().item())
++    mean_factor = factor[decayed].mean().item() if num_decayed else 1.0
++    num_groups = int(torch.unique(group_ids, dim=0).shape[0])
++    print(
++        f"[INFO] length decay applied: {num_decayed}/{len(rewards)} positive rewards past "
++        f"their group's start (correct answer of rank {fraction} x group size by length), "
++        f"floor = the group's share of correct answers at {end} tokens, in "
++        f"{num_decayed_groups}/{num_groups} groups; not decayed: {num_few_correct} groups with "
++        f"fewer correct answers than the rank, {num_all_correct} groups with only correct "
++        f"answers; mean factor on them={mean_factor:.4f}",
++        flush=True,
++    )
++    return batch
++
++
+ def apply_length_decay(
+     batch: BatchedDataDict,
+     cfg: RewardShapingConfig,
+@@ -248,8 +374,11 @@
+     one under ``stop_properly_penalty_coef: 0``, is neither better nor worse for its length. The
+     decayed rewards go through the usual GRPO baseline and normalisation: a correct answer past
+     the start is below the shorter correct answers of its group, also in a group whose answers are
+-    all correct.
++    all correct. With ``length_decay_group_floor`` the rule of ``_apply_pass_rate_length_decay``
++    applies instead.
+     """
++    if cfg.length_decay_group_floor is not None:
++        return _apply_pass_rate_length_decay(batch, cfg, group_ids)
+     start, end, floor = (
+         cfg.length_decay_start,
+         cfg.length_decay_end,
+@@ -322,6 +451,8 @@
+     the length decay uses them.
+     """
+     batch = _apply_truncation_shaping(batch, cfg)
+-    if cfg.enabled and cfg.length_decay_start is not None:
++    if cfg.enabled and (
++        cfg.length_decay_start is not None or cfg.length_decay_group_floor is not None
++    ):
+         batch = apply_length_decay(batch, cfg, group_ids)
+     return batch
+diff --git a/tests/unit/algorithms/test_pass_rate_length_decay.py b/tests/unit/algorithms/test_pass_rate_length_decay.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/algorithms/test_pass_rate_length_decay.py
+@@ -0,0 +1,211 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Length decay whose floor is the pass rate of the prompt group."""
++
++import types
++
++import pytest
++import torch
++from pydantic import ValidationError
++
++from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
++from nemo_rl.algorithms.grpo import _rows_to_train
++from nemo_rl.algorithms.reward_functions import (
++    RewardShapingConfig,
++    apply_reward_shaping,
++)
++from tests.unit.algorithms.utils import create_mock_batch_with_responses
++
++# Start at the correct answer of rank ceil(0.25 * group size) by length; the floor, reached at
++# 200 tokens, is the group's share of correct answers.
++PASS_RATE_DECAY = dict(
++    enabled=True,
++    stop_properly_penalty_coef=0.0,
++    length_decay_end=200,
++    length_decay_group_start_fraction=0.25,
++    length_decay_group_floor="pass_rate",
++)
++
++
++def _batch(sequence_lengths, rewards, truncated=None):
++    # The mock prompt has 3 tokens: sequence length = response length + 3.
++    batch = create_mock_batch_with_responses(
++        num_samples=len(sequence_lengths),
++        response_lengths=[n - 3 for n in sequence_lengths],
++        initial_rewards=rewards,
++    )
++    batch["truncated"] = torch.tensor(truncated or [False] * len(sequence_lengths))
++    return batch
++
++
++def _groups(*sizes):
++    return torch.cat(
++        [torch.full((size, 1), g, dtype=torch.long) for g, size in enumerate(sizes)]
++    )
++
++
++def _shape(lengths, rewards, group_ids, truncated=None, **overrides):
++    cfg = RewardShapingConfig(**{**PASS_RATE_DECAY, **overrides})
++    out = apply_reward_shaping(_batch(lengths, rewards, truncated), cfg, group_ids)
++    return out["total_reward"]
++
++
++def _batch_estimator():
++    return GRPOAdvantageEstimator(
++        types.SimpleNamespace(
++            use_leave_one_out_baseline=False,
++            normalize_rewards=True,
++            batch_std_normalization=True,
++        ),
++        None,
++    )
++
++
++def test_group_floor_is_off_by_default():
++    assert RewardShapingConfig().length_decay_group_floor is None
++
++
++def test_reward_falls_to_the_pass_rate_of_the_group():
++    # 8 answers, rank 2. Six correct (20 to 200 tokens) and two wrong: start 40, floor 6 / 8.
++    lengths = [20, 40, 80, 120, 160, 200, 30, 50]
++    graded = [1.0] * 6 + [0.0, 0.0]
++    rewards = _shape(lengths, graded, _groups(8))
++    expected = torch.tensor([1.0, 1.0, 0.9375, 0.875, 0.8125, 0.75, 0.0, 0.0])
++    assert torch.allclose(rewards, expected)
++
++
++def test_group_with_only_correct_answers_is_not_decayed():
++    lengths = [20, 40, 60, 80, 100, 120, 140, 200]
++    rewards = _shape(lengths, [1.0] * 8, _groups(8))
++    assert torch.all(rewards == 1.0)
++
++
++def test_group_with_fewer_correct_answers_than_the_rank_is_not_decayed():
++    # Rank 2 of 8, one correct answer at 180 tokens: it keeps the full reward.
++    rewards = _shape(
++        [20, 30, 40, 50, 60, 70, 80, 180], [0.0] * 7 + [1.0], _groups(8)
++    )
++    assert torch.allclose(rewards, torch.tensor([0.0] * 7 + [1.0]))
++
++
++def test_start_has_no_latest_value():
++    # Group of 4: rank 1, correct answers at 180, 190 and 200 tokens, one wrong answer: start
++    # 180, floor 3 / 4.
++    rewards = _shape([180, 190, 200, 160], [1.0, 1.0, 1.0, 0.0], _groups(4))
++    assert torch.allclose(rewards, torch.tensor([1.0, 0.875, 0.75, 0.0]))
++
++
++def test_ranked_answer_at_the_end_gives_no_decay():
++    rewards = _shape([200, 200, 200, 50], [1.0, 1.0, 1.0, 0.0], _groups(4))
++    assert torch.allclose(rewards, torch.tensor([1.0, 1.0, 1.0, 0.0]))
++
++
++def test_truncated_answers_do_not_count_as_correct():
++    # stop_properly_penalty_coef 1 keeps the graded reward of a truncated answer; it is still
++    # not a correct answer: 3 of 4 correct, rank 1, start 60, floor 0.75.
++    lengths, graded = [30, 60, 130, 200], [1.0] * 4
++    truncated = [True, False, False, False]
++    rewards = _shape(
++        lengths, graded, _groups(4), truncated, stop_properly_penalty_coef=1.0
++    )
++    assert torch.allclose(rewards, torch.tensor([1.0, 1.0, 0.875, 0.75]))
++    # With the coefficient 0 the truncated answer is at zero; the correct ones are as above.
++    rewards = _shape(lengths, graded, _groups(4), truncated)
++    assert torch.allclose(rewards, torch.tensor([0.0, 1.0, 0.875, 0.75]))
++
++
++def test_each_group_has_its_own_start_and_floor_and_partial_rewards_scale():
++    # Group 0 (rank 1 of 4): three correct, start 20, floor 0.75. Group 1: two correct, start
++    # 100, floor 0.5.
++    lengths = [20, 110, 200, 65, 100, 150, 200, 20]
++    graded = [1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]
++    rewards = _shape(lengths, graded, _groups(4, 4))
++    expected = torch.tensor([1.0, 0.875, 0.75, 0.0, 1.0, 0.0, 0.5, 0.0])
++    assert torch.allclose(rewards, expected)
++
++    graded[:4] = [1.0, 0.6, 0.3, 0.0]
++    rewards = _shape(lengths, graded, _groups(4, 4))
++    assert torch.allclose(rewards[:4], torch.tensor([1.0, 0.525, 0.225, 0.0]))
++    assert torch.allclose(rewards[4:], expected[4:])
++
++
++def test_correct_answers_never_get_a_negative_advantage():
++    # Rewards of 0 and 1: the mean of a group is at most its share of correct answers, and that
++    # share is the lowest reward a correct answer can have.
++    generator = torch.Generator().manual_seed(0)
++    num_groups, size = 64, 16
++    total = num_groups * size
++    lengths = torch.randint(10, 201, (total,), generator=generator)
++    solve_rate = torch.linspace(0.05, 0.95, num_groups).repeat_interleave(size)
++    graded = (torch.rand(total, generator=generator) < solve_rate).float()
++    truncated = (lengths == 200) & (torch.rand(total, generator=generator) < 0.5)
++    prompt_ids = _groups(*[size] * num_groups)
++    shaped = _shape(lengths.tolist(), graded.tolist(), prompt_ids, truncated.tolist())
++
++    correct = (graded > 0) & ~truncated
++    assert torch.all(shaped[~correct] == 0)
++    pass_rates = correct.view(num_groups, size).float().mean(dim=1)
++    assert torch.all(shaped.view(num_groups, size).mean(dim=1) <= pass_rates + 1e-6)
++    floors = pass_rates.repeat_interleave(size)
++    assert torch.all(shaped[correct] >= floors[correct] - 1e-6)
++    assert (shaped[correct] < 1).any()
++
++    advantages = _batch_estimator().compute_advantage(
++        prompt_ids, shaped, torch.ones(total, 1)
++    )[:, 0]
++    assert torch.all(advantages[correct] >= -1e-5)
++    assert advantages[correct].max() > 0
++    # Among the correct answers of a group, a shorter one is never below a longer one.
++    for g in range(num_groups):
++        rows = torch.arange(g * size, (g + 1) * size)
++        rows = rows[correct[rows]]
++        by_length = shaped[rows[torch.argsort(lengths[rows])]]
++        assert torch.all(by_length[1:] <= by_length[:-1] + 1e-6)
++
++
++def test_rule_end_to_end():
++    # Three groups of 4 (rank 1). Group 0: every answer correct, lengths differ: equal rewards,
++    # skipped. Group 1: three correct answers and a wrong one. Group 2: no correct answer.
++    lengths = [20, 65, 110, 200, 20, 110, 200, 65, 30, 40, 50, 60]
++    graded = [1.0] * 4 + [1.0, 1.0, 1.0, 0.0] + [0.0] * 4
++    prompt_ids = _groups(4, 4, 4)
++    shaped = _shape(lengths, graded, prompt_ids)
++    expected = torch.tensor([1.0] * 4 + [1.0, 0.875, 0.75, 0.0] + [0.0] * 4)
++    assert torch.allclose(shaped, expected)
++
++    rows = _rows_to_train(shaped, prompt_ids, torch.arange(12), 4).tolist()
++    assert rows == [4, 5, 6, 7]
++
++    advantages = _batch_estimator().compute_advantage(
++        prompt_ids, shaped, torch.ones(12, 1)
++    )[:, 0]
++    assert advantages[4] > advantages[5] > advantages[6] > 0 > advantages[7]
++    assert torch.all(advantages[:4] == 0)
++    assert torch.all(advantages[8:] == 0)
++    batch_std = shaped.std().item()
++    assert advantages[6].item() == pytest.approx((0.75 - 0.65625) / batch_std, abs=1e-4)
++
++
++def test_settings_that_do_not_fit_fail():
++    with pytest.raises(ValidationError):
++        RewardShapingConfig(**{**PASS_RATE_DECAY, "length_decay_group_floor": "mean"})
++    lengths, graded = [20, 40, 60, 80], [1.0, 1.0, 1.0, 0.0]
++    with pytest.raises(ValueError, match="length_decay_group_start_fraction"):
++        _shape(lengths, graded, _groups(4), length_decay_group_start_fraction=None)
++    with pytest.raises(ValueError, match="length_decay_start"):
++        _shape(lengths, graded, _groups(4), length_decay_start=150)
++    with pytest.raises(ValueError, match="group ids"):
++        apply_reward_shaping(
++            _batch(lengths, graded), RewardShapingConfig(**PASS_RATE_DECAY)
++        )
