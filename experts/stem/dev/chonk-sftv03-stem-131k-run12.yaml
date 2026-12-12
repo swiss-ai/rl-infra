@@ -15,7 +15,8 @@
 # Shares of a step as in run 5: DAPO 120, NuminaMath 184, multiple choice 96, Reasoning Gym 32, Enigmata 16,
 # ScienceWorld 32, chemistry 32.
 # Checkpoints: weights every 20 steps (experts/main.yaml).
-#   APERTUS2_IMAGE_MASTER=/capstor/store/cscs/swissai/infra01/users/dmelikidze/containers/nemo-rl-apertus2-cfcfede4-ucclfix.aarch64.sqsh \
+#   APERTUS2_IMAGE_MASTER=/capstor/store/cscs/swissai/infra01/users/dmelikidze/containers/nemo-rl-apertus2-cfcfede4-ucclfix2.aarch64.sqsh \
+#   APERTUS2_IMAGE_WORK=/iopsstor/scratch/cscs/dmelikidze/container-images/nemo-rl-apertus2-cfcfede4-ucclfix2.sqsh \
 #   RUN=sftv03-stem-131k-run12-40n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
 #   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=10800 HANG_VAL_KILL_AFTER_S=21600 \
 #   bash run.sh experts/stem/dev/chonk-sftv03-stem-131k-run12.yaml
