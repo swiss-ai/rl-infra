@@ -138,7 +138,7 @@ index 000000000..111111111
 +        # Harbor's base keeps `version`; Copilot CLI has no default in Harbor, so pin one.
 +        if getattr(self, "_version", None) is None:
 +            self._version = DEFAULT_VERSION
-+        asset = copilot_asset or ASSET_TEMPLATE.format(version=self._version)
++        asset = copilot_asset
 +        self._api_base = api_base
 +        # BYOK no auth: default None -> COPILOT_PROVIDER_API_KEY is OMITTED.
 +        self._api_key = api_key
