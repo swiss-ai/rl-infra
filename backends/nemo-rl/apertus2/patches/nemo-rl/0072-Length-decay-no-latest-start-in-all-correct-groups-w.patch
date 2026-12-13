@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Sun, 13 Dec 2026 02:00:00 +0100
+Subject: [PATCH] Length decay: no latest start in all-correct groups when length_decay_start is unset
+
+With length_decay_all_correct_fraction, an unset length_decay_start no longer stops the run: the
+decay of a group whose answers are all correct then starts at the length of its longest answer
+outside the decayed share, whatever that length (no latest start, as in runs without a length
+rule). With length_decay_start set, the behaviour is unchanged.
+---
+diff --git a/nemo_rl/algorithms/reward_functions.py b/nemo_rl/algorithms/reward_functions.py
+--- a/nemo_rl/algorithms/reward_functions.py
++++ b/nemo_rl/algorithms/reward_functions.py
+@@ -88,8 +88,8 @@
+     # those groups keep reward 1, no advantage either way). The longest
+     # floor(length_decay_all_correct_fraction * group size) answers of such a group are decayed
+     # by the fixed rule: the factor is 1 up to the length of the longest of the other answers
+-    # (length_decay_start if that is shorter) and falls linearly to length_decay_floor at
+-    # length_decay_end tokens. Needs length_decay_start and length_decay_end.
++    # (length_decay_start if it is set and shorter; unset: no such cap) and falls linearly to
++    # length_decay_floor at length_decay_end tokens. Needs length_decay_end.
+     length_decay_all_correct_fraction: float | None = None
+ 
+ 
+@@ -405,7 +405,7 @@
+     reward 1, and groups whose correct answers past the full-reward ones are no longer than them.
+     With ``length_decay_all_correct_fraction`` the longest of that share of the answers of a
+     group with only correct answers are decayed by the fixed rule: factor 1 up to the length of
+-    the longest of the other answers (``length_decay_start`` if that is shorter), falling
++    the longest of the other answers (``length_decay_start`` if it is set and shorter), falling
+     linearly to ``length_decay_floor`` at ``length_decay_end`` tokens; they get a negative
+     advantage, the other answers of the group a positive one.
+     """
+@@ -450,10 +450,10 @@
+                 "length_decay_all_correct_fraction must be in (0, 1], got "
+                 f"{all_correct_fraction}"
+             )
+-        if start_cap is None or end_all is None or not end_all > start_cap >= 0:
++        if end_all is None or (start_cap is not None and not end_all > start_cap >= 0):
+             raise ValueError(
+-                "length_decay_all_correct_fraction needs length_decay_start and "
+-                f"length_decay_end above it, got {start_cap} and {end_all}"
++                "length_decay_all_correct_fraction needs length_decay_end (and length_decay_start, "
++                f"if set, below it), got {start_cap} and {end_all}"
+             )
+         if not 0 <= floor_all <= 1:
+             raise ValueError(f"length_decay_floor must be in [0, 1], got {floor_all}")
+@@ -500,9 +500,9 @@
+             num_tail = int(math.floor(all_correct_fraction * size + 1e-9)) if all_correct_fraction else 0
+             if 0 < num_tail < size:
+                 order_all = rows[torch.argsort(lengths[rows], stable=True)]
+-                start_all = min(
+-                    float(lengths[order_all[size - num_tail - 1]].item()), float(start_cap)
+-                )
++                start_all = float(lengths[order_all[size - num_tail - 1]].item())
++                if start_cap is not None:
++                    start_all = min(start_all, float(start_cap))
+                 depth = (
+                     (lengths[rows].double() - start_all) / (end_all - start_all)
+                 ).clamp(0.0, 1.0)
+diff --git a/tests/unit/algorithms/test_zero_advantage_length_decay.py b/tests/unit/algorithms/test_zero_advantage_length_decay.py
+--- a/tests/unit/algorithms/test_zero_advantage_length_decay.py
++++ b/tests/unit/algorithms/test_zero_advantage_length_decay.py
+@@ -323,6 +323,17 @@
+     assert torch.allclose(rewards, torch.tensor(expected, dtype=rewards.dtype), atol=1e-6)
+ 
+ 
++def test_all_correct_group_without_a_latest_start():
++    # length_decay_start unset (as in runs without a length rule): the decay starts at the 12th shortest
++    # answer whatever its length; here all 16 answers are past 52,429 tokens and only the longest 4 decay.
++    lengths = [53000 + 500 * i for i in range(16)]
++    settings = {**RUN_SETTINGS, "length_decay_start": None}
++    rewards = _shape(lengths, [1.0] * 16, _groups(16), **settings)
++    start = lengths[11]
++    expected = [1.0] * 12 + [1 - 0.5 * (n - start) / (65536 - start) for n in lengths[12:]]
++    assert torch.allclose(rewards, torch.tensor(expected, dtype=rewards.dtype), atol=1e-6)
++
++
+ def test_run_settings_in_groups_with_wrong_answers():
+     # Group 0: 8 correct, 8 wrong: not decayed. Group 1: 9 correct (10 to 90 tokens), 7 wrong: the
+     # 8 shortest keep 1, the longest gets the mean m = G / (W + G) = 8 / (7 + 8).
+@@ -377,8 +388,6 @@
+     with pytest.raises(ValueError, match="length_decay_all_correct_fraction"):
+         _shape(lengths, graded, _groups(4), **{**RUN_SETTINGS, "length_decay_end": None})
+     with pytest.raises(ValueError, match="length_decay_all_correct_fraction"):
+-        _shape(lengths, graded, _groups(4), **{**RUN_SETTINGS, "length_decay_start": None})
+-    with pytest.raises(ValueError, match="length_decay_all_correct_fraction"):
+         _shape(lengths, graded, _groups(4), **{**RUN_SETTINGS, "length_decay_all_correct_fraction": 0.0})
+     with pytest.raises(ValueError, match="length_decay_floor"):
+         _shape(lengths, graded, _groups(4), **{**RUN_SETTINGS, "length_decay_floor": 1.5})
