@@ -439,6 +439,17 @@ check_nemo_rl_clone() {
             && ok "NeMo-RL patch 0058: zero-valid-row skip guard in ${f}" \
             || bad "NeMo-RL patch 0058 missing (_num_valid_train_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
     done
+    # NeMo-RL patch 0059: the degenerate no_records rows (the placeholder rows of rejected
+    # rollouts -- the soupsieve empty-instruction crashes) are dropped from the batch that
+    # enters the logprob pass (the fix-B level 2, run 1121110: a mixed chunk of ~15 valid
+    # rows + 8 degenerate rows passes the 0058 count and still crashes the fla CP conv);
+    # the filter is the _filter_meta_rows helper in grpo.py + the SC pump's dispatch in
+    # single_controller.py (_train_pump, the path the chonk-sc runs crash on)
+    for f in nemo_rl/algorithms/grpo.py nemo_rl/algorithms/single_controller.py; do
+        grep -q "_filter_meta_rows" "${d}/${f}" 2>/dev/null \
+            && ok "NeMo-RL patch 0059: degenerate-row filter in ${f}" \
+            || bad "NeMo-RL patch 0059 missing (_filter_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
+    done
     for f in "${SC_SCRIPT}" nemo_rl/algorithms/single_controller.py nemo_rl/algorithms/single_controller_utils/config.py; do
         [[ -f "${d}/${f}" ]] && ok "${f} present" || bad "${f} missing"
     done
