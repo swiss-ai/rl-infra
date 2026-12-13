@@ -450,6 +450,17 @@ check_nemo_rl_clone() {
             && ok "NeMo-RL patch 0059: degenerate-row filter in ${f}" \
             || bad "NeMo-RL patch 0059 missing (_filter_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
     done
+    # NeMo-RL patch 0059, the divisibility revision (run 1121283, the copilot cross-check):
+    # the drop can leave a row count that is not a multiple of the DP shard count, and the
+    # DP sharding (shard_meta_for_dp -> BatchedDataDict.shard_by_batch_size) hard-asserts
+    # the multiple, so the count is padded back up to the next multiple with masked dummy
+    # rows (replicas of a well-formed row from the same batch, their loss mask zeroed);
+    # the pad is the _pad_meta_rows helper in grpo.py + the SC pump's _pad_meta_to_dp_shards
+    for f in nemo_rl/algorithms/grpo.py nemo_rl/algorithms/single_controller.py; do
+        grep -q "_pad_meta_rows" "${d}/${f}" 2>/dev/null \
+            && ok "NeMo-RL patch 0059: divisibility pad in ${f}" \
+            || bad "NeMo-RL patch 0059 missing (_pad_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
+    done
     for f in "${SC_SCRIPT}" nemo_rl/algorithms/single_controller.py nemo_rl/algorithms/single_controller_utils/config.py; do
         [[ -f "${d}/${f}" ]] && ok "${f} present" || bad "${f} missing"
     done
