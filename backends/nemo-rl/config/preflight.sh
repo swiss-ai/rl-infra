@@ -193,9 +193,10 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
   a=$(r grpo.async_grpo); [[ -z "${a}" || "${a}" == null ]] || err "single controller reads async_rl; set grpo.async_grpo: null"
   [[ "$(r grpo.val_period)" == 0 ]] && ! on grpo.val_at_start && ! on grpo.val_at_end \
     || err "single controller has no validation: set grpo.val_period=0, grpo.val_at_start=false, grpo.val_at_end=false"
-  for k in grpo.reward_shaping.enabled grpo.reward_scaling.enabled grpo.use_dynamic_sampling; do
-    on "${k}" && err "single controller does not support ${k} at the pin; set it to false"
-  done
+  # grpo.reward_shaping and grpo.reward_scaling run on the single controller at the pin (its advantage stage,
+  # NVIDIA-NeMo/RL #4882). The pin's single controller also has dynamic sampling (in_order sampler, no token capture),
+  # which no rl-infra task has run yet.
+  on grpo.use_dynamic_sampling && err "single controller: grpo.use_dynamic_sampling has not been run with this stack; set it to false"
   if [[ "${backend}" == vllm ]]; then
     [[ "${colocated}" == false ]] || err "single controller needs vLLM on its own GPUs (policy.generation.colocated.enabled: false)"
     on policy.generation.vllm_cfg.async_engine || err "single controller needs policy.generation.vllm_cfg.async_engine: true"

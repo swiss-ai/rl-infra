@@ -8,7 +8,8 @@
 # - async_rl replaces grpo.async_grpo, which must be null: in_order sampler, staleness 2 as minichonk.yaml.
 # - data_plane.enabled: TransferQueue's in-process "simple" backend (the image installs TransferQueue at the commit the
 #   pin's pyproject.toml names, so no pydeps).
-# - no reward_shaping (SC refuses it at the pin): a truncated answer keeps its reward instead of 0.
+# - reward_shaping as minichonk.yaml (a truncated answer gets reward 0): SC applies it in its advantage stage at the pin
+#   (NVIDIA-NeMo/RL #4882).
 # - no skip_zero_advantage_groups, as in the baseline it is compared with (experts/stem/dev/dapo-math-minichonk.yaml).
 #   SC runs it since NeMo-RL patch 0074, with a pure GRPO loss (no KL penalty).
 # - checkpoints keep the unconsumed rollouts (save_data_plane), which SC requires with checkpointing on.
@@ -21,8 +22,6 @@ defaults: minichonk.yaml
 grpo:
   async_grpo: null
   skip_zero_advantage_groups: false
-  reward_shaping:
-    enabled: false
 
 async_rl:
   # Generation may run up to 2 weight versions ahead of the trainer, and each step trains on exactly the prompts

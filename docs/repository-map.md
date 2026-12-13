@@ -118,7 +118,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | File | Role | Purpose |
 |---|---|---|
 | `chonk-sftv02.yaml` | run | The active recipe, one file on NeMo-RL's defaults: Chonk SFT v0.2; Megatron trainer (TP1 PP2 EP16, Adam lr 2e-6 constant, optimizer on CPU); vLLM FP8 (EP4 per node); async GRPO (512 x 16, one optimizer step, staleness 4, TIS 2.0) |
-| `minichonk-single-controller.yaml` | run | MiniChonk on NeMo-RL's Single-Controller path (opt-in): `async_rl` (in_order, staleness 2) instead of `grpo.async_grpo`, TransferQueue data plane, no reward shaping; tasks take it with `script: examples/run_grpo_single_controller.py` and no validation |
+| `minichonk-single-controller.yaml` | run | MiniChonk on NeMo-RL's Single-Controller path (opt-in): `async_rl` (in_order, staleness 2) instead of `grpo.async_grpo`, TransferQueue data plane; tasks take it with `script: examples/run_grpo_single_controller.py` and no validation |
 | `megachonk.yaml` | template | MegaChonk pretraining checkpoint: TP4 PP8 EP16, vLLM TP4 EP32 replicas of 8 nodes, 4,096 tokens per GPU; no expert yet |
 | `sft/minichonk.yaml`, `sft/chonk.yaml`, `sft/megachonk.yaml` | run | SFT recipes for the Apertus SFT trainer (`backend: megatron-sft`): base checkpoint and iteration, layout, learning rates, model flags; MiniChonk 41,093 (4 nodes, 16K), Chonk 3,576 (16 nodes, 8K), MegaChonk 96,000 (64 nodes, 16K, its own trainer commit) |
 | `sft/apertus15-8b.yaml` | run | Apertus 1.5 8B base through NeMo-RL SFT (`backend: nemo-rl-sft`) |
