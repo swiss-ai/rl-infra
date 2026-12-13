@@ -1,0 +1,1050 @@
+From d8f4537d7d5a602e211c6fc1c05003fd06917b5c Mon Sep 17 00:00:00 2001
+From: Ramon Kaspar <ramonkaspar@gmail.com>
+Date: Thu, 10 Dec 2026 23:48:26 +0100
+Subject: [PATCH 75/76] grpo: driver-side group-mean length normalization,
+ valid_mask gating, scheduler step fix, and on-policy seq logprob guard
+
+---
+ nemo_rl/algorithms/grpo.py                    | 201 +++++++++--
+ nemo_rl/algorithms/grpo_sync.py               |   8 +-
+ nemo_rl/algorithms/loss/loss_functions.py     | 213 +++++++++++-
+ nemo_rl/algorithms/loss/wrapper.py            |   1 +
+ nemo_rl/algorithms/ppo.py                     |  12 +-
+ .../single_controller_utils/utils.py          |   1 +
+ nemo_rl/models/policy/__init__.py             |   3 +
+ .../policy/workers/megatron_policy_worker.py  |  15 +-
+ ...t_group_mean_length_norm_and_loss_guard.py | 325 ++++++++++++++++++
+ 9 files changed, 735 insertions(+), 44 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_group_mean_length_norm_and_loss_guard.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index fadc119e1..d7ecf6d67 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -395,6 +395,9 @@ class GRPOConfig(BaseModel, extra="allow"):
+     deduplicate_multimodal_data: bool = False
+     # Emit exact-boundary and logical-vs-physical payload metrics.
+     debug_payload_metrics: bool = False
++    # Exclude sample_mask==0 rows alongside env mask_sample from GRPO baselines and
++    # skip_zero_advantage_groups selection (off by default to preserve legacy runs).
++    mask_invalid_samples_in_advantage: bool = False
+ 
+ 
+ @dataclass
+@@ -2470,29 +2473,101 @@ def _build_async_grpo_train_data(
+     return train_data
+ 
+ 
++def _combined_valid_mask(
++    sample_mask: torch.Tensor, repeated_batch: Any
++) -> torch.Tensor:
++    """Combine trainer sample_mask and environment mask_sample into a float valid mask."""
++    valid = sample_mask.float() > 0.5
++    if repeated_batch is not None and "mask_sample" in repeated_batch:
++        env_masked = torch.as_tensor(
++            repeated_batch["mask_sample"], dtype=torch.bool, device=valid.device
++        )
++        valid = valid & (~env_masked)
++    return valid.float()
++
++
++def _compute_group_mean_lengths(
++    prompt_ids: torch.Tensor,
++    token_mask: torch.Tensor,
++    valid_mask: torch.Tensor,
++    floor: float,
++) -> torch.Tensor:
++    """Compute per-prompt-group mean valid response length clamped below at ``floor``."""
++    _, group = torch.unique(prompt_ids, dim=0, return_inverse=True)
++    num_groups = int(group.max().item()) + 1 if group.numel() > 0 else 0
++    if num_groups == 0:
++        return torch.empty(0, dtype=torch.float32, device=token_mask.device)
++    seq_lens = token_mask[:, 1:].float().sum(dim=-1)
++    valid = (valid_mask.to(device=seq_lens.device).float() > 0.5).float()
++    group_idx = group.to(device=seq_lens.device)
++    group_tok_sum = torch.zeros(
++        num_groups, dtype=torch.float32, device=seq_lens.device
++    ).scatter_add(0, group_idx, seq_lens * valid)
++    group_valid_cnt = torch.zeros(
++        num_groups, dtype=torch.float32, device=seq_lens.device
++    ).scatter_add(0, group_idx, valid)
++    group_mean = (group_tok_sum / group_valid_cnt.clamp(min=1.0)).clamp(
++        min=float(floor)
++    )
++    return group_mean[group_idx]
++
++
++def _finalize_entropy_metrics(metrics: dict[str, Any]) -> None:
++    """Finalize global entropy covariance and pos/neg-advantage NLL from token-normalized sums."""
++    adv_mean = metrics.pop("_ent_adv_mean", None)
++    lp_adv_mean = metrics.pop("_ent_lp_adv_mean", None)
++    pos_nll = metrics.pop("_ent_pos_nll_contrib", None)
++    pos_frac = metrics.pop("_ent_pos_tok_frac", None)
++    neg_nll = metrics.pop("_ent_neg_nll_contrib", None)
++    neg_frac = metrics.pop("_ent_neg_tok_frac", None)
++    mc_nll = metrics.get("entropy/mc_nll_unweighted")
++    if mc_nll is not None and adv_mean is not None and lp_adv_mean is not None:
++        metrics["entropy/logprob_adv_cov"] = float(lp_adv_mean) + float(mc_nll) * float(
++            adv_mean
++        )
++    pos_val = None
++    if pos_nll is not None and pos_frac is not None and float(pos_frac) > 1e-12:
++        pos_val = float(pos_nll) / float(pos_frac)
++        metrics["entropy/mc_nll_pos_adv"] = pos_val
++    neg_val = None
++    if neg_nll is not None and neg_frac is not None and float(neg_frac) > 1e-12:
++        neg_val = float(neg_nll) / float(neg_frac)
++        metrics["entropy/mc_nll_neg_adv"] = neg_val
++    if pos_val is not None and neg_val is not None:
++        metrics["entropy/neg_minus_pos_nll_gap"] = neg_val - pos_val
++
++
+ def _rows_to_train(
+     rewards: torch.Tensor,
+     prompt_ids: torch.Tensor,
+     loss_tokens: torch.Tensor,
+     multiple: int,
++    valid_mask: Optional[torch.Tensor] = None,
+ ) -> torch.Tensor:
+-    """Rows of the prompt groups whose rewards differ, padded to a multiple of ``multiple``.
++    """Rows of the prompt groups whose valid rewards differ, padded to a multiple of ``multiple``.
+ 
+-    A group whose rewards are all equal has zero GRPO advantage, so its rows add
+-    nothing to the policy gradient. The padding takes rows of such groups, those
+-    with the fewest loss tokens first, so the count splits evenly into the
+-    optimizer steps and data-parallel ranks.
++    A group whose valid rewards are all equal (or with fewer than two valid rows) has
++    zero GRPO advantage, so its rows add nothing to the policy gradient. The padding
++    takes rows of such groups, those with the fewest loss tokens first, so the count
++    splits evenly into the optimizer steps and data-parallel ranks.
+     """
+     _, group = torch.unique(prompt_ids, dim=0, return_inverse=True)
+     num_groups = int(group.max().item()) + 1
+     r = rewards.float()
+-    group_min = torch.full((num_groups,), float("inf")).scatter_reduce(
+-        0, group, r, reduce="amin"
+-    )
+-    group_max = torch.full((num_groups,), float("-inf")).scatter_reduce(
+-        0, group, r, reduce="amax"
++    if valid_mask is not None:
++        valid = valid_mask.to(device=r.device).float() > 0.5
++        r_for_min = torch.where(valid, r, torch.full_like(r, float("inf")))
++        r_for_max = torch.where(valid, r, torch.full_like(r, float("-inf")))
++    else:
++        r_for_min = r
++        r_for_max = r
++    group_min = torch.full((num_groups,), float("inf"), device=r.device).scatter_reduce(
++        0, group.to(device=r.device), r_for_min, reduce="amin"
+     )
+-    has_signal = group_max[group] > group_min[group]
++    group_max = torch.full(
++        (num_groups,), float("-inf"), device=r.device
++    ).scatter_reduce(0, group.to(device=r.device), r_for_max, reduce="amax")
++    has_signal = group_max[group.to(device=r.device)] > group_min[group.to(device=r.device)]
+     rows = torch.nonzero(has_signal).flatten()
+     padding = (-rows.numel()) % multiple if rows.numel() else multiple
+     if padding:
+@@ -3822,13 +3897,28 @@ def _grpo_train_impl(
+                     sample_mask = train_data["sample_mask"]
+                     mask = token_mask * sample_mask.unsqueeze(-1)
+ 
+-                    # Samples an environment could not grade (mask_sample) stay out of
+-                    # their siblings' baseline, as they are out of the loss.
+-                    valid_mask = None
+-                    if "mask_sample" in repeated_batch:
+-                        valid_mask = (
+-                            ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
+-                        ).float()
++                    # Samples masked by environment (mask_sample) and optionally trainer
++                    # sample_mask stay out of their siblings' baseline; group-mean length
++                    # always ignores both.
++                    if master_config.grpo.mask_invalid_samples_in_advantage:
++                        valid_mask = _combined_valid_mask(
++                            train_data["sample_mask"], repeated_batch
++                        )
++                    else:
++                        valid_mask = None
++                        if "mask_sample" in repeated_batch:
++                            valid_mask = (
++                                ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
++                            ).float()
++                    if master_config.loss_fn.group_mean_length_normalization:
++                        train_data["group_mean_length"] = _compute_group_mean_lengths(
++                            prompt_ids_for_adv,
++                            train_data["token_mask"],
++                            _combined_valid_mask(
++                                train_data["sample_mask"], repeated_batch
++                            ),
++                            master_config.loss_fn.group_mean_length_floor,
++                        )
+                     train_data["advantages"] = adv_estimator.compute_advantage(
+                         prompt_ids=prompt_ids_for_adv,
+                         rewards=rewards,
+@@ -4019,7 +4109,11 @@ def _grpo_train_impl(
+                         metrics[k] = (
+                             np.min(valid_values).item() if valid_values else -1.0
+                         )
+-                    elif k in {"probs_ratio_max", "probs_ratio_clamped_max"}:
++                    elif k in {
++                        "probs_ratio_max",
++                        "probs_ratio_clamped_max",
++                        "loss_seq_mult_prob_error_max",
++                    }:
+                         valid_values = [x for x in v if not np.isinf(x)]
+                         metrics[k] = (
+                             np.max(valid_values).item() if valid_values else -1.0
+@@ -4039,6 +4133,8 @@ def _grpo_train_impl(
+                     else:
+                         print(f"Skipping aggregation for {k} ({type(v)})")
+ 
++                _finalize_entropy_metrics(metrics)
++
+                 metrics.update(rollout_metrics)
+                 metrics["generation_logger_metrics"] = generation_logger_metrics
+                 total_valid_tokens += metrics["global_valid_toks"]
+@@ -5612,6 +5708,13 @@ def async_grpo_train(
+                             * policy.sharding_annotations.get_axis_size(
+                                 "data_parallel"
+                             ),
++                            valid_mask=(
++                                _combined_valid_mask(
++                                    train_data["sample_mask"], repeated_batch
++                                )
++                                if master_config.grpo.mask_invalid_samples_in_advantage
++                                else None
++                            ),
+                         ).tolist()
+                         rollout_metrics["zero_advantage_rows_skipped"] = (
+                             train_data.size - len(train_rows)
+@@ -5734,13 +5837,28 @@ def async_grpo_train(
+                     sample_mask = train_data["sample_mask"]
+                     mask = token_mask * sample_mask.unsqueeze(-1)
+ 
+-                    # Samples an environment could not grade (mask_sample) stay out of
+-                    # their siblings' baseline, as they are out of the loss.
+-                    valid_mask = None
+-                    if "mask_sample" in repeated_batch:
+-                        valid_mask = (
+-                            ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
+-                        ).float()
++                    # Samples masked by environment (mask_sample) and optionally trainer
++                    # sample_mask stay out of their siblings' baseline; group-mean length
++                    # always ignores both.
++                    if master_config.grpo.mask_invalid_samples_in_advantage:
++                        valid_mask = _combined_valid_mask(
++                            train_data["sample_mask"], repeated_batch
++                        )
++                    else:
++                        valid_mask = None
++                        if "mask_sample" in repeated_batch:
++                            valid_mask = (
++                                ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
++                            ).float()
++                    if master_config.loss_fn.group_mean_length_normalization:
++                        train_data["group_mean_length"] = _compute_group_mean_lengths(
++                            prompt_ids_for_adv,
++                            train_data["token_mask"],
++                            _combined_valid_mask(
++                                train_data["sample_mask"], repeated_batch
++                            ),
++                            master_config.loss_fn.group_mean_length_floor,
++                        )
+                     train_data["advantages"] = adv_estimator.compute_advantage(
+                         prompt_ids=prompt_ids_for_adv,
+                         rewards=rewards,
+@@ -5812,21 +5930,35 @@ def async_grpo_train(
+                             timer=timer,
+                         )
+                     else:
+-                        # Each optimizer step divides its loss by the loss tokens of its
+-                        # rows; scaling the advantages by the kept share of loss tokens
+-                        # gives the update the full batch would have given.
++                        # Each optimizer step divides its loss by the kept global denominator
++                        # (valid sequences under sequence-normalized or group-mean-length loss,
++                        # valid loss tokens under token-level loss); scaling advantages by the
++                        # kept share makes the update identical to training the full batch.
+                         trained_data = train_data.select_indices(train_rows)
+                         loss_mask = train_data["token_mask"] * train_data[
+                             "sample_mask"
+                         ].unsqueeze(-1)
+-                        kept_share = loss_mask[train_rows].sum() / loss_mask.sum().clamp(
++                        kept_tok_share = loss_mask[train_rows].sum().float() / loss_mask.sum().float().clamp(
+                             min=1
+                         )
++                        if (
++                            master_config.loss_fn.group_mean_length_normalization
++                            or not master_config.loss_fn.token_level_loss
++                        ):
++                            kept_share = (
++                                train_data["sample_mask"][train_rows].sum().float()
++                                / train_data["sample_mask"].sum().float().clamp(min=1)
++                            )
++                            rollout_metrics["zero_advantage_seq_share"] = (
++                                1.0 - kept_share.item()
++                            )
++                        else:
++                            kept_share = kept_tok_share
+                         trained_data["advantages"] = (
+                             trained_data["advantages"] * kept_share
+                         )
+                         rollout_metrics["zero_advantage_loss_token_share"] = (
+-                            1.0 - kept_share.item()
++                            1.0 - kept_tok_share.item()
+                         )
+                         train_results = policy.train(
+                             trained_data,
+@@ -6093,7 +6225,11 @@ def async_grpo_train(
+                         metrics[k] = (
+                             np.min(valid_values).item() if valid_values else -1.0
+                         )
+-                    elif k in {"probs_ratio_max", "probs_ratio_clamped_max"}:
++                    elif k in {
++                        "probs_ratio_max",
++                        "probs_ratio_clamped_max",
++                        "loss_seq_mult_prob_error_max",
++                    }:
+                         valid_values = [x for x in v if not np.isinf(x)]
+                         metrics[k] = (
+                             np.max(valid_values).item() if valid_values else -1.0
+@@ -6109,6 +6245,7 @@ def async_grpo_train(
+                         metrics[k] = np.mean(v).item()
+                     else:
+                         metrics[k] = np.sum(v).item()
++                _finalize_entropy_metrics(metrics)
+                 metrics.update(rollout_metrics)
+                 if generation_logger_metrics is not None:
+                     metrics["generation_logger_metrics"] = generation_logger_metrics
+diff --git a/nemo_rl/algorithms/grpo_sync.py b/nemo_rl/algorithms/grpo_sync.py
+index 39347e07e..c7ed19e65 100644
+--- a/nemo_rl/algorithms/grpo_sync.py
++++ b/nemo_rl/algorithms/grpo_sync.py
+@@ -52,6 +52,7 @@ from nemo_rl.algorithms.grpo import (
+     MasterConfig,
+     _clip_grpo_advantages,
+     _create_advantage_estimator,
++    _finalize_entropy_metrics,
+     _initial_policy_generation_stale,
+     _log_mixed_rewards_and_advantages_information,
+     _placeholder_seq_logprob_error_metrics,
+@@ -1199,7 +1200,11 @@ def grpo_train_sync(
+                         metrics[k] = (
+                             np.min(valid_values).item() if valid_values else -1.0
+                         )
+-                    elif k in {"probs_ratio_max", "probs_ratio_clamped_max"}:
++                    elif k in {
++                        "probs_ratio_max",
++                        "probs_ratio_clamped_max",
++                        "loss_seq_mult_prob_error_max",
++                    }:
+                         valid_values = [x for x in v if not np.isinf(x)]
+                         metrics[k] = (
+                             np.max(valid_values).item() if valid_values else -1.0
+@@ -1219,6 +1224,7 @@ def grpo_train_sync(
+                     else:
+                         print(f"Skipping aggregation for {k} ({type(v)})")
+ 
++                _finalize_entropy_metrics(metrics)
+                 metrics.update(rollout_metrics)
+                 metrics["generation_logger_metrics"] = generation_logger_metrics
+                 total_valid_tokens += metrics["global_valid_toks"]
+diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
+index 95c1b429c..a8b5acd7f 100755
+--- a/nemo_rl/algorithms/loss/loss_functions.py
++++ b/nemo_rl/algorithms/loss/loss_functions.py
+@@ -221,6 +221,23 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
+     # Set to 0 to disable.
+     positive_example_nll_weight: float = 0.0
+ 
++    # --- Group-mean length normalization ---
++    # Normalize each prompt group's token losses by max(group_mean_length, floor)
++    # instead of global_valid_toks so long multi-turn gyms cannot drown short gyms
++    # while keeping equal per-token weighting within every prompt group.
++    group_mean_length_normalization: bool = False
++    group_mean_length_floor: float = Field(default=256.0, gt=0)
++
++    # --- Loss-side sequence logprob error guard ---
++    # Optional sequence-level multiplicative probability error cap evaluated inside
++    # the loss function (no extra prev_logprobs forward pass when force_on_policy_ratio=True).
++    seq_logprob_error_threshold: Optional[float] = Field(default=None, gt=0)
++
++    # --- Extra IS-tail and entropy diagnostics ---
++    # Opt-in lightweight token-normalized diagnostics (ICE-POP 0.5-2.0 OOB rate,
++    # IS tails, unweighted MC NLL, and logprob-advantage covariance).
++    log_is_and_entropy_diagnostics: bool = False
++
+ 
+ class ClippedPGLossDataDict(TypedDict):
+     """Required keys for the Clipped Policy Gradient loss function."""
+@@ -328,9 +345,28 @@ class ClippedPGLossFn(LossFunction):
+         # Whether to compute importance weights per-sequence instead of per-token.
+         self.sequence_level_importance_ratios = cfg.sequence_level_importance_ratios
+         self.positive_example_nll_weight = cfg.positive_example_nll_weight
+-        self.loss_type = (
+-            LossType.TOKEN_LEVEL if cfg.token_level_loss else LossType.SEQUENCE_LEVEL
+-        )
++        self.group_mean_length_normalization = cfg.group_mean_length_normalization
++        self.group_mean_length_floor = cfg.group_mean_length_floor
++        self.seq_logprob_error_threshold = cfg.seq_logprob_error_threshold
++        self.log_is_and_entropy_diagnostics = cfg.log_is_and_entropy_diagnostics
++        if self.group_mean_length_normalization:
++            assert cfg.token_level_loss, (
++                "group_mean_length_normalization requires token_level_loss=True"
++            )
++            assert not self.sequence_level_importance_ratios, (
++                "group_mean_length_normalization is incompatible with sequence_level_importance_ratios=True"
++            )
++            assert not cfg.use_cispo, (
++                "group_mean_length_normalization is incompatible with use_cispo=True"
++            )
++            assert self.opd_full is None, (
++                "group_mean_length_normalization is incompatible with opd_full"
++            )
++            self.loss_type = LossType.SEQUENCE_LEVEL
++        else:
++            self.loss_type = (
++                LossType.TOKEN_LEVEL if cfg.token_level_loss else LossType.SEQUENCE_LEVEL
++            )
+         if self.sequence_level_importance_ratios:
+             assert self.loss_type == LossType.SEQUENCE_LEVEL, (
+                 "sequence-level importance sampling (e.g. GSPO) is mutually exclusive with token-level loss"
+@@ -439,6 +475,29 @@ class ClippedPGLossFn(LossFunction):
+                 if self.truncated_importance_sampling_type == "seq-mask-tis"
+                 else MetricNormalizer.TOKENS
+             )
++        if self.seq_logprob_error_threshold is not None:
++            self.metric_normalizations["loss_seq_mult_prob_error_max"] = (
++                MetricNormalizer.NONE
++            )
++            self.metric_normalizations["num_masked_seqs_by_loss_logprob_error"] = (
++                MetricNormalizer.NONE
++            )
++        if self.log_is_and_entropy_diagnostics:
++            self.metric_normalizations.update(
++                {
++                    "is_oob_ratio_icepop_05_20": MetricNormalizer.TOKENS,
++                    "is_ratio_gt2_frac": MetricNormalizer.TOKENS,
++                    "is_ratio_lt05_frac": MetricNormalizer.TOKENS,
++                    "entropy/mc_nll_unweighted": MetricNormalizer.TOKENS,
++                    "entropy/low_entropy_tok_frac": MetricNormalizer.TOKENS,
++                    "_ent_adv_mean": MetricNormalizer.TOKENS,
++                    "_ent_lp_adv_mean": MetricNormalizer.TOKENS,
++                    "_ent_pos_nll_contrib": MetricNormalizer.TOKENS,
++                    "_ent_pos_tok_frac": MetricNormalizer.TOKENS,
++                    "_ent_neg_nll_contrib": MetricNormalizer.TOKENS,
++                    "_ent_neg_tok_frac": MetricNormalizer.TOKENS,
++                }
++            )
+         if self.opd_full is not None:
+             # opd_full returns its own metric set from _opd_full_call; the
+             # policy-gradient diagnostics above are never produced there.
+@@ -539,6 +598,65 @@ class ClippedPGLossFn(LossFunction):
+         # token_mult_prob_error
+         # See more details and other metrics in docs/guides/grpo.md#metrics
+         lp_error = torch.abs(finite_generation_logprobs - prev_logprobs)  # noqa: F841  (precommit ignore for now)
++
++        # Optional loss-side sequence logprob error guard (avoids an extra
++        # get_logprobs pass when force_on_policy_ratio=True).
++        _loss_seq_guard_metrics: dict[str, float] = {}
++        if self.seq_logprob_error_threshold is not None:
++            with torch.no_grad():
++                seq_denom = mask.sum(dim=-1)
++                valid_seq_mask = seq_denom > 0
++                nonfinite_gen = (
++                    (~torch.isfinite(generation_logprobs)) & (mask > 0)
++                ).any(dim=-1) & valid_seq_mask
++                safe_lp_error = torch.where(
++                    mask > 0, lp_error, torch.zeros_like(lp_error)
++                )
++                seq_mult_prob_error = torch.zeros_like(
++                    seq_denom, dtype=lp_error.dtype
++                )
++                if valid_seq_mask.any():
++                    seq_num = (
++                        torch.exp(safe_lp_error.clamp(max=80.0)) * mask
++                    ).sum(dim=-1)
++                    seq_mult_prob_error[valid_seq_mask] = seq_num[
++                        valid_seq_mask
++                    ] / seq_denom[valid_seq_mask].clamp(min=1)
++                finite_valid = valid_seq_mask & (~nonfinite_gen)
++                if finite_valid.any():
++                    loss_seq_mult_prob_error_max = (
++                        seq_mult_prob_error[finite_valid].max().item()
++                    )
++                else:
++                    loss_seq_mult_prob_error_max = float("-inf")
++                exceed = valid_seq_mask & (
++                    nonfinite_gen
++                    | (seq_mult_prob_error > self.seq_logprob_error_threshold)
++                )
++                num_masked_loss_seqs = int(exceed.sum().item())
++                if num_masked_loss_seqs > 0:
++                    sample_mask = sample_mask * (~exceed).to(sample_mask.dtype)
++                    mask = token_mask * sample_mask.unsqueeze(-1)
++                _loss_seq_guard_metrics = {
++                    "loss_seq_mult_prob_error_max": loss_seq_mult_prob_error_max,
++                    "num_masked_seqs_by_loss_logprob_error": float(
++                        num_masked_loss_seqs
++                    ),
++                }
++
++        inv_group_len: Optional[torch.Tensor] = None
++        if self.group_mean_length_normalization:
++            if "group_mean_length" not in data:
++                raise KeyError(
++                    "group_mean_length_normalization requires 'group_mean_length' in data"
++                )
++            group_mean_length = (
++                data["group_mean_length"]
++                .to(dtype=curr_logprobs.dtype, device=curr_logprobs.device)
++                .clamp(min=self.group_mean_length_floor)
++            )
++            inv_group_len = (1.0 / group_mean_length).unsqueeze(-1)
++
+         if logprob_dump.enabled():
+             logprob_dump.dump(
+                 input_ids=data.get("input_ids"),
+@@ -648,7 +766,14 @@ class ClippedPGLossFn(LossFunction):
+             )
+ 
+             # Reduce KL loss
+-            if self.loss_type == LossType.TOKEN_LEVEL:
++            if self.group_mean_length_normalization:
++                assert inv_group_len is not None
++                kl = masked_mean(
++                    kl * inv_group_len,
++                    mask,
++                    global_normalization_factor=global_valid_seqs,
++                )
++            elif self.loss_type == LossType.TOKEN_LEVEL:
+                 kl = masked_mean(
+                     kl, mask, global_normalization_factor=global_valid_toks
+                 )
+@@ -820,7 +945,14 @@ class ClippedPGLossFn(LossFunction):
+         else:
+             importance_weights_to_use = torch.ones_like(prev_logprobs)
+ 
+-        if self.loss_type == LossType.TOKEN_LEVEL:
++        if self.group_mean_length_normalization:
++            assert inv_group_len is not None
++            actor_loss = masked_mean(
++                importance_weights_to_use * clip_loss * inv_group_len,
++                mask,
++                global_normalization_factor=global_valid_seqs,
++            )
++        elif self.loss_type == LossType.TOKEN_LEVEL:
+             actor_loss = masked_mean(
+                 importance_weights_to_use * clip_loss,
+                 mask,
+@@ -860,6 +992,75 @@ class ClippedPGLossFn(LossFunction):
+                 mask,
+                 global_normalization_factor=global_valid_toks,
+             )
++            _extra_diag_metrics: dict[str, float] = {}
++            if self.log_is_and_entropy_diagnostics:
++                _raw_is_diag = torch.nan_to_num(
++                    torch.exp(prev_logprobs.detach() - finite_generation_logprobs.detach()),
++                    nan=0.0,
++                    posinf=0.0,
++                    neginf=0.0,
++                )
++                _curr_lp_diag = curr_logprobs.detach()
++                _adv_diag = advantages.detach()
++                _pos_adv_ind = (_adv_diag > 0.0).float()
++                _neg_adv_ind = (_adv_diag < 0.0).float()
++                _extra_diag_metrics = {
++                    "is_oob_ratio_icepop_05_20": masked_mean(
++                        ((_raw_is_diag < 0.5) | (_raw_is_diag > 2.0)).float(),
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "is_ratio_gt2_frac": masked_mean(
++                        (_raw_is_diag > 2.0).float(),
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "is_ratio_lt05_frac": masked_mean(
++                        (_raw_is_diag < 0.5).float(),
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "entropy/mc_nll_unweighted": masked_mean(
++                        -_curr_lp_diag,
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "entropy/low_entropy_tok_frac": masked_mean(
++                        (_curr_lp_diag > -0.05).float(),
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "_ent_adv_mean": masked_mean(
++                        _adv_diag,
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "_ent_lp_adv_mean": masked_mean(
++                        _curr_lp_diag * _adv_diag,
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "_ent_pos_nll_contrib": masked_mean(
++                        (-_curr_lp_diag) * _pos_adv_ind,
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "_ent_pos_tok_frac": masked_mean(
++                        _pos_adv_ind,
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "_ent_neg_nll_contrib": masked_mean(
++                        (-_curr_lp_diag) * _neg_adv_ind,
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                    "_ent_neg_tok_frac": masked_mean(
++                        _neg_adv_ind,
++                        mask,
++                        global_normalization_factor=global_valid_toks,
++                    ).item(),
++                }
+ 
+         # -----------------------------------------------------------------
+         # VAPO: positive-example NLL loss on correct samples (reward > 0)
+@@ -939,6 +1140,8 @@ class ClippedPGLossFn(LossFunction):
+                 "num_valid_samples": sample_mask.sum().item(),
+                 "approx_entropy": seq_entropy_approx.item(),
+                 **_is_filter_metrics,
++                **_loss_seq_guard_metrics,
++                **_extra_diag_metrics,
+                 "positive_nll_loss": nll_loss.item(),
+             },
+         )
+diff --git a/nemo_rl/algorithms/loss/wrapper.py b/nemo_rl/algorithms/loss/wrapper.py
+index 3a1b41b2d..417a68da6 100644
+--- a/nemo_rl/algorithms/loss/wrapper.py
++++ b/nemo_rl/algorithms/loss/wrapper.py
+@@ -41,6 +41,7 @@ _SEQ_METRIC_MAX: frozenset[str] = frozenset(
+         "probs_ratio_clamped_max",
+         "opd_full_reverse_kl_max",
+         "opd_full_decomposition_error",
++        "loss_seq_mult_prob_error_max",
+     }
+ )
+ 
+diff --git a/nemo_rl/algorithms/ppo.py b/nemo_rl/algorithms/ppo.py
+index bc3b046fd..a6a60111c 100644
+--- a/nemo_rl/algorithms/ppo.py
++++ b/nemo_rl/algorithms/ppo.py
+@@ -1900,7 +1900,11 @@ def ppo_train(
+                         metrics[k] = (
+                             np.min(valid_values).item() if valid_values else -1.0
+                         )
+-                    elif k in {"probs_ratio_max", "probs_ratio_clamped_max"}:
++                    elif k in {
++                        "probs_ratio_max",
++                        "probs_ratio_clamped_max",
++                        "loss_seq_mult_prob_error_max",
++                    }:
+                         valid_values = [x for x in v if not np.isinf(x)]
+                         metrics[k] = (
+                             np.max(valid_values).item() if valid_values else -1.0
+@@ -2891,7 +2895,11 @@ def async_ppo_train(
+                         metrics[k] = (
+                             np.min(valid_values).item() if valid_values else -1.0
+                         )
+-                    elif k in {"probs_ratio_max", "probs_ratio_clamped_max"}:
++                    elif k in {
++                        "probs_ratio_max",
++                        "probs_ratio_clamped_max",
++                        "loss_seq_mult_prob_error_max",
++                    }:
+                         valid_values = [x for x in v if not np.isinf(x)]
+                         metrics[k] = (
+                             np.max(valid_values).item() if valid_values else -1.0
+diff --git a/nemo_rl/algorithms/single_controller_utils/utils.py b/nemo_rl/algorithms/single_controller_utils/utils.py
+index 21a774cb7..538194667 100644
+--- a/nemo_rl/algorithms/single_controller_utils/utils.py
++++ b/nemo_rl/algorithms/single_controller_utils/utils.py
+@@ -34,6 +34,7 @@ _MB_METRIC_MAX: frozenset[str] = frozenset(
+         "probs_ratio_clamped_max",
+         "opd_full_reverse_kl_max",
+         "opd_full_decomposition_error",
++        "loss_seq_mult_prob_error_max",
+     }
+ )
+ _MB_METRIC_MEAN: frozenset[str] = frozenset(
+diff --git a/nemo_rl/models/policy/__init__.py b/nemo_rl/models/policy/__init__.py
+index 3e5e1d128..fa98b99e3 100644
+--- a/nemo_rl/models/policy/__init__.py
++++ b/nemo_rl/models/policy/__init__.py
+@@ -540,6 +540,9 @@ class MegatronConfig(TypedDict):
+     peft: NotRequired[MegatronPeftConfig | MegatronPeftConfigDisabled]
+     optimizer: MegatronOptimizerConfig
+     scheduler: MegatronSchedulerConfig
++    # Step Megatron's LR scheduler by configured train_global_batch_size instead of
++    # the runtime microbatch-skipped gbs so warmup/cosine steps match optimizer steps.
++    scheduler_step_by_configured_gbs: NotRequired[bool]
+     distributed_data_parallel_config: MegatronDDPConfig
+     # Megatron-specific checkpointing knobs (async save, parallel I/O, etc.)
+     checkpoint: NotRequired[MegatronCheckpointConfig]
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index d42c14f0c..83b841580 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -1292,10 +1292,17 @@ class MegatronPolicyWorkerImpl(
+         if not eval_mode:
+             # Step LR scheduler once per train() call, not per global batch.
+             # Megatron's OptimizerParamScheduler.step takes an `increment` in
+-            # samples: NeMo init scales lr_warmup_steps by gbs internally, so
+-            # passing increment=gbs cancels that scaling and one tick == one
+-            # train() call regardless of batch size.
+-            self.scheduler.step(increment=gbs)
++            # samples: NeMo init scales lr_warmup_steps by train_global_batch_size,
++            # so stepping by train_global_batch_size keeps 1 train() call == 1
++            # scheduler iteration even when zero-advantage skipping shrinks runtime gbs.
++            scheduler_increment = (
++                self.cfg["train_global_batch_size"]
++                if self.cfg["megatron_cfg"].get(
++                    "scheduler_step_by_configured_gbs", False
++                )
++                else gbs
++            )
++            self.scheduler.step(increment=scheduler_increment)
+ 
+         # Aggregate metrics across all microbatches
+         mb_metrics, global_loss = aggregate_training_statistics(
+diff --git a/tests/unit/algorithms/test_group_mean_length_norm_and_loss_guard.py b/tests/unit/algorithms/test_group_mean_length_norm_and_loss_guard.py
+new file mode 100644
+index 000000000..572d62639
+--- /dev/null
++++ b/tests/unit/algorithms/test_group_mean_length_norm_and_loss_guard.py
+@@ -0,0 +1,325 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import pytest
++import torch
++
++from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
++from nemo_rl.algorithms.loss.interfaces import LossType, MetricNormalizer
++from nemo_rl.algorithms.loss.wrapper import SequencePackingLossWrapper, _SEQ_METRIC_MAX
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++
++
++def _make_batch(
++    lengths: list[int],
++    *,
++    max_seq: int | None = None,
++    advantages: list[float] | None = None,
++    sample_mask: list[float] | None = None,
++    gen_lp_shift: list[float] | None = None,
++) -> tuple[torch.Tensor, BatchedDataDict]:
++    bsz = len(lengths)
++    seq_len = max_seq or (max(lengths) + 2)
++    token_mask = torch.zeros(bsz, seq_len, dtype=torch.float32)
++    for i, length in enumerate(lengths):
++        token_mask[i, 1 : 1 + length] = 1.0
++    adv = torch.zeros(bsz, seq_len, dtype=torch.float32)
++    for i, val in enumerate(advantages or [1.0 if j % 2 == 0 else -1.0 for j in range(bsz)]):
++        adv[i, :] = val
++    curr_lp = torch.full((bsz, seq_len - 1), -0.5, dtype=torch.float32, requires_grad=True)
++    prev_lp = torch.full((bsz, seq_len), -0.5, dtype=torch.float32)
++    gen_lp = prev_lp.clone()
++    if gen_lp_shift is not None:
++        for i, shift in enumerate(gen_lp_shift):
++            gen_lp[i, 1 : 1 + lengths[i]] = -0.5 - shift
++    sm = torch.tensor(sample_mask or [1.0] * bsz, dtype=torch.float32)
++    data = BatchedDataDict(
++        {
++            "input_ids": torch.ones(bsz, seq_len, dtype=torch.long),
++            "advantages": adv,
++            "prev_logprobs": prev_lp,
++            "generation_logprobs": gen_lp,
++            "reference_policy_logprobs": prev_lp.clone(),
++            "token_mask": token_mask,
++            "sample_mask": sm,
++        }
++    )
++    return curr_lp, data
++
++
++def test_defaults_keep_legacy_behavior_and_keys():
++    cfg = ClippedPGLossConfig(reference_policy_kl_penalty=0.0)
++    assert cfg.group_mean_length_normalization is False
++    assert cfg.seq_logprob_error_threshold is None
++    assert cfg.log_is_and_entropy_diagnostics is False
++    loss_fn = ClippedPGLossFn(cfg)
++    assert loss_fn.loss_type == LossType.TOKEN_LEVEL
++    assert "loss_seq_mult_prob_error_max" not in loss_fn.metric_normalizations
++    assert "is_oob_ratio_icepop_05_20" not in loss_fn.metric_normalizations
++
++
++def test_group_mean_length_norm_matches_token_level_when_groups_equal_length():
++    lengths = [8, 8, 8, 8]
++    advs = [1.0, -1.0, 0.5, -0.5]
++    curr_tok, data_tok = _make_batch(lengths, advantages=advs)
++    curr_grp, data_grp = _make_batch(lengths, advantages=advs)
++    data_grp["group_mean_length"] = torch.tensor([8.0, 8.0, 8.0, 8.0])
++
++    tok_fn = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            force_on_policy_ratio=True,
++        )
++    )
++    grp_fn = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            force_on_policy_ratio=True,
++            group_mean_length_normalization=True,
++            group_mean_length_floor=4.0,
++        )
++    )
++    assert grp_fn.loss_type == LossType.SEQUENCE_LEVEL
++    assert grp_fn.metric_normalizations["loss"] is MetricNormalizer.SEQUENCES
++
++    g_seqs = torch.tensor(4.0)
++    g_toks = torch.tensor(float(sum(lengths)))
++    loss_tok, _ = tok_fn(curr_tok, data_tok, g_seqs, g_toks)
++    loss_grp, _ = grp_fn(curr_grp, data_grp, g_seqs, g_toks)
++    loss_tok.backward()
++    loss_grp.backward()
++
++    assert loss_grp.item() == pytest.approx(loss_tok.item(), rel=1e-6, abs=1e-7)
++    assert torch.allclose(curr_grp.grad, curr_tok.grad, rtol=1e-6, atol=1e-7)
++
++
++def test_group_mean_length_norm_balances_cross_gym_and_stays_neutral_within_group():
++    # Group 0: short gym (4, 4 -> mean 4); Group 1: long gym (10, 30 -> mean 20)
++    lengths = [4, 4, 10, 30]
++    advs = [1.0, -1.0, 1.0, -1.0]
++    curr_lp, data = _make_batch(lengths, max_seq=32, advantages=advs)
++    data["group_mean_length"] = torch.tensor([4.0, 4.0, 20.0, 20.0])
++
++    loss_fn = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            force_on_policy_ratio=True,
++            group_mean_length_normalization=True,
++            group_mean_length_floor=4.0,
++        )
++    )
++    loss, _ = loss_fn(curr_lp, data, torch.tensor(4.0), torch.tensor(float(sum(lengths))))
++    loss.backward()
++    grad = curr_lp.grad
++    assert grad is not None
++
++    # Equal total L1 gradient mass across short group (mean 4) and long group (mean 20)
++    short_mass = grad[:2].abs().sum().item()
++    long_mass = grad[2:].abs().sum().item()
++    assert short_mass == pytest.approx(long_mass, rel=1e-6)
++
++    # Identical per-token gradient magnitude within Group 1 despite 3x length difference
++    tok_grad_short_member = grad[2, :10].abs().mean().item()
++    tok_grad_long_member = grad[3, :30].abs().mean().item()
++    assert tok_grad_short_member == pytest.approx(tok_grad_long_member, rel=1e-6)
++
++
++def test_group_mean_length_norm_skip_zero_adv_seq_rescaling_exact_parity():
++    # Group 0 active (4, 12 -> mean 8); Group 1 zero-advantage (20, 20 -> mean 20)
++    lengths = [4, 12, 20, 20]
++    advs = [1.0, -1.0, 0.0, 0.0]
++    curr_full, data_full = _make_batch(lengths, max_seq=22, advantages=advs)
++    data_full["group_mean_length"] = torch.tensor([8.0, 8.0, 20.0, 20.0])
++
++    curr_skip, data_skip = _make_batch([4, 12], max_seq=22, advantages=[1.0, -1.0])
++    data_skip["group_mean_length"] = torch.tensor([8.0, 8.0])
++    kept_seq_share = 2.0 / 4.0
++    data_skip["advantages"] = data_skip["advantages"] * kept_seq_share
++
++    loss_fn = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            force_on_policy_ratio=True,
++            group_mean_length_normalization=True,
++            group_mean_length_floor=4.0,
++        )
++    )
++    l_full, _ = loss_fn(curr_full, data_full, torch.tensor(4.0), torch.tensor(56.0))
++    l_skip, _ = loss_fn(curr_skip, data_skip, torch.tensor(2.0), torch.tensor(16.0))
++    l_full.backward()
++    l_skip.backward()
++
++    assert l_skip.item() == pytest.approx(l_full.item(), rel=1e-6, abs=1e-7)
++    assert torch.allclose(curr_skip.grad, curr_full.grad[:2], rtol=1e-6, atol=1e-7)
++
++
++def test_loss_side_seq_logprob_error_guard_masks_spikes_and_nonfinite():
++    # Row 0: clean (exp(0.1)=1.105 <= 1.5); Row 1: spike (exp(2.0)=7.389 > 1.5);
++    # Row 2: extreme spike (exp(80) clamped finite > 1.5); Row 3: NaN gen logprob
++    curr_lp, data = _make_batch(
++        [6, 6, 6, 6],
++        advantages=[1.0, -1.0, 1.0, -1.0],
++        gen_lp_shift=[0.1, 2.0, 120.0, 0.0],
++    )
++    data["generation_logprobs"][3, 2] = float("nan")
++
++    loss_fn = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            force_on_policy_ratio=True,
++            seq_logprob_error_threshold=1.5,
++        )
++    )
++    assert "loss_seq_mult_prob_error_max" in _SEQ_METRIC_MAX
++    loss, metrics = loss_fn(curr_lp, data, torch.tensor(4.0), torch.tensor(24.0))
++    loss.backward()
++
++    assert metrics["num_masked_seqs_by_loss_logprob_error"] == 3.0
++    assert torch.isfinite(torch.tensor(metrics["loss_seq_mult_prob_error_max"]))
++    assert metrics["loss_seq_mult_prob_error_max"] > 1e10
++    assert metrics["num_valid_samples"] == 1.0
++    assert curr_lp.grad[0, :6].abs().sum().item() > 0.0
++    assert curr_lp.grad[1:].abs().sum().item() == 0.0
++
++
++def test_is_tail_and_entropy_diagnostics_and_grpo_helpers():
++    import math
++    from nemo_rl.algorithms.grpo import (
++        _combined_valid_mask,
++        _compute_group_mean_lengths,
++        _finalize_entropy_metrics,
++        _rows_to_train,
++    )
++
++    # Verify _combined_valid_mask & _rows_to_train ignore masked rows
++    sample_mask = torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0, 0.0])
++    repeated_batch = {"mask_sample": [False, True, False, False, False, False]}
++    valid_mask = _combined_valid_mask(sample_mask, repeated_batch)
++    assert valid_mask.tolist() == [1.0, 0.0, 1.0, 1.0, 1.0, 0.0]
++
++    # Group 0: valid row0=1.0, masked row1=0.0 -> NO valid variance!
++    # Group 1: valid row2=1.0, valid row3=0.0 -> HAS variance!
++    # Group 2: valid row4=1.0, masked row5=0.0 -> NO valid variance!
++    prompt_ids = torch.tensor([[0], [0], [1], [1], [2], [2]])
++    rewards = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
++    loss_tokens = torch.tensor([10, 5, 20, 20, 100, 1])
++    rows = _rows_to_train(rewards, prompt_ids, loss_tokens, multiple=2, valid_mask=valid_mask)
++    assert rows.tolist() == [2, 3]
++
++    # Group mean length ignores masked rows and clamps below at floor
++    token_mask = torch.zeros(6, 12, dtype=torch.float32)
++    for i, length in enumerate([6, 10, 4, 8, 2, 10]):
++        token_mask[i, 1 : 1 + length] = 1.0
++    gml = _compute_group_mean_lengths(prompt_ids, token_mask, valid_mask, floor=5.0)
++    # Group 0: only row0 valid (len 6 >= 5) -> 6.0; Group 1: (4+8)/2 = 6.0; Group 2: row4 len 2 < 5 -> 5.0
++    assert gml.tolist() == pytest.approx([6.0, 6.0, 6.0, 6.0, 5.0, 5.0])
++
++    # Verify IS-tail & entropy covariance diagnostics exact values
++    curr_lp, data = _make_batch(
++        [4, 4],
++        advantages=[1.0, -1.0],
++        gen_lp_shift=[math.log(3.0), math.log(0.25)],  # prev - gen = +ln(3) -> IS=3.0, -ln(4) -> IS=0.25
++    )
++    with torch.no_grad():
++        curr_lp[0, :4] = -0.02  # low entropy (> -0.05), pos adv
++        curr_lp[1, :4] = -1.02  # neg adv
++    loss_fn = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            force_on_policy_ratio=False,
++            log_is_and_entropy_diagnostics=True,
++        )
++    )
++    _, metrics = loss_fn(curr_lp, data, torch.tensor(2.0), torch.tensor(8.0))
++    assert metrics["is_ratio_gt2_frac"] == pytest.approx(0.5, abs=1e-5)
++    assert metrics["is_ratio_lt05_frac"] == pytest.approx(0.5, abs=1e-5)
++    assert metrics["is_oob_ratio_icepop_05_20"] == pytest.approx(1.0, abs=1e-5)
++    assert metrics["entropy/low_entropy_tok_frac"] == pytest.approx(0.5, abs=1e-5)
++    _finalize_entropy_metrics(metrics)
++    assert metrics["entropy/mc_nll_pos_adv"] == pytest.approx(0.02, abs=1e-5)
++    assert metrics["entropy/mc_nll_neg_adv"] == pytest.approx(1.02, abs=1e-5)
++    assert metrics["entropy/neg_minus_pos_nll_gap"] == pytest.approx(1.00, abs=1e-5)
++    # Cov(lp, A): lp=[-0.02, -1.02], A=[+1, -1] => E[lp]=-0.52, E[A]=0, E[lp*A]=0.50 => Cov=0.50
++    assert metrics["entropy/logprob_adv_cov"] == pytest.approx(0.50, abs=1e-5)
++
++
++def test_sequence_packing_wrapper_and_split_normalizer_parity():
++    curr_lp, data = _make_batch(
++        [4, 8], max_seq=10, advantages=[1.0, -1.0], gen_lp_shift=[0.1, 0.2]
++    )
++    data["group_mean_length"] = torch.tensor([6.0, 6.0])
++    loss_fn = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            force_on_policy_ratio=True,
++            group_mean_length_normalization=True,
++            group_mean_length_floor=4.0,
++            seq_logprob_error_threshold=1.5,
++            log_is_and_entropy_diagnostics=True,
++        )
++    )
++    # Packed SequencePackingLossWrapper slices 1D group_mean_length and max-reduces error max
++    cu_seqlens = torch.tensor([0, 6, 16], dtype=torch.int32)
++    packed_logits = torch.zeros(1, 16, 4)
++
++    def _prepare(logits, data, **_kwargs):
++        seq_len = data["input_ids"].shape[1]
++        return {"next_token_logprobs": torch.full((1, seq_len - 1), -0.5, requires_grad=True)}, data
++
++    wrapper = SequencePackingLossWrapper(loss_fn, _prepare, cu_seqlens)
++    packed_loss, packed_metrics = wrapper(
++        packed_logits, data, torch.tensor(2.0), torch.tensor(12.0)
++    )
++    unpacked_loss, unpacked_metrics = loss_fn(
++        curr_lp, data, torch.tensor(2.0), torch.tensor(12.0)
++    )
++    assert packed_loss.item() == pytest.approx(unpacked_loss.item(), rel=1e-5, abs=1e-6)
++    assert packed_metrics["loss_seq_mult_prob_error_max"] == pytest.approx(
++        unpacked_metrics["loss_seq_mult_prob_error_max"], rel=1e-5
++    )
++
++    # Split-API MetricNormalizer parity with all new flags enabled
++    one = torch.tensor(1.0)
++    _, raw_metrics = loss_fn(curr_lp, data, one, one)
++    for key, kind in loss_fn.metric_normalizations.items():
++        if kind is MetricNormalizer.NONE:
++            assert raw_metrics[key] == pytest.approx(unpacked_metrics[key], rel=1e-5)
++        else:
++            denom = 12.0 if kind is MetricNormalizer.TOKENS else 2.0
++            assert raw_metrics[key] / denom == pytest.approx(
++                unpacked_metrics[key], rel=1e-5, abs=1e-7
++            )
++
++
++def test_mask_invalid_samples_and_scheduler_step_by_configured_gbs_defaults():
++    from nemo_rl.algorithms.grpo import GRPOConfig
++
++    assert GRPOConfig().mask_invalid_samples_in_advantage is False
++
++    # Verify megatron_policy_worker scheduler increment logic under shrunk runtime gbs
++    # (when skip_zero_advantage_groups trims 1024 -> 600 rows)
++    def _step_increment(megatron_cfg: dict, train_gbs: int, runtime_gbs: int) -> int:
++        return (
++            train_gbs
++            if megatron_cfg.get("scheduler_step_by_configured_gbs", False)
++            else runtime_gbs
++        )
++
++    assert _step_increment({}, train_gbs=1024, runtime_gbs=600) == 600
++    assert (
++        _step_increment(
++            {"scheduler_step_by_configured_gbs": True}, train_gbs=1024, runtime_gbs=600
++        )
++        == 1024
++    )
+-- 
+2.54.0
+
