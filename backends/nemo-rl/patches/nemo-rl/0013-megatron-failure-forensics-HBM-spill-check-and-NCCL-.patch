@@ -1,8 +1,7 @@
-From 00e2dd0605fd2d05448346fe3183a6c1cae968aa Mon Sep 17 00:00:00 2001
+From 2dc31bd126695c24d16241222d267630dbd5c35f Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 28 Oct 2026 11:12:54 +0100
-Subject: [PATCH 13/14] megatron: failure forensics, HBM spill check and NCCL
- warm-up
+Subject: [PATCH] megatron: failure forensics, HBM spill check and NCCL warm-up
 
 Three opt-in helpers for the Megatron worker, all off unless their
 environment variables are set:
@@ -16,28 +15,29 @@ environment variables are set:
   slow first collective does not hit the first training step
   (NRL_NCCL_WARMUP).
 ---
- .../policy/workers/megatron_policy_worker.py  |   7 +
+ .../policy/workers/megatron_policy_worker.py  |   8 +-
  nemo_rl/utils/failure_forensics.py            | 176 ++++++++++++
  nemo_rl/utils/hbm_spill.py                    | 261 ++++++++++++++++++
  nemo_rl/utils/nccl_warmup.py                  |  85 ++++++
- 4 files changed, 529 insertions(+)
+ 4 files changed, 529 insertions(+), 1 deletion(-)
  create mode 100644 nemo_rl/utils/failure_forensics.py
  create mode 100644 nemo_rl/utils/hbm_spill.py
  create mode 100644 nemo_rl/utils/nccl_warmup.py
 
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index a11f9e482..2ba736929 100644
+index 0e41f464e..d049c53db 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -140,6 +140,7 @@ from nemo_rl.models.policy.workers.checkpoint_engine import (
+@@ -167,7 +167,7 @@ from nemo_rl.telemetry.setup import (
+     init_telemetry_worker,
+     traced_worker_init,
  )
- from nemo_rl.models.policy.workers.patches import apply_transformer_engine_patch
- from nemo_rl.telemetry.setup import init_telemetry_worker
-+from nemo_rl.utils import failure_forensics, hbm_spill, nccl_warmup
+-from nemo_rl.utils import compile_cache
++from nemo_rl.utils import compile_cache, failure_forensics, hbm_spill, nccl_warmup
  from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
  from nemo_rl.utils.nsys import wrap_with_nvtx_name
  from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
-@@ -636,6 +637,7 @@ class MegatronPolicyWorkerImpl(
+@@ -962,6 +962,7 @@ class MegatronPolicyWorkerImpl(
              f"device drift after setup_distributed: current_device="
              f"{torch.cuda.current_device()}, LOCAL_RANK={local_rank}."
          )
@@ -45,7 +45,7 @@ index a11f9e482..2ba736929 100644
  
          # Step 2: Validate and setup model paths
          hf_model_name, pretrained_path, pt_checkpoint_exists = validate_model_paths(
-@@ -734,6 +736,8 @@ class MegatronPolicyWorkerImpl(
+@@ -1060,6 +1061,8 @@ class MegatronPolicyWorkerImpl(
          self.mcore_state = model_and_optimizer_state.state
          self.model = model_and_optimizer_state.model
          self.optimizer = model_and_optimizer_state.optimizer
@@ -54,15 +54,15 @@ index a11f9e482..2ba736929 100644
          self.scheduler = model_and_optimizer_state.scheduler
          self.checkpointing_context = model_and_optimizer_state.checkpointing_context
          param_sync_func = model_and_optimizer_state.param_sync_func
-@@ -979,6 +983,7 @@ class MegatronPolicyWorkerImpl(
-         self.model.load_state_dict(extra_state, strict=False)
+@@ -1389,6 +1392,7 @@ class MegatronPolicyWorkerImpl(
+         return metrics, kept_seqs, kept_toks
  
      @wrap_with_nvtx_name("megatron_policy_worker/train")
 +    @failure_forensics.dump_on_failure
      def train(
          self,
          data: BatchedDataDict,
-@@ -1517,6 +1522,7 @@ class MegatronPolicyWorkerImpl(
+@@ -1961,6 +1965,7 @@ class MegatronPolicyWorkerImpl(
          Args:
              tag: Phase-boundary name this sample belongs to.
          """
@@ -70,7 +70,7 @@ index a11f9e482..2ba736929 100644
          if not torch.cuda.is_available() or not log.isEnabledFor(logging.DEBUG):
              return
          dev = torch.cuda.current_device()
-@@ -2247,6 +2253,7 @@ class MegatronPolicyWorkerImpl(
+@@ -2726,6 +2731,7 @@ class MegatronPolicyWorkerImpl(
              self._train_step_state = None
  
      @wrap_with_nvtx_name("megatron_policy_worker/get_logprobs")
@@ -619,5 +619,5 @@ index 000000000..3d54f10d4
 +        flush=True,
 +    )
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

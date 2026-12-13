@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From f292b5e79213237335d9e2e9adc1836de67469e2 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 18 Nov 2026 19:39:57 +0900
-Subject: [PATCH 44/46] GRPO: the per-step rollout dump names where each row
- comes from
+Subject: [PATCH] GRPO: the per-step rollout dump names where each row comes
+ from
 
 train_data_step*.jsonl of async GRPO gets, per row: prompt_group (the prompt group within the step), task_name, prompt_idx (the prompt index in its dataset; the logger writes the row number as idx), prompt_ordinal (the ordinal of the prompt group in the run stream) and generation_weight_version (the weight version that generated it; ReplayBuffer.sample returns it per sampled group). The columns are built from the sampled groups; a failure while building them leaves them out and does not stop the step.
 ---
@@ -11,10 +11,10 @@ train_data_step*.jsonl of async GRPO gets, per row: prompt_group (the prompt gro
  2 files changed, 61 insertions(+)
 
 diff --git a/nemo_rl/algorithms/async_utils/replay_buffer.py b/nemo_rl/algorithms/async_utils/replay_buffer.py
-index 49d3f5186..38378f758 100644
+index 017046408..b4bfd8858 100644
 --- a/nemo_rl/algorithms/async_utils/replay_buffer.py
 +++ b/nemo_rl/algorithms/async_utils/replay_buffer.py
-@@ -670,6 +670,8 @@ class ReplayBufferImpl(ReplayBufferProtocol):
+@@ -714,6 +714,8 @@ class ReplayBufferImpl(ReplayBufferProtocol):
              return {
                  "trajectories": sampled_items,
                  "avg_trajectory_age": avg_trajectory_age,
@@ -24,10 +24,10 @@ index 49d3f5186..38378f758 100644
  
      def size(self) -> int:
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index 22e2eac8a..d314c7a97 100644
+index 84c2c94f6..31bcacda6 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -2574,6 +2574,46 @@ def _train_dump_text_only(master_config: MasterConfig) -> bool:
+@@ -3103,6 +3103,46 @@ def _train_dump_text_only(master_config: MasterConfig) -> bool:
      return bool(master_config.env.get("train_dump_text_only"))
  
  
@@ -74,7 +74,7 @@ index 22e2eac8a..d314c7a97 100644
  def _write_latest_checkpoint_status(
      checkpointer: CheckpointManager, last_checkpoint_step: int
  ) -> None:
-@@ -6194,6 +6234,25 @@ def async_grpo_train(
+@@ -6933,6 +6973,25 @@ def async_grpo_train(
                      log_data["rewards"] = repeated_batch["total_reward"].tolist()
                  log_data["input_lengths"] = input_lengths.tolist()
                  log_data["sample_loss_mask"] = train_data["sample_mask"].tolist()
@@ -101,5 +101,5 @@ index 22e2eac8a..d314c7a97 100644
                      log_data["token_ids"] = train_data["input_ids"].tolist()
                      log_data["token_loss_mask"] = train_data["token_mask"].tolist()
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

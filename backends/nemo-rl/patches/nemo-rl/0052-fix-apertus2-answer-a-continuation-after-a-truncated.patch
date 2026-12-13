@@ -1,8 +1,8 @@
-From fe5a19ac8e31f2414c86897f10868d1236cce4fe Mon Sep 17 00:00:00 2001
+From 80edf1452926840625a4755730c230ecdfe6f5c0 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 9 Nov 2026 10:30:31 +0000
-Subject: [PATCH 52/56] fix(apertus2): answer a continuation after a truncated
- burst with a context-length error
+Subject: [PATCH] fix(apertus2): answer a continuation after a truncated burst
+ with a context-length error
 
 Cause: with output_format apertus2 and Gym token capture in token_in mode,
 each request extends the exact tokens of the previous call through
@@ -37,12 +37,12 @@ each.
 
 Signed-off-by: Philip Mueller <claude@philipmueller.ch>
 ---
- nemo_rl/data/apertus2_format.py               |  35 +++-
- .../generation/vllm/vllm_worker_async.py      |  64 ++++--
- tests/unit/data/test_apertus2_format.py       |  21 +-
- .../data/test_apertus2_truncated_burst.py     | 140 +++++++++++++
- .../models/generation/test_vllm_generation.py | 197 ++++++++++++++++++
- 5 files changed, 430 insertions(+), 27 deletions(-)
+ nemo_rl/data/apertus2_format.py               |  35 ++++-
+ .../generation/vllm/vllm_worker_async.py      |  58 +++++---
+ tests/unit/data/test_apertus2_format.py       |  21 ++-
+ .../data/test_apertus2_truncated_burst.py     | 140 ++++++++++++++++++
+ .../models/generation/test_vllm_generation.py |   1 +
+ 5 files changed, 230 insertions(+), 25 deletions(-)
  create mode 100644 tests/unit/data/test_apertus2_truncated_burst.py
 
 diff --git a/nemo_rl/data/apertus2_format.py b/nemo_rl/data/apertus2_format.py
@@ -106,10 +106,10 @@ index fdfff58a9..8d9262eb3 100644
          tokenizer_path, prefix_token_ids[burst_start:], truncated=False
      ).calls
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-index dae3b2c97..0b4785fc8 100644
+index 151df9459..bc640a7f7 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-@@ -31,6 +31,7 @@ from fastapi import FastAPI
+@@ -43,6 +43,7 @@ from fastapi.responses import JSONResponse
  from nemo_rl.data.apertus2_format import (
      APERTUS2_THINK_END,
      APERTUS2_THINK_START,
@@ -117,7 +117,7 @@ index dae3b2c97..0b4785fc8 100644
      encode_chat_prompt,
      extend_chat_prompt,
  )
-@@ -853,9 +854,15 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -1555,9 +1556,15 @@ class VllmAsyncGenerationWorkerImpl(
                      request.max_tokens = max_tokens
  
              def _clamp_max_tokens(
@@ -135,7 +135,7 @@ index dae3b2c97..0b4785fc8 100644
                  remaining = self.model_config.max_model_len - len(prompt_token_ids)
                  if remaining <= 0:
                      # preserve the literal "context length" in this message to match Gym's overflow handling
-@@ -870,8 +877,8 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -1572,8 +1579,8 @@ class VllmAsyncGenerationWorkerImpl(
                          parameter="input_tokens",
                          value=len(prompt_token_ids),
                      )
@@ -146,7 +146,7 @@ index dae3b2c97..0b4785fc8 100644
  
              # vLLM 0.25 moved chat preprocessing to
              # OnlineRenderer.preprocess_chat (tool_parser/reasoning_parser were
-@@ -965,12 +972,12 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -1738,12 +1745,12 @@ class VllmAsyncGenerationWorkerImpl(
                              tools=apertus2_tool_dicts,
                          )
                      # Clamp the request's max output tokens so that input + output <= max_model_len.
@@ -164,11 +164,11 @@ index dae3b2c97..0b4785fc8 100644
 +                    )
                      # Token capture, text mode: the full render is the exact
                      # engine prompt.
-                     worker_self._begin_request_capture(
-@@ -983,11 +990,26 @@ class VllmAsyncGenerationWorkerImpl(
-                 engine_prompt = res[1][0]
- 
-                 if worker_self.is_apertus2:
+                     media = await asyncio.to_thread(
+@@ -1816,11 +1823,26 @@ class VllmAsyncGenerationWorkerImpl(
+                     # this list again (test_vllm_progress_read_layout.py).
+                     final_prompt_token_ids = model_prefix_token_ids
+                 elif worker_self.is_apertus2:
 -                    final_prompt_token_ids = extend_chat_prompt(
 -                        worker_self.model_name,
 -                        prefix_token_ids=model_prefix_token_ids,
@@ -195,27 +195,21 @@ index dae3b2c97..0b4785fc8 100644
 +                            value=len(model_prefix_token_ids),
 +                        ) from error
                  else:
-                     # Token-in splice path — shared by staging_chain and direct prefix.
-                     last_assistant_message_idx = None
-@@ -1035,12 +1057,12 @@ class VllmAsyncGenerationWorkerImpl(
-                 engine_prompt["prompt_token_ids"] = final_prompt_token_ids
+                     splice = splice_prefix_tokens(
+                         tokenizer=self.renderer.tokenizer,
+@@ -1860,10 +1882,8 @@ class VllmAsyncGenerationWorkerImpl(
  
-                 # Clamp after prefix replacement since the prompt length may have changed.
--                if actual_request_max_tokens is not None:
--                    self._clamp_max_tokens(
--                        request,
--                        actual_request_max_tokens,
--                        final_prompt_token_ids,
--                    )
+                 # Reject overflows before media validation can mask the length
+                 # error. A restored terminal prefix generates nothing more.
+-                if (
+-                    restored_prefix_terminal is None
+-                    and actual_request_max_tokens is not None
+-                ):
 +                # Always: vLLM only checked the template render, not the spliced prompt.
-+                self._clamp_max_tokens(
-+                    request,
-+                    actual_request_max_tokens,
-+                    final_prompt_token_ids,
-+                )
- 
-                 # Token capture, token-in mode: the spliced prompt is the
-                 # exact engine prompt; begin_call re-checks the prefix it
++                if restored_prefix_terminal is None:
+                     self._clamp_max_tokens(
+                         request,
+                         actual_request_max_tokens,
 diff --git a/tests/unit/data/test_apertus2_format.py b/tests/unit/data/test_apertus2_format.py
 index df3211091..aebc2fc4c 100644
 --- a/tests/unit/data/test_apertus2_format.py
@@ -409,220 +403,17 @@ index 000000000..515247899
 +    """The worker must be able to tell it apart from a broken prefix."""
 +    assert not issubclass(TruncatedBurstError, AssertionError)
 diff --git a/tests/unit/models/generation/test_vllm_generation.py b/tests/unit/models/generation/test_vllm_generation.py
-index e69e4efe5..d8a33e575 100644
+index 837a3a09b..2f76eff23 100644
 --- a/tests/unit/models/generation/test_vllm_generation.py
 +++ b/tests/unit/models/generation/test_vllm_generation.py
-@@ -942,6 +942,7 @@ async def test_context_overflow_returns_http_400_for_nemo_gym(monkeypatch):
-     worker._http_engine_client = worker.llm
-     worker._capture_calls = {}
+@@ -1292,6 +1292,7 @@ def _setup_fake_vllm_app(
+     worker._prefix_recovery = NoPrefixRecovery()
+     worker._capture_top_logprobs = 0
      worker.token_capture = None
 +    worker.is_apertus2 = False
      worker.llm_async_engine_args = MagicMock()
      worker.llm_async_engine_args.create_model_config.return_value = MagicMock(
          served_model_name="served-model", model="model-path"
-@@ -988,6 +989,202 @@ async def test_context_overflow_returns_http_400_for_nemo_gym(monkeypatch):
-     assert error["code"] == 400
- 
- 
-+_APERTUS2_INPUT_END = 8
-+_APERTUS2_WAIT = 12
-+_APERTUS2_PROMPT = [1, 2, 3, _APERTUS2_INPUT_END]
-+
-+
-+def _apertus2_http_worker(monkeypatch, *, max_model_len):
-+    """An Apertus 2 HTTP server in token-in mode, on fake vLLM and apertus-common."""
-+    from nemo_rl.data import apertus2_format
-+
-+    _, _, openai_serving_chat = _install_fake_vllm_openai_modules(monkeypatch)
-+
-+    async def render(self, *, request, messages, **kwargs):
-+        return [messages], [{"prompt_token_ids": [0]}]
-+
-+    monkeypatch.setattr(
-+        sys.modules["vllm.renderers.online_renderer"].OnlineRenderer,
-+        "preprocess_chat",
-+        render,
-+        raising=False,
-+    )
-+    user = type("User", (), {"__init__": lambda self, payload: None})
-+    monkeypatch.setitem(
-+        sys.modules,
-+        "apertus_common",
-+        types.SimpleNamespace(
-+            User=user,
-+            Result=user,
-+            Call=object,
-+            Claim=object,
-+            Reply=object,
-+            Think=object,
-+            StreamParseError=Exception,
-+        ),
-+    )
-+    encoding = types.SimpleNamespace(
-+        controls=types.SimpleNamespace(
-+            wait=_APERTUS2_WAIT, input_end=_APERTUS2_INPUT_END
-+        ),
-+        encode_items=lambda items: [5, 6, _APERTUS2_INPUT_END] * len(items),
-+        output_parser=lambda: types.SimpleNamespace(
-+            push_tokens=lambda tokens: None,
-+            finish=lambda: types.SimpleNamespace(items=[]),
-+        ),
-+    )
-+    monkeypatch.setattr(apertus2_format, "_get_encoding", lambda path: encoding)
-+
-+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
-+    worker.cfg = {
-+        "temperature": 1.0,
-+        "top_p": 1.0,
-+        "val_temperature": 0.0,
-+        "val_top_p": 1.0,
-+        "vllm_cfg": {},
-+    }
-+    worker.llm = MagicMock(model_config="model-config", renderer="renderer")
-+    worker._http_engine_client = worker.llm
-+    worker.llm_async_engine_args = MagicMock()
-+    worker.llm_async_engine_args.create_model_config.return_value = MagicMock(
-+        served_model_name="served-model", model="model-path"
-+    )
-+    worker.is_apertus2 = True
-+    worker.model_name = "apertus2-tokenizer"
-+    worker.allowed_token_ids = None
-+    worker.thinking_token_budget = None
-+    # Token capture in token-in mode: the ledger admitted the call with the prefix.
-+    worker._capture_calls = {}
-+    worker.token_capture = MagicMock()
-+    worker._capture_admission = lambda request: types.SimpleNamespace(
-+        mode="token_in"
-+    )
-+    worker._resolve_admission_prefix = lambda admission: list(
-+        admission_prefix["ids"]
-+    )
-+    worker._enter_request_prefix = lambda request, prefix: setattr(
-+        request, "required_prefix_token_ids", prefix
-+    )
-+    worker._abort_request_capture = MagicMock(wraps=worker._abort_request_capture)
-+    admission_prefix = {"ids": []}
-+
-+    app = _FakeFastAPIApp()
-+    worker._setup_vllm_openai_api_server(app)
-+    serving_chat = openai_serving_chat.instances[0]
-+    renderer = serving_chat.kwargs["online_renderer"]
-+    renderer.model_config = types.SimpleNamespace(max_model_len=max_model_len)
-+    chat_handler = next(
-+        handler for path, handler in app.routes if path == "/v1/chat/completions"
-+    )
-+
-+    served = {}
-+
-+    async def create_chat_completion(request, _raw_request):
-+        _, engine_prompts = await renderer.preprocess_chat(
-+            request, request.messages, None, "auto", {}
-+        )
-+        served["prompt_token_ids"] = engine_prompts[0]["prompt_token_ids"]
-+        return served["prompt_token_ids"]
-+
-+    serving_chat.create_chat_completion = create_chat_completion
-+
-+    async def post(prefix):
-+        admission_prefix["ids"] = prefix
-+        request = types.SimpleNamespace(
-+            top_k=-1,
-+            top_p=1.0,
-+            temperature=1.0,
-+            max_tokens=None,
-+            max_completion_tokens=None,
-+            required_prefix_token_ids=None,
-+            stream=False,
-+            messages=[
-+                {"role": "user", "content": "Task"},
-+                {"role": "assistant", "content": "Working."},
-+                {"role": "user", "content": "Go on."},
-+            ],
-+        )
-+        return request, await chat_handler(request, MagicMock())
-+
-+    return worker, served, post
-+
-+
-+def _assert_context_length_400(worker, request, response):
-+    response_content = response.body.decode()
-+    assert response.status_code == 400
-+    assert "maximum context length" in response_content
-+    assert _nemo_gym_recognizes_context_overflow(
-+        status=response.status_code, response_content=response_content
-+    )
-+    error = json.loads(response_content)["error"]
-+    assert error["type"] == "invalid_request_error"
-+    assert error["param"] == "input_tokens"
-+    # The call failed before the capture began it: nothing is staged or committed,
-+    # and the one abort finds no state.
-+    worker._abort_request_capture.assert_called_once_with(
-+        request, reason="context_length"
-+    )
-+    worker.token_capture.begin_call.assert_not_called()
-+    worker.token_capture.fail_call.assert_not_called()
-+    worker.token_capture.complete_call_from_response.assert_not_called()
-+    assert worker._capture_calls == {}
-+
-+
-+@pytest.mark.asyncio
-+@pytest.mark.parametrize(
-+    "burst_len",
-+    [
-+        pytest.param(124, id="cut_off_at_max_model_len"),
-+        pytest.param(20, id="cut_off_at_max_new_tokens"),
-+    ],
-+)
-+async def test_apertus2_continuation_after_a_cut_off_burst_returns_http_400(
-+    monkeypatch, burst_len
-+):
-+    """Production job 5303503: this was an AssertionError, so HTTP 500, retried."""
-+    worker, _, post = _apertus2_http_worker(monkeypatch, max_model_len=128)
-+    prefix = _APERTUS2_PROMPT + [10] + [1000] * (burst_len - 1)
-+    request, response = await post(prefix)
-+    _assert_context_length_400(worker, request, response)
-+    assert "cut off before <|wait|>" in response.body.decode()
-+
-+
-+@pytest.mark.asyncio
-+async def test_apertus2_continuation_beyond_max_model_len_returns_http_400(
-+    monkeypatch,
-+):
-+    """Without a requested max_tokens, the extended prompt is still checked."""
-+    worker, _, post = _apertus2_http_worker(monkeypatch, max_model_len=128)
-+    prefix = _APERTUS2_PROMPT + [10] + [1000] * 121 + [_APERTUS2_WAIT]
-+    request, response = await post(prefix)  # 127 + 3 new tokens
-+    _assert_context_length_400(worker, request, response)
-+    assert "fills or exceeds" in response.body.decode()
-+
-+
-+@pytest.mark.asyncio
-+async def test_apertus2_continuation_after_a_finished_burst_extends_the_prefix(
-+    monkeypatch,
-+):
-+    worker, served, post = _apertus2_http_worker(monkeypatch, max_model_len=128)
-+    prefix = _APERTUS2_PROMPT + [10, 1000, 11, _APERTUS2_WAIT]
-+    await post(prefix)
-+    assert served["prompt_token_ids"] == prefix + [5, 6, _APERTUS2_INPUT_END]
-+    worker.token_capture.begin_call.assert_called_once()
-+
-+
-+@pytest.mark.asyncio
-+async def test_apertus2_continuation_after_a_malformed_prefix_still_fails(
-+    monkeypatch,
-+):
-+    worker, _, post = _apertus2_http_worker(monkeypatch, max_model_len=128)
-+    with pytest.raises(AssertionError, match=r"ended at <\|wait\|>"):
-+        await post(_APERTUS2_PROMPT)
-+    worker._abort_request_capture.assert_called_once()
-+    assert worker._abort_request_capture.call_args.kwargs == {
-+        "reason": "engine_error"
-+    }
-+
-+
- def test_nano_v3_reasoning_parser_swaps_reasoning_when_thinking_disabled(
-     monkeypatch,
- ):
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

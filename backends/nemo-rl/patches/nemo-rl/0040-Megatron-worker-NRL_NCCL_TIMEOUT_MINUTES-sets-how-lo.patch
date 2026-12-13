@@ -1,28 +1,20 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 909b9a595f467fc9a128c66cf03317934fb12ff8 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Tue, 17 Nov 2026 21:09:00 +0900
-Subject: [PATCH 40/46] Megatron worker: NRL_NCCL_TIMEOUT_MINUTES sets how long
- a collective waits for its peers
+Subject: [PATCH] Megatron worker: NRL_NCCL_TIMEOUT_MINUTES sets how long a
+ collective waits for its peers
 
 The trainer ranks start a training step when their node has received its shard of the batch. With 8192 sequences padded to 128K tokens the nodes receive it up to 25 minutes apart, and the first collective of the step timed out after 10 minutes on the ranks that started first. The variable sets the timeout of the default process group and of the groups Megatron creates; unset, nothing changes.
 ---
- nemo_rl/models/megatron/setup.py | 27 ++++++++++++++++++++++++++-
- 1 file changed, 26 insertions(+), 1 deletion(-)
+ nemo_rl/models/megatron/setup.py | 31 ++++++++++++++++++++++++++-----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
 
 diff --git a/nemo_rl/models/megatron/setup.py b/nemo_rl/models/megatron/setup.py
-index af3cff8dc..281f90315 100644
+index 30e621b3a..aa0dc94eb 100644
 --- a/nemo_rl/models/megatron/setup.py
 +++ b/nemo_rl/models/megatron/setup.py
-@@ -21,6 +21,7 @@ import time
- import warnings
- from collections.abc import Mapping
- from dataclasses import fields, is_dataclass, replace
-+from datetime import timedelta
- from typing import Any, Callable, Optional, TypeVar, cast
- 
- import torch
-@@ -442,6 +443,17 @@ def configure_refit_environment(config) -> None:
-         os.environ["NCCL_CUMEM_ENABLE"] = "0" if backend == "sglang" else "1"
+@@ -532,6 +532,17 @@ def _distributed_timeout_minutes(config: PolicyConfig | ValueConfig) -> Optional
+     return timeout_minutes
  
  
 +def nccl_timeout_minutes() -> Optional[int]:
@@ -39,35 +31,43 @@ index af3cff8dc..281f90315 100644
  def setup_distributed(config) -> None:
      """Handle NCCL settings, dtype mapping, and basic config setup."""
      configure_refit_environment(config)
-@@ -451,7 +463,16 @@ def setup_distributed(config) -> None:
-     # Ensure clean slate before import
-     destroy_parallel_state()
-     # Initialize process group
--    torch.distributed.init_process_group("nccl")
-+    timeout_minutes = nccl_timeout_minutes()
-+    if timeout_minutes:
-+        timeout = timedelta(minutes=timeout_minutes)
-+        # Groups created later without a timeout of their own take this module default.
-+        torch.distributed.distributed_c10d.default_pg_nccl_timeout = timeout
+@@ -543,13 +554,22 @@ def setup_distributed(config) -> None:
+     # Initialize process group. Bridge skips its own init_process_group when one
+     # already exists, so the collective timeout of the default group (used by
+     # dist-checkpoint save finalize / load) has to be set here.
+-    timeout_minutes = _distributed_timeout_minutes(config)
++    # NRL_NCCL_TIMEOUT_MINUTES takes precedence over megatron_cfg.distributed_timeout_minutes.
++    env_timeout_minutes = nccl_timeout_minutes()
++    timeout_minutes = env_timeout_minutes or _distributed_timeout_minutes(config)
+     if timeout_minutes is None:
+         torch.distributed.init_process_group("nccl")
+     else:
+-        torch.distributed.init_process_group(
+-            "nccl", timeout=datetime.timedelta(minutes=timeout_minutes)
+-        )
++        timeout = datetime.timedelta(minutes=timeout_minutes)
++        if env_timeout_minutes:
++            # Groups created later without a timeout of their own take this module default.
++            torch.distributed.distributed_c10d.default_pg_nccl_timeout = timeout
 +        torch.distributed.init_process_group("nccl", timeout=timeout)
-+        if os.environ.get("RANK", "0") == "0":
-+            print(f"NCCL collective timeout: {timeout_minutes} minutes (NRL_NCCL_TIMEOUT_MINUTES)", flush=True)
-+    else:
-+        torch.distributed.init_process_group("nccl")
++        if env_timeout_minutes and os.environ.get("RANK", "0") == "0":
++            print(
++                f"NCCL collective timeout: {timeout_minutes} minutes (NRL_NCCL_TIMEOUT_MINUTES)",
++                flush=True,
++            )
  
  
  def validate_and_set_config(
-@@ -2028,6 +2049,10 @@ def _create_megatron_config(
-         )
- 
+@@ -2282,7 +2302,8 @@ def _create_megatron_config(
      dist_cfg = DistributedInitConfig()
-+    timeout_minutes = nccl_timeout_minutes()
-+    if timeout_minutes:
-+        # Megatron gives this timeout to the groups it creates (data, context, pipeline parallel).
-+        dist_cfg.distributed_timeout_minutes = timeout_minutes
+     # Bridge creates the model-parallel groups (TP/PP/DP/CP/EP) with an explicit
+     # timeout from this field, so it must match the default group's timeout.
+-    timeout_minutes = _distributed_timeout_minutes(config)
++    # megatron_cfg.distributed_timeout_minutes, else NRL_NCCL_TIMEOUT_MINUTES.
++    timeout_minutes = _distributed_timeout_minutes(config) or nccl_timeout_minutes()
+     if timeout_minutes is not None:
+         dist_cfg.distributed_timeout_minutes = timeout_minutes
      if "use_gloo_process_groups" in config["megatron_cfg"]:
-         dist_cfg.use_gloo_process_groups = config["megatron_cfg"][
-             "use_gloo_process_groups"
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

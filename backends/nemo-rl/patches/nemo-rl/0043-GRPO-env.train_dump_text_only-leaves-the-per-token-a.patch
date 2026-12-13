@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From b06d1067a4e712c4e69777570a4c5a499711b975 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 18 Nov 2026 01:21:44 +0900
-Subject: [PATCH 43/46] GRPO: env.train_dump_text_only leaves the per-token
- arrays out of the per-step rollout dump
+Subject: [PATCH] GRPO: env.train_dump_text_only leaves the per-token arrays
+ out of the per-step rollout dump
 
 The per-step train_data_step*.jsonl holds token ids, loss mask, advantages and log-probs of every sample, padded to the longest sample of the batch: about 6 GB per step for 8,192 samples at 16K tokens. With env.train_dump_text_only=true a sample keeps its text (prompt and answer), reward, length and sample mask. Default unchanged, apart from the order of the keys in a row.
 ---
@@ -10,10 +10,10 @@ The per-step train_data_step*.jsonl holds token ids, loss mask, advantages and l
  1 file changed, 27 insertions(+), 14 deletions(-)
 
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index f14dc7542..22e2eac8a 100644
+index 5913ec646..84c2c94f6 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -2563,6 +2563,17 @@ def _should_log_nemo_gym_responses(master_config: MasterConfig) -> bool:
+@@ -3092,6 +3092,17 @@ def _should_log_nemo_gym_responses(master_config: MasterConfig) -> bool:
      return should_log_nemo_gym_responses
  
  
@@ -31,7 +31,7 @@ index f14dc7542..22e2eac8a 100644
  def _write_latest_checkpoint_status(
      checkpointer: CheckpointManager, last_checkpoint_step: int
  ) -> None:
-@@ -4125,14 +4136,15 @@ def _grpo_train_impl(
+@@ -4773,14 +4784,15 @@ def _grpo_train_impl(
                      log_data["filtered_rewards"] = rewards.tolist()
                      log_data["rewards"] = repeated_batch["total_reward"].tolist()
                  log_data["input_lengths"] = input_lengths.tolist()
@@ -54,7 +54,7 @@ index f14dc7542..22e2eac8a 100644
  
                  logger.log_batched_dict_as_jsonl(
                      log_data, f"train_data_step{total_steps + 1}.jsonl"
-@@ -6181,14 +6193,15 @@ def async_grpo_train(
+@@ -6920,14 +6932,15 @@ def async_grpo_train(
                      log_data["filtered_rewards"] = rewards.tolist()
                      log_data["rewards"] = repeated_batch["total_reward"].tolist()
                  log_data["input_lengths"] = input_lengths.tolist()
@@ -78,5 +78,5 @@ index f14dc7542..22e2eac8a 100644
                      log_data, f"train_data_step{step + 1}.jsonl"
                  )
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

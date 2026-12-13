@@ -1,4 +1,4 @@
-From e6d801bcd619b00901b1793abec1d2bd5a710817 Mon Sep 17 00:00:00 2001
+From 8fc622239714cea6f992339c5b7de9d4d102af35 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Thu, 19 Nov 2026 06:57:06 +0900
 Subject: [PATCH] Node IP for services: the address Ray registered for this
@@ -16,10 +16,10 @@ as well; outside one, the name lookup as before.
  1 file changed, 16 insertions(+), 4 deletions(-)
 
 diff --git a/nemo_rl/distributed/virtual_cluster.py b/nemo_rl/distributed/virtual_cluster.py
-index b3f3d3c54..539d5414f 100644
+index 42173420f..26ba8e46b 100644
 --- a/nemo_rl/distributed/virtual_cluster.py
 +++ b/nemo_rl/distributed/virtual_cluster.py
-@@ -239,13 +239,25 @@ def _get_node_ip_and_free_port(
+@@ -260,13 +260,25 @@ def _get_node_ip_and_free_port(
  def _get_node_ip_local() -> str:
      """IP address of this node for services other nodes connect to (Gym servers, ports).
  
@@ -50,5 +50,5 @@ index b3f3d3c54..539d5414f 100644
              return socket.gethostbyname(socket.gethostname().split(".")[0] + suffix)
          except OSError:
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

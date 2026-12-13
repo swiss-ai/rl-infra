@@ -1,7 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 2a97a825365dbe6767a3229191373812eb89687d Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Thu, 5 Nov 2026 23:30:00 +0900
-Subject: [PATCH] Megatron worker: NRL_CUDA_MEMORY_FRACTION caps PyTorch's allocator
+Subject: [PATCH] Megatron worker: NRL_CUDA_MEMORY_FRACTION caps PyTorch's
+ allocator
 
 PyTorch keeps freed blocks cached, and in the 16k coding runs its cache grew to
 83-85 GB of the 95 GB while about 40 GB were in use. Allocations outside
@@ -15,12 +16,12 @@ to the others. Unset, nothing changes.
  1 file changed, 7 insertions(+)
 
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index 3dd3f14f3..d42c14f0c 100644
+index 6d3788a81..9ee1634bc 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -595,6 +595,13 @@ class MegatronPolicyWorkerImpl(
-         local_rank = int(gpu_ids[0])
-         os.environ["LOCAL_RANK"] = str(local_rank)
+@@ -908,6 +908,13 @@ class MegatronPolicyWorkerImpl(
+         # Batch-invariant / zero-KL kernels must be enabled before CUDA init.
+         enable_batch_invariant_mode(config)
          torch.cuda.set_device(local_rank)
 +        # NRL_CUDA_MEMORY_FRACTION caps PyTorch's caching allocator at that share of the GPU. Without a
 +        # cap its cache of freed blocks grows into every free byte, and allocations PyTorch does not
@@ -33,5 +34,5 @@ index 3dd3f14f3..d42c14f0c 100644
          # Apply patch from https://github.com/NVIDIA/TransformerEngine/pull/2286/files
          apply_transformer_engine_patch()
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

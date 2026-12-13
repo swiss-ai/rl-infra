@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e0e716f446e82490ad3c85d4d0a96caebf6641af Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 31 Oct 2026 05:00:00 +0900
 Subject: [PATCH] grpo: serve an LLM judge on its own nodes
@@ -13,11 +13,16 @@ Gym's own local_vllm_model does not fit this image: it needs a vLLM of its
 own and replaces vLLM's create_dp_placement_groups with a copy written for
 another version.
 ---
+ nemo_rl/algorithms/grpo.py         |  9 ++-
+ nemo_rl/environments/judge_pool.py | 88 ++++++++++++++++++++++++++++++
+ 2 files changed, 95 insertions(+), 2 deletions(-)
+ create mode 100644 nemo_rl/environments/judge_pool.py
+
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index 86efeca..dbb42bd 100644
+index b53797c81..5d1ecbccd 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -86,6 +86,7 @@ from nemo_rl.distributed.virtual_cluster import (
+@@ -99,6 +99,7 @@ from nemo_rl.distributed.virtual_cluster import (
      prepare_segment_topology,
  )
  from nemo_rl.environments.interfaces import EnvironmentInterface
@@ -25,8 +30,8 @@ index 86efeca..dbb42bd 100644
  from nemo_rl.environments.nemo_gym import (
      NemoGymShardSet,
      build_nemo_gym_actors,
-@@ -848,6 +849,8 @@ def setup(
-         as it is the K of a sharded one.
+@@ -1078,6 +1079,8 @@ def setup(
+         ``http_server_api_key``), or None when the server checks none.
          """
          t0 = time.perf_counter()
 +        # First: Gym's config needs the judges' URLs.
@@ -34,7 +39,7 @@ index 86efeca..dbb42bd 100644
          shard_set = build_nemo_gym_actors(
              env_configs,
              base_urls=base_urls,
-@@ -886,10 +889,12 @@ def setup(
+@@ -1118,10 +1121,12 @@ def setup(
      if total_nodes == 1:
          policy_nodes = total_nodes
      else:
@@ -51,7 +56,7 @@ index 86efeca..dbb42bd 100644
      # Reserve nodes for non-colocated OPD teachers so training doesn't claim them.
 diff --git a/nemo_rl/environments/judge_pool.py b/nemo_rl/environments/judge_pool.py
 new file mode 100644
-index 0000000..8d5671a
+index 000000000..8d5671ac8
 --- /dev/null
 +++ b/nemo_rl/environments/judge_pool.py
 @@ -0,0 +1,88 @@
@@ -144,5 +149,5 @@ index 0000000..8d5671a
 +        flush=True,
 +    )
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

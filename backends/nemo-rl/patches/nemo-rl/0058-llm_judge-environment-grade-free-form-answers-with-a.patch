@@ -1,15 +1,14 @@
-From a9e4420a1cb0c9b9c67b63b1a1c6b70fa6eec6a7 Mon Sep 17 00:00:00 2001
+From e4895bbf1588fe1133dd206fb0a627f459daba02 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 00:22:02 +0900
-Subject: [PATCH 53/61] llm_judge environment: grade free-form answers with a
- judge pool in a native run
+Subject: [PATCH] llm_judge environment: grade free-form answers with a judge
+ pool in a native run
 
 A native environment (env name llm_judge) that grades the claim frame, or its last \boxed{} content,
 against the reference with the judge model env.judge_pool serves. Modes: verdict (one token, reward
 P(Yes) or P(Yes) >= 0.5) and justify (NVIDIA Gym equivalence prompt, [[A=B]]/[[A!=B]]). The judge pool
 now also starts in native runs, after the trainer and inference clusters, and publishes its URLs in
 Ray internal KV so native environments find it by name (judge_pool_address).
-
 ---
  nemo_rl/algorithms/grpo.py                    |  11 +
  nemo_rl/distributed/actor_environments.py     |   1 +
@@ -20,10 +19,10 @@ Ray internal KV so native environments find it by name (judge_pool_address).
  create mode 100644 nemo_rl/environments/llm_judge_environment.py
 
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index 2a4eb75c5..376ce5c1f 100644
+index 793ad2cb4..eda9a2e42 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -1796,6 +1796,17 @@ def setup(
+@@ -2004,6 +2004,17 @@ def setup(
      # Record when worker initialization completes (for calculating other setup time)
      worker_init_complete_time = time.perf_counter() - setup_start_time
  
@@ -42,10 +41,10 @@ index 2a4eb75c5..376ce5c1f 100644
      policy.print_node_ip_and_gpu_id()
  
 diff --git a/nemo_rl/distributed/actor_environments.py b/nemo_rl/distributed/actor_environments.py
-index 4ad8750ab..ff758b6e2 100644
+index a2762fbbe..77040eed6 100644
 --- a/nemo_rl/distributed/actor_environments.py
 +++ b/nemo_rl/distributed/actor_environments.py
-@@ -71,6 +71,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
+@@ -86,6 +86,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
      ],
      "nemo_rl.environments.math_environment.MathEnvironment": None,
      "nemo_rl.environments.math_environment.MathMultiRewardEnvironment": None,
@@ -557,5 +556,5 @@ index 83830bb2b..53f6c74d1 100644
  
  
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

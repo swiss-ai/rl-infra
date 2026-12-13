@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e8ceaa95a313962d16e8f11727fad837d108547c Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Tue, 17 Nov 2026 21:18:22 +0900
-Subject: [PATCH 41/46] ray.sub: RAY_NODE_NAME_SUFFIX puts Ray on another
- network than the node name resolves to
+Subject: [PATCH] ray.sub: RAY_NODE_NAME_SUFFIX puts Ray on another network
+ than the node name resolves to
 
 On KISTI Hangang a node name resolves to the 1 Gbit management Ethernet, and Ray then moves every object over it: the shards of a training batch of 8192 sequences padded to 128K tokens reach the 16 trainer nodes over about 25 minutes. With RAY_NODE_NAME_SUFFIX=-hsn0 the head is started on its first 400 Gbit Slingshot address and the workers take the address of the interface that reaches it. Unset, nothing changes.
 ---
@@ -10,10 +10,10 @@ On KISTI Hangang a node name resolves to the 1 Gbit management Ethernet, and Ray
  1 file changed, 14 insertions(+), 9 deletions(-)
 
 diff --git a/ray.sub b/ray.sub
-index 0c11c6acf..fe1546e1e 100644
+index 504b31085..073d4bc23 100644
 --- a/ray.sub
 +++ b/ray.sub
-@@ -467,42 +467,47 @@ ip_addresses_array=()
+@@ -529,42 +529,47 @@ ip_addresses_array=()
  log_phase "resolving ${#nodes_array[@]} node hostname(s) to IPs"
  for node in $nodes; do
      # Try multiple methods to get IP address - ENHANCED VERSION v2.0
@@ -71,5 +71,5 @@ index 0c11c6acf..fe1546e1e 100644
      ip_addresses_array+=("$ip_address")
  done
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

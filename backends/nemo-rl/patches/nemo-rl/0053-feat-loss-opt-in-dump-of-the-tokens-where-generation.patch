@@ -1,8 +1,8 @@
-From cfc8a98e52cf0cf4f328f35d549e04c758f7effe Mon Sep 17 00:00:00 2001
+From bc975a03e22e90998ee9c2518bccddd5486bbd20 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Mon, 9 Nov 2026 12:23:52 +0000
-Subject: [PATCH 53/56] feat(loss): opt-in dump of the tokens where generation
- and trainer logprobs disagree
+Subject: [PATCH] feat(loss): opt-in dump of the tokens where generation and
+ trainer logprobs disagree
 
 token_mult_prob_error is a token mean of exp(|generation - prev|), so a
 handful of tokens with a gap of 10+ nats dominate it, and the metric does
@@ -370,33 +370,33 @@ index 000000000..2c1efa4af
 +        for record in records:
 +            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
 diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
-index 09732161f..95c1b429c 100755
+index dbb09ba69..235b5b89c 100755
 --- a/nemo_rl/algorithms/loss/loss_functions.py
 +++ b/nemo_rl/algorithms/loss/loss_functions.py
-@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, TypeVar
+@@ -27,6 +27,7 @@ from typing import (
  import torch
  from pydantic import BaseModel, Field
  
 +from nemo_rl.algorithms.loss import logprob_dump
- from nemo_rl.algorithms.loss.draft import (
-     DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
-     DraftLossStats,
-@@ -538,6 +539,15 @@ class ClippedPGLossFn(LossFunction):
-         # token_mult_prob_error
-         # See more details and other metrics in docs/guides/grpo.md#metrics
-         lp_error = torch.abs(finite_generation_logprobs - prev_logprobs)  # noqa: F841  (precommit ignore for now)
-+        if logprob_dump.enabled():
-+            logprob_dump.dump(
-+                input_ids=data.get("input_ids"),
-+                generation_logprobs=finite_generation_logprobs,
-+                prev_logprobs=prev_logprobs,
-+                curr_logprobs=curr_logprobs,
-+                mask=mask,
-+                advantages=advantages,
-+            )
-         # average over all tokens in the microbatch
-         mult_prob_error = masked_mean(
-             torch.exp(lp_error * mask),
+ from nemo_rl.algorithms.loss.clipped_pg import (
+     adaptive_ppo_clip_kept_mask,
+     clipped_pg_actor_objective,
+@@ -1199,6 +1200,15 @@ class ClippedPGLossFn(LossFunction):
+         metric_tensors = {"loss": loss.detach()}
+         with torch.no_grad():
+             lp_error = torch.abs(generation_logprobs - prev_logprobs)
++            if logprob_dump.enabled():
++                logprob_dump.dump(
++                    input_ids=data.get("input_ids"),
++                    generation_logprobs=generation_logprobs,
++                    prev_logprobs=prev_logprobs,
++                    curr_logprobs=curr_logprobs,
++                    mask=mask,
++                    advantages=advantages,
++                )
+             metric_tensors["token_mult_prob_error"] = masked_mean(
+                 torch.exp(lp_error * mask),
+                 mask,
 diff --git a/tests/unit/algorithms/test_logprob_dump.py b/tests/unit/algorithms/test_logprob_dump.py
 new file mode 100644
 index 000000000..7624e1ce8
@@ -688,5 +688,5 @@ index 000000000..7624e1ce8
 +    tokens = [r for r in _read(tmp_path) if r["kind"] == "tok"]
 +    assert [(t["pos"], t["token"], t["gap"]) for t in tokens] == [(10, 11, 12.0)]
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

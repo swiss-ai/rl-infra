@@ -1,4 +1,4 @@
-From 8dcc0c54d5afa6a2baf1b4969edbe42299cf735a Mon Sep 17 00:00:00 2001
+From df4ef2e1ee861b28224b5c921247b65c68005e37 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 2 Dec 2026 04:49:17 +0100
 Subject: [PATCH] Megatron: optimizer-state-holder debug log skips meta tensors
@@ -12,10 +12,10 @@ are candidates now; nothing changes when the master is in host memory.
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index 34b5d2480..6170a4994 100644
+index 4f925a34a..873a6c827 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -1569,7 +1569,11 @@ class MegatronPolicyWorkerImpl(
+@@ -2012,7 +2012,11 @@ class MegatronPolicyWorkerImpl(
          else:
              optimizer_state = self.optimizer._get_state()
          state_dicts = [state for _, state in optimizer_state.items()]
@@ -29,5 +29,5 @@ index 34b5d2480..6170a4994 100644
              return
          target = max(tensors, key=lambda v: v.numel())
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

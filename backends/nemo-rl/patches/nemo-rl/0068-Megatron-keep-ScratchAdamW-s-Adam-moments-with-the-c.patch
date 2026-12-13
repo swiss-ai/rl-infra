@@ -1,4 +1,4 @@
-From 6903c10c277ab987b43c7055cb5c552870a4cab5 Mon Sep 17 00:00:00 2001
+From 2c8654af384bed10330d2540f68cf9e1b92ec613 Mon Sep 17 00:00:00 2001
 From: Chengshang Liu <lchengshang@ethz.ch>
 Date: Wed, 25 Nov 2026 00:43:49 +0100
 Subject: [PATCH] Megatron: keep ScratchAdamW's Adam moments with the
@@ -22,10 +22,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  3 files changed, 48 insertions(+)
 
 diff --git a/nemo_rl/models/megatron/setup.py b/nemo_rl/models/megatron/setup.py
-index af3cff8dc..988e6cca4 100644
+index aa0dc94eb..4d7abd926 100644
 --- a/nemo_rl/models/megatron/setup.py
 +++ b/nemo_rl/models/megatron/setup.py
-@@ -240,6 +240,28 @@ def _force_sync_optimizer_fp32_from_model(optimizer, model):
+@@ -251,6 +251,28 @@ def _force_sync_optimizer_fp32_from_model(optimizer, model):
          )
  
  
@@ -54,9 +54,9 @@ index af3cff8dc..988e6cca4 100644
  def _force_sync_model_from_optimizer_fp32(optimizer):
      """Restore BF16 compute weights from loaded HybridDeviceOptimizer masters.
  
-@@ -2607,6 +2629,9 @@ def setup_model_and_optimizer(
+@@ -2896,6 +2918,9 @@ def setup_model_and_optimizer(
                  _force_sync_optimizer_fp32_from_model(optimizer, model)
-             elif resume_checkpoint_exists:
+             elif resume_checkpoint_exists and megatron_cfg.checkpoint.load_optim:
                  _force_sync_model_from_optimizer_fp32(optimizer)
 +    _sync_scratch_adam_after_load(
 +        optimizer, megatron_cfg.checkpoint.load if should_load_checkpoint else None
@@ -65,10 +65,10 @@ index af3cff8dc..988e6cca4 100644
  
      draft_model = get_attached_draft_model(model)
 diff --git a/nemo_rl/models/policy/__init__.py b/nemo_rl/models/policy/__init__.py
-index 7efd0a442..6e963a42f 100644
+index c162edf51..704645599 100644
 --- a/nemo_rl/models/policy/__init__.py
 +++ b/nemo_rl/models/policy/__init__.py
-@@ -325,6 +325,9 @@ class MegatronOptimizerConfig(TypedDict):
+@@ -339,6 +339,9 @@ class MegatronOptimizerConfig(TypedDict):
      optimizer_offload_fraction: float
      # overlap optimizer state transfers with CPU optimizer updates
      overlap_cpu_optimizer_d2h_h2d: NotRequired[bool]
@@ -79,10 +79,10 @@ index 7efd0a442..6e963a42f 100644
      exp_avg_dtype: NotRequired[str]
      exp_avg_sq_dtype: NotRequired[str]
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index d42c14f0c..34b5d2480 100644
+index 9ee1634bc..4f925a34a 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -4739,6 +4739,8 @@ class MegatronPolicyWorkerImpl(
+@@ -5351,6 +5351,8 @@ class MegatronPolicyWorkerImpl(
                      ckpt_cfg=self.mcore_state.cfg.checkpoint,
                      blocking=True,
                  )
@@ -91,7 +91,7 @@ index d42c14f0c..34b5d2480 100644
              if self.should_disable_forward_pre_hook:
                  self.enable_forward_pre_hook()
  
-@@ -4761,6 +4763,24 @@ class MegatronPolicyWorkerImpl(
+@@ -5373,6 +5375,24 @@ class MegatronPolicyWorkerImpl(
          finally:
              self.mcore_state.cfg.checkpoint.save = original_save_path
  
@@ -117,5 +117,5 @@ index d42c14f0c..34b5d2480 100644
          """Whether checkpoint finalization must also drop cached CUDA IPC handles."""
          ckpt_cfg = self.mcore_state.cfg.checkpoint
 -- 
-2.37.1 (Apple Git-137.1)
+2.39.3 (Apple Git-146)
 

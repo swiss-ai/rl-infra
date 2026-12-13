@@ -1,7 +1,7 @@
-From 07fb6f49093933d21fbddbda1264c1c88c0c21d3 Mon Sep 17 00:00:00 2001
+From ca969d09892f32b0000047d28ac883e15da0fb09 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 14 Oct 2026 23:41:01 +0200
-Subject: [PATCH 3/3] dtensor v2: reuse pinned host buffers for the offloaded
+Subject: [PATCH] dtensor v2: reuse pinned host buffers for the offloaded
  optimizer state
 
 With NRL_OFFLOAD_OPTIMIZER_OUTSIDE_STEP=1 the AdamW state (25 GiB per rank for
@@ -15,22 +15,22 @@ long the moves and the step took (rank 0, and any rank over 10 s).
 
 Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
 ---
- .../workers/dtensor_policy_worker_v2.py       | 57 +++++++++++++++++++
+ .../policy/workers/automodel_policy_worker.py | 57 +++++++++++++++++++
  1 file changed, 57 insertions(+)
 
-diff --git a/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py b/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
-index 70e3ad1e1..e19234e19 100644
---- a/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
-+++ b/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
+diff --git a/nemo_rl/models/policy/workers/automodel_policy_worker.py b/nemo_rl/models/policy/workers/automodel_policy_worker.py
+index 8a369d551..f997c3b9c 100644
+--- a/nemo_rl/models/policy/workers/automodel_policy_worker.py
++++ b/nemo_rl/models/policy/workers/automodel_policy_worker.py
 @@ -14,6 +14,7 @@
  
  import gc
  import os
 +import time
  import warnings
+ from collections.abc import Mapping
  from contextlib import AbstractContextManager, contextmanager, nullcontext
- from typing import Any, Generator, Iterable, Optional
-@@ -553,11 +554,27 @@ class DTensorPolicyWorkerV2Impl(
+@@ -868,11 +869,27 @@ class AutomodelPolicyWorkerImpl(
  
                      # Update parameters and the non-gradient MoE routing bias.
                      if self._optimizer_state_on_cpu_outside_step:
@@ -58,7 +58,7 @@ index 70e3ad1e1..e19234e19 100644
  
                  losses.append(torch.tensor(mb_losses).sum().item())
  
-@@ -1344,11 +1361,51 @@ class DTensorPolicyWorkerV2Impl(
+@@ -1683,11 +1700,51 @@ class AutomodelPolicyWorkerImpl(
          )
  
      def move_optimizer_to_device(self, device: str | torch.device) -> None:
@@ -111,5 +111,5 @@ index 70e3ad1e1..e19234e19 100644
          model = self.move_buffer_to_device(model, device)
          return model.to(device)
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

@@ -1,4 +1,4 @@
-From 20b457a008486a6944c0f185889bba2e96dbb035 Mon Sep 17 00:00:00 2001
+From e9d44eb1d588458e2644a6f4a7a5f898b1e4f759 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Tue, 3 Nov 2026 07:23:12 +0900
 Subject: [PATCH] Rubric judges: several judge models in one run
@@ -18,43 +18,43 @@ judges. The draw has a generator of its own, so the seeded global one stays as i
  7 files changed, 185 insertions(+), 24 deletions(-)
 
 diff --git a/nemo_rl/data/__init__.py b/nemo_rl/data/__init__.py
-index 113fa926c..b5221d4d0 100644
+index ea9e974bc..be58d5b37 100644
 --- a/nemo_rl/data/__init__.py
 +++ b/nemo_rl/data/__init__.py
-@@ -40,6 +40,8 @@ class ResponseDatasetConfig(TypedDict):
-     video_temporal_patch_size: NotRequired[int]
-     video_maintain_aspect_ratio: NotRequired[bool]
+@@ -52,6 +52,8 @@ class ResponseDatasetConfig(TypedDict):
      min_generation_tokens: NotRequired[int]
+     max_samples: NotRequired[int | None]
+     image_max_num_tiles: NotRequired[int]
 +    # NeMo Gym agents to draw from for each prompt, in place of the row's own agent.
 +    gym_agent_choices: NotRequired[list[str]]
  
  
  class PreferenceDatasetConfig(TypedDict):
 diff --git a/nemo_rl/data/datasets/raw_dataset.py b/nemo_rl/data/datasets/raw_dataset.py
-index a4d195a9f..150152aee 100644
+index 6d45596ff..18ab9fe98 100644
 --- a/nemo_rl/data/datasets/raw_dataset.py
 +++ b/nemo_rl/data/datasets/raw_dataset.py
-@@ -80,4 +80,5 @@ class RawDataset:
-                 "video_maintain_aspect_ratio"
-             ),
+@@ -82,4 +82,5 @@ class RawDataset:
+             pad_audio_to_hop_length=self.data_config.get("pad_audio_to_hop_length"),
              min_generation_tokens=self.data_config.get("min_generation_tokens"),
+             image_max_num_tiles=self.data_config.get("image_max_num_tiles"),
 +            gym_agent_choices=self.data_config.get("gym_agent_choices"),
          )
 diff --git a/nemo_rl/data/interfaces.py b/nemo_rl/data/interfaces.py
-index ed7a57163..56b9c9011 100644
+index d4e2a90d0..fcdb901f4 100644
 --- a/nemo_rl/data/interfaces.py
 +++ b/nemo_rl/data/interfaces.py
-@@ -95,6 +95,8 @@ class TaskDataSpec:
-     video_temporal_patch_size: Optional[int] = None
-     video_maintain_aspect_ratio: Optional[bool] = None
+@@ -101,6 +101,8 @@ class TaskDataSpec:
+     pad_audio_to_hop_length: Optional[bool] = None
      min_generation_tokens: Optional[int] = None
+     image_max_num_tiles: Optional[int] = None
 +    # NeMo Gym agents to draw from for each prompt, in place of the row's own agent.
 +    gym_agent_choices: Optional[list[str]] = None
  
      def __post_init__(self) -> None:
          def load_prompt_file(
 diff --git a/nemo_rl/data/processors.py b/nemo_rl/data/processors.py
-index 3573b72ec..52d143eb6 100644
+index 11b9c6370..1e1a053c7 100644
 --- a/nemo_rl/data/processors.py
 +++ b/nemo_rl/data/processors.py
 @@ -16,6 +16,7 @@
@@ -65,7 +65,7 @@ index 3573b72ec..52d143eb6 100644
  from copy import deepcopy
  from typing import Any, Dict, cast
  
-@@ -35,6 +36,9 @@ from nemo_rl.data.llm_message_utils import get_formatted_message_log
+@@ -39,6 +40,9 @@ from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
  
  TokenizerType = PreTrainedTokenizerBase
  
@@ -75,8 +75,8 @@ index 3573b72ec..52d143eb6 100644
  
  def helpsteer3_data_processor(
      datum_dict: dict[str, Any],
-@@ -992,6 +996,11 @@ def nemo_gym_data_processor(
-     the complete rollout has been collected.
+@@ -1000,6 +1004,11 @@ def nemo_gym_data_processor(
+     video; heterogeneous non-video rows retain the generic Gym representation.
      """
      extra_env_info = json.loads(datum_dict["extra_env_info"])
 +    if task_data_spec is not None and task_data_spec.gym_agent_choices:
@@ -84,9 +84,9 @@ index 3573b72ec..52d143eb6 100644
 +        extra_env_info["agent_ref"]["name"] = _GYM_AGENT_DRAW.choice(
 +            task_data_spec.gym_agent_choices
 +        )
-     if task_data_spec is not None and task_data_spec.video_sampling_style is not None:
-         if not (
-             hasattr(tokenizer, "apply_chat_template")
+     if (
+         task_data_spec is not None
+         and task_data_spec.video_sampling_style is not None
 diff --git a/nemo_rl/environments/judge_pool.py b/nemo_rl/environments/judge_pool.py
 index 47eae9648..55da4dc71 100644
 --- a/nemo_rl/environments/judge_pool.py
@@ -240,11 +240,11 @@ index 47eae9648..55da4dc71 100644
              daemon=True,
          ).start()
 diff --git a/tests/unit/data/test_data_processor.py b/tests/unit/data/test_data_processor.py
-index 865e70637..8f27319d0 100644
+index e5c3c38d9..f61108ce2 100644
 --- a/tests/unit/data/test_data_processor.py
 +++ b/tests/unit/data/test_data_processor.py
-@@ -93,6 +93,42 @@ def test_nemo_gym_data_processor_without_task_data_spec():
-     assert result["length"] == 0
+@@ -294,6 +294,42 @@ def test_nemo_gym_data_processor_forwards_per_row_image_tile_cap():
+     }
  
  
 +def test_nemo_gym_data_processor_draws_the_agent_on_each_read():
@@ -384,5 +384,5 @@ index 87ef6e292..7294ac782 100644
 +    }
 +    assert len(judge_pool._judge_pools) == 2
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

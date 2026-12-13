@@ -1,20 +1,24 @@
-# NeMo-RL source for the Apertus 2 stack. Same recipe as the Chonk example in
-# eth-cscs/alps-extended-images#64 (Andres Nowak): the swiss-ai fork at a fixed commit with
-# three PRs merged on top, which is the combination that runs with that image's vLLM 0.28
-# Apertus2 fork. Our Alps ray.sub patch (../patches/) goes on top of that.
-NEMO_RL_URL=https://github.com/swiss-ai/Nemo-RL.git
-NEMO_RL_COMMIT=f196ef0a1ccb54d6ce71cd63277fb6a0e01168db
+# NeMo-RL source for the Apertus 2 stack: upstream NeMo-RL 4ffad65bf (2026-11-13), the last commit before its vLLM 0.33
+# bump, for the Single-Controller path's reward shaping (NVIDIA-NeMo/RL #4882). No Apertus 2 vLLM fork exists for 0.33.
+# On top, in this order (setup.sh):
+# - ../patches/nemo-rl-prs/: the swiss-ai fork PRs, ported to this commit, one patch each and authored as on the PR
+#   (Andres Nowak), as the alps-extended-images image merges them: 0001 = #5 (Megatron checkpoint load without
+#   autograd), 0002 = #1 (KDA inference state, inference coordinator on the node IP, tokenizer guard only for DeepSeek;
+#   its max_requests change is upstream), 0003 = #8 (offloaded FP8 expert caches), 0004 = #9 (async GRPO reward and
+#   advantage histograms). #6 and #7 are in #1 (same changes). NVIDIA-NeMo/RL #2517 (vLLM DP path for EP), which the
+#   old pin merged with -Xtheirs, is upstream (1849f2256).
+# - ../patches/ray-sub/, then ../patches/nemo-rl/: our series, rebased onto this commit. Numbers and subjects are the
+#   old pin's; 0032, 0045 and 0050 are upstream (patches/README.md).
+# The old pin: the swiss-ai fork at f196ef0a1ccb54d6ce71cd63277fb6a0e01168db with swiss-ai/Nemo-RL #5, #1, #8 and
+# NVIDIA-NeMo/RL #2517 (05db6ab36) merged.
+NEMO_RL_URL=https://github.com/NVIDIA-NeMo/RL.git
+NEMO_RL_COMMIT=4ffad65bfcf81f950faaa717f2c23d0f88d397d6
 NEMO_RL_BRANCH=apertus2
-# "<repo> <pr> [<commit>]" lines, merged in this order. #2517 (vLLM DP path for EP) is merged with
-# -Xtheirs and the fork's tests/unit/test_recipes_and_test_suites.py kept, as in the example.
-# A line with a commit merges that commit instead of the PR head, and setup.sh also merges it
-# into an existing clone that lacks it. #8 is the Megatron trainer's FP8 expert-cache fix.
-# #2517 is pinned at 05db6ab36 (2026-05-29): its later head (1c42be6aa, 2026-10-23) makes #8
-# conflict in nemo_rl/models/policy/workers/megatron_policy_worker.py.
-NEMO_RL_PRS="swiss-ai/Nemo-RL 5 fe7e3fe71c80c1630487c09a7d49a27e27a3b71e
-swiss-ai/Nemo-RL 1 40a766b21dcfc65c9548fd0cc1ff02869c585869
-NVIDIA-NeMo/RL 2517 05db6ab36b7a0c528c178cbeb44903dbe82fda5d
-swiss-ai/Nemo-RL 8 19843e5a523254ebf3bed49a47a1e852dca29a70"
+# "<repo> <pr> [<commit>]" lines, merged in this order before the patches; none at this pin (see above).
+NEMO_RL_PRS=""
+# The pins below are the old NeMo-RL pin's and are not yet updated for this commit, which names Automodel b916107a5,
+# Megatron-Bridge 7e9dcd609 and Gym 5911d628c (its 3rdparty submodules), vLLM 0.29.0, torch 2.13.0,
+# transformers 5.12.1, ray >= 2.58 and TransferQueue 05d4cc337.
 # The DTensor (HF) trainer imports nemo_automodel; the image does not ship it, so the clone's
 # submodule (this commit, the fork's pin) goes on PYTHONPATH instead.
 AUTOMODEL_COMMIT=72daceffa54d77783e1f73a5ac165eb39b6b5ea1
@@ -28,6 +32,8 @@ MEGATRON_REF=pull/88/head
 BRIDGE_URL=https://github.com/swiss-ai/Megatron-Bridge.git
 BRIDGE_COMMIT=6ccdb3c369491374f1fef4320886e8bb1394bb3e
 BRIDGE_REF=pull/5/head
+# The image for this pin will carry vLLM swiss-ai/vllm apertus2/main (04e15628e, v0.31.0 + Apertus 2, with #24 below);
+# until it does, the two overlays below stay as they are.
 # The image's vLLM (swiss-ai/vllm d4d41485) predates swiss-ai/vllm#24: DP dummy steps during an
 # in-flight weight update wrote KDA state into live requests' KV blocks, which gave NaN logprobs.
 # The runner at the merge commit is the image's one plus that fix; the EDF mounts it over it.

@@ -1,12 +1,11 @@
-From 7ade6e181bdb9aab3d2644691bd116efa2dd8c64 Mon Sep 17 00:00:00 2001
+From 17692c4a3803da917cdf5b3915f035de24125c10 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 00:57:52 +0900
-Subject: [PATCH 54/61] llm_judge: grade the reply's last \boxed{} when the
- claim frame is empty (fallback_frame)
+Subject: [PATCH] llm_judge: grade the reply's last \boxed{} when the claim
+ frame is empty (fallback_frame)
 
 SFT v0.2 answers most open questions that ask for \boxed{} in the reply, with no claim frame (77% of
 answers of job 1275487); grading only the claim would score those 0.
-
 ---
  nemo_rl/environments/llm_judge_environment.py | 43 ++++++++++++++-----
  1 file changed, 33 insertions(+), 10 deletions(-)
@@ -89,5 +88,5 @@ index 5723314bc..da86bd784 100644
          ]
          results = await asyncio.gather(
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 548a625c8e7619c49b08298da1d747bc19a293ea Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 28 Oct 2026 22:00:00 +0900
 Subject: [PATCH] ray.sub: PYXIS_EXTRA_ARGS for extra pyxis container flags
@@ -8,15 +8,15 @@ the EDF-described stacks under pyxis (KISTI HANGANG has no container engine)
 also needs --container-writable and --container-env=<vars> so the exported
 environment replaces the image's own values; PYXIS_EXTRA_ARGS carries them
 instead of being smuggled through CONTAINER's word splitting.
-
 ---
  ray.sub | 4 ++++
  1 file changed, 4 insertions(+)
 
 diff --git a/ray.sub b/ray.sub
+index 5a6b813d6..504b31085 100644
 --- a/ray.sub
 +++ b/ray.sub
-@@ -232,6 +232,10 @@ else
+@@ -331,6 +331,10 @@ else
    COMMON_SRUN_ARGS+=" --container-mounts=$MOUNTS"
    COMMON_SRUN_ARGS+=" --container-image=$CONTAINER"
    COMMON_SRUN_ARGS+=" --container-workdir=$SLURM_SUBMIT_DIR"
@@ -27,6 +27,6 @@ diff --git a/ray.sub b/ray.sub
    HEAD_CONTAINER_ARGS="--container-name=ray-head"
    WORKER_CONTAINER_ARGS="--container-name=ray-worker"
  fi
---
-2.43.0
+-- 
+2.39.3 (Apple Git-146)
 

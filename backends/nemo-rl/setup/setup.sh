@@ -1,7 +1,7 @@
 #!/bin/bash
 # One-time setup of the Apertus 2 NeMo-RL stack on the login node (safe to re-run):
-#   1. clone the NeMo-RL fork at the pin, merge the pinned PRs, apply our patches (Alps ray.sub,
-#      refit fixes) and check out the Automodel submodule the DTensor (HF) trainer imports (+ our loader patch)
+#   1. clone NeMo-RL at the pin, merge the pinned PRs, apply the fork PRs ported to it and our patches
+#      (Alps ray.sub, refit fixes) and check out the Automodel submodule the DTensor (HF) trainer imports (+ our loader patch)
 #      and the Megatron-LM-MoE / Megatron-Bridge sources the Megatron trainer imports, and
 #      fetch the vLLM runner with the NaN fix the image predates (see the pin)
 #   2. on EDF sites (Alps), render the EDF into ~/.edf/<EDF_NAME>.toml (the old one is backed up
@@ -21,12 +21,17 @@ source "${BACKEND_DIR}/config/container.sh"
 GIT=(git -c user.name="$(git -C "${ROOT}" config user.name || echo rl-infra)" -c user.email="$(git -C "${ROOT}" config user.email || echo rl-infra@localhost)" -c commit.gpgsign=false)
 
 # 1. NeMo-RL source
+# Applied in this order: fork PRs ported to the pin, Alps ray.sub, our series (patches/README.md).
+shopt -s nullglob
+NEMO_RL_PATCHES=("${BACKEND_DIR}"/patches/nemo-rl-prs/*.patch "${BACKEND_DIR}"/patches/ray-sub/*.patch "${BACKEND_DIR}"/patches/nemo-rl/*.patch)
+shopt -u nullglob
 # A worktree has a .git file, a clone a .git directory: either is an existing checkout.
 if [[ ! -e "${NEMO_RL_DIR}/.git" ]]; then
     echo "== cloning NeMo-RL into ${NEMO_RL_DIR}"
     git clone --filter=blob:none "${NEMO_RL_URL}" "${NEMO_RL_DIR}"
     git -C "${NEMO_RL_DIR}" switch -c "${NEMO_RL_BRANCH}" "${NEMO_RL_COMMIT}"
     while read -r repo pr sha; do
+        [[ -n "${repo}" ]] || continue
         git -C "${NEMO_RL_DIR}" fetch "https://github.com/${repo}.git" "pull/${pr}/head"
         if [[ "${repo}" == NVIDIA-NeMo/RL && "${pr}" == 2517 ]]; then
             "${GIT[@]}" -C "${NEMO_RL_DIR}" merge --no-commit --no-ff -Xtheirs "${sha:-FETCH_HEAD}" || true
@@ -37,13 +42,18 @@ if [[ ! -e "${NEMO_RL_DIR}/.git" ]]; then
             "${GIT[@]}" -C "${NEMO_RL_DIR}" merge --no-edit -m "Merge ${repo} PR #${pr}" "${sha:-FETCH_HEAD}"
         fi
     done <<< "${NEMO_RL_PRS}"
-    "${GIT[@]}" -C "${NEMO_RL_DIR}" am -3 "${BACKEND_DIR}"/patches/ray-sub/*.patch "${BACKEND_DIR}"/patches/nemo-rl/*.patch
+    "${GIT[@]}" -C "${NEMO_RL_DIR}" am -3 "${NEMO_RL_PATCHES[@]}"
     git -C "${NEMO_RL_DIR}" remote set-url --push origin no_push
 else
     echo "== NeMo-RL clone exists: ${NEMO_RL_DIR} ($(git -C "${NEMO_RL_DIR}" branch --show-current) @ $(git -C "${NEMO_RL_DIR}" rev-parse --short HEAD))"
+    # A clone of an earlier pin cannot be brought forward patch by patch.
+    git -C "${NEMO_RL_DIR}" merge-base --is-ancestor "${NEMO_RL_COMMIT}" HEAD 2>/dev/null || {
+        echo "ERROR: ${NEMO_RL_DIR} is not based on the pinned commit ${NEMO_RL_COMMIT:0:9}; move it aside for a fresh clone" >&2
+        exit 1
+    }
     # Pinned PRs added to the pin after the clone was made.
     while read -r repo pr sha; do
-        [[ -n "${sha}" ]] || continue
+        [[ -n "${repo}" && -n "${sha}" ]] || continue
         git -C "${NEMO_RL_DIR}" merge-base --is-ancestor "${sha}" HEAD 2>/dev/null && continue
         echo "== merging ${repo} PR #${pr} (${sha:0:9})"
         git -C "${NEMO_RL_DIR}" fetch "https://github.com/${repo}.git" "pull/${pr}/head"
@@ -51,7 +61,7 @@ else
     done <<< "${NEMO_RL_PRS}"
     # Patches added after the clone was made, matched by subject.
     applied="$(git -C "${NEMO_RL_DIR}" log --format=%s)"
-    for p in "${BACKEND_DIR}"/patches/ray-sub/*.patch "${BACKEND_DIR}"/patches/nemo-rl/*.patch; do
+    for p in "${NEMO_RL_PATCHES[@]}"; do
         subject="$(git mailinfo /dev/null /dev/null < "${p}" | sed -n 's/^Subject: //p')"
         grep -qxF -- "${subject}" <<< "${applied}" && continue
         echo "== NeMo-RL: applying $(basename "${p}")"

@@ -1,13 +1,12 @@
-From 8be40ab9c4522dbe8511415e76e09faccf996cea Mon Sep 17 00:00:00 2001
+From 7cce32d16b1d618ecdfa38e92a6aeed008974c42 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 01:49:19 +0900
-Subject: [PATCH 55/61] llm_judge: min_verdict_mass, and no retry of a
- well-formed call without a verdict
+Subject: [PATCH] llm_judge: min_verdict_mass, and no retry of a well-formed
+ call without a verdict
 
 Gemma starts to explain on 5% of verdict calls (first token To/The) but keeps Yes/No among its top
 tokens; min_verdict_mass 0 reads the verdict from them. Retrying a call without a verdict gives the
 same distribution or greedy text, so it now fails at once; retries remain for HTTP errors.
-
 ---
  nemo_rl/environments/llm_judge_environment.py | 26 ++++++++++++++-----
  1 file changed, 20 insertions(+), 6 deletions(-)
@@ -78,5 +77,5 @@ index da86bd784..afdde29a7 100644
                          if attempt == self.cfg["retries"]:
                              print(f"[llm_judge] call failed: {type(e).__name__}: {e}", flush=True)
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

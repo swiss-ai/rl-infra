@@ -1,4 +1,4 @@
-From 05846676f0f832903ace70648941f7bdfeef36f0 Mon Sep 17 00:00:00 2001
+From 17d3b07cc5c5d1eac659f4f12c962978faa84edb Mon Sep 17 00:00:00 2001
 From: Elia Palme <elia.palme@gmail.com>
 Date: Thu, 10 Dec 2026 16:22:14 +0100
 Subject: [PATCH] Single controller: parse the Apertus 2 format in native
@@ -26,7 +26,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 73 insertions(+), 1 deletion(-)
 
 diff --git a/nemo_rl/experience/rollout_manager.py b/nemo_rl/experience/rollout_manager.py
-index ad149d689..581f5f0d9 100644
+index 8f0168f20..16dde6fe7 100644
 --- a/nemo_rl/experience/rollout_manager.py
 +++ b/nemo_rl/experience/rollout_manager.py
 @@ -37,6 +37,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
@@ -37,7 +37,7 @@ index ad149d689..581f5f0d9 100644
  from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
  from nemo_rl.data.llm_message_utils import batched_message_log_to_flat_message
  from nemo_rl.data.multimodal_utils import VLLM_CONTENT_KEY, VLLM_PROMPT_KEYS
-@@ -807,15 +808,28 @@ class AsyncRolloutImpl:
+@@ -923,15 +924,28 @@ class AsyncRolloutImpl:
          output_ids = output["output_ids"]
          generated_ids = output_ids[0, input_len:total_len]
  
@@ -68,10 +68,10 @@ index ad149d689..581f5f0d9 100644
              routed_experts = output["routed_experts"][0]
              prefix_length = _attach_routed_experts_to_message_log_prefix(
 diff --git a/tests/unit/experience/test_rollout_manager.py b/tests/unit/experience/test_rollout_manager.py
-index 7d57a7cfb..77b96680b 100644
+index 52aaac30c..2ea73f2e3 100644
 --- a/tests/unit/experience/test_rollout_manager.py
 +++ b/tests/unit/experience/test_rollout_manager.py
-@@ -178,6 +178,64 @@ def test_generate_response_forwards_all_vllm_media_to_generation() -> None:
+@@ -186,6 +186,64 @@ def test_generate_response_forwards_all_vllm_media_to_generation() -> None:
      assert assistant_message["token_ids"].tolist() == [42]
  
  

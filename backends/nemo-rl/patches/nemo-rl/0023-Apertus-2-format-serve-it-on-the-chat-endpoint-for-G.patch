@@ -1,4 +1,4 @@
-From c25df7d4be35e05c2e9356d76c50598e698d58df Mon Sep 17 00:00:00 2001
+From c2279c03d1d531c0da7363f9893c79c2e76f1bde Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sun, 1 Nov 2026 07:37:00 +0900
 Subject: [PATCH] Apertus 2 format: serve it on the chat endpoint for Gym
@@ -20,18 +20,18 @@ so that Gym treats it as a reply cut off by the token limit.
  8 files changed, 188 insertions(+), 5 deletions(-)
 
 diff --git a/examples/configs/grpo_math_1B.yaml b/examples/configs/grpo_math_1B.yaml
-index e4aa7fc98..ebfe72f93 100644
+index 566fcc051..887ae1521 100644
 --- a/examples/configs/grpo_math_1B.yaml
 +++ b/examples/configs/grpo_math_1B.yaml
-@@ -420,6 +420,8 @@ policy:
+@@ -498,6 +498,8 @@ policy:
      stop_token_ids: null
      # null, or "apertus2": block the format's forbidden token IDs and split outputs into frames (needs env.math.reward_frame)
      output_format: null
 +    # With output_format apertus2 on the HTTP server: file with the system frame's JSON object
 +    system_prompt_file: null
      stop_strings: null
-     # null = topology default (IPC colocated, NCCL non-colocated). For
-     # non-colocated Megatron generation it selects the packed collective; use
+     # Prefill/decode disaggregation: split each rollout replica into context
+     # (prefill) and generation (decode) engines, fronted by servers that expose
 diff --git a/nemo_rl/data/apertus2_format.py b/nemo_rl/data/apertus2_format.py
 index 73a2ed660..8b3bad357 100644
 --- a/nemo_rl/data/apertus2_format.py
@@ -110,11 +110,11 @@ index 73a2ed660..8b3bad357 100644
          reply="".join(replies) if replies else None,
          has_call=any(isinstance(item, Call) for item in items),
 diff --git a/nemo_rl/models/generation/interfaces.py b/nemo_rl/models/generation/interfaces.py
-index 000b15d42..a9c478518 100644
+index eee45adf2..45a9fc9aa 100644
 --- a/nemo_rl/models/generation/interfaces.py
 +++ b/nemo_rl/models/generation/interfaces.py
-@@ -234,6 +234,9 @@ class GenerationConfig(TypedDict):
-     bad_words: NotRequired[list[str] | None]
+@@ -277,6 +277,9 @@ class GenerationConfig(TypedDict):
+     ignore_eos: NotRequired[bool]
      # "apertus2" blocks the format's forbidden token IDs and splits outputs into frames.
      output_format: NotRequired[str | None]
 +    # Apertus 2 on the chat endpoint: file with the system frame's JSON object. Gym
@@ -124,10 +124,10 @@ index 000b15d42..a9c478518 100644
      port_range_low: NotRequired[int]
      port_range_high: NotRequired[int]
 diff --git a/nemo_rl/models/generation/vllm/utils.py b/nemo_rl/models/generation/vllm/utils.py
-index 019efad8f..25761276a 100644
+index 733c8a31f..618ba7460 100644
 --- a/nemo_rl/models/generation/vllm/utils.py
 +++ b/nemo_rl/models/generation/vllm/utils.py
-@@ -17,6 +17,7 @@ from typing import Any, Optional
+@@ -19,6 +19,7 @@ from typing import Any, Optional, cast
  
  import torch
  
@@ -135,7 +135,7 @@ index 019efad8f..25761276a 100644
  from nemo_rl.data.multimodal_utils import (
      VLLM_CONTENT_KEY,
      VLLM_MULTI_MODAL_DATA_KEY,
-@@ -408,6 +409,39 @@ def attach_routed_experts_to_chat_response_choices(
+@@ -772,6 +773,39 @@ def attach_routed_experts_to_chat_response_choices(
      return response
  
  
@@ -176,10 +176,10 @@ index 019efad8f..25761276a 100644
      response: Any,
      final_request_output: Any,
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker.py b/nemo_rl/models/generation/vllm/vllm_worker.py
-index b5553717c..52e0a0f0d 100644
+index 987b9dd7f..200ccb2c1 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker.py
-@@ -460,11 +460,14 @@ class BaseVllmGenerationWorker:
+@@ -525,11 +525,14 @@ class BaseVllmGenerationWorker:
          """Lightweight config setup. No model loading, no heavy imports."""
          self.cfg = config
          self.model_name = self.cfg["model_name"]
@@ -198,26 +198,26 @@ index b5553717c..52e0a0f0d 100644
          self.routed_experts_dtype = ROUTED_EXPERTS_FALLBACK_DTYPE
          self.tensor_parallel_size = self.cfg["vllm_cfg"]["tensor_parallel_size"]
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-index 28f32c452..04d36443a 100644
+index 2b9d8e314..1c650eee7 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-@@ -28,6 +28,7 @@ import torch
- import uvicorn
- from fastapi import FastAPI
+@@ -40,6 +40,7 @@ from packaging.version import Version
+ from fastapi import FastAPI, Request, Response
+ from fastapi.responses import JSONResponse
  
 +from nemo_rl.data.apertus2_format import encode_chat_prompt
- from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
- from nemo_rl.distributed.batched_data_dict import BatchedDataDict
- from nemo_rl.distributed.virtual_cluster import (
-@@ -50,6 +51,7 @@ from nemo_rl.models.generation.vllm.collective_rpc import (
+ from nemo_rl.data.captured_media import (
+     CapturedMedia,
+     CapturedMediaItem,
+@@ -103,6 +104,7 @@ from nemo_rl.models.generation.vllm.request_pipeline import (
+     rollout_result,
  )
- from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
  from nemo_rl.models.generation.vllm.utils import (
 +    apply_apertus2_output_to_chat_response_choices,
      attach_routed_experts_to_chat_response_choices,
      attach_token_information_to_chat_response_choices,
-     format_prompt_for_vllm_generation,
-@@ -915,6 +917,19 @@ class VllmAsyncGenerationWorkerImpl(
+     attach_sampler_topk_logprobs_to_chat_response_choices,
+@@ -1623,6 +1625,19 @@ class VllmAsyncGenerationWorkerImpl(
                          )
                      raise
  
@@ -237,9 +237,9 @@ index 28f32c452..04d36443a 100644
                  # Token capture: build the admission once, before branching,
                  # and resolve its prefix from it (staging_chain -> cached TQ
                  # read, inline ids, or nothing for a text root). The
-@@ -1087,6 +1102,11 @@ class VllmAsyncGenerationWorkerImpl(
-                         final_res,
-                     )
+@@ -2058,6 +2073,11 @@ class VllmAsyncGenerationWorkerImpl(
+                             top_k=worker_self._capture_top_logprobs,
+                         )
  
 +                if worker_self.is_apertus2:
 +                    response = apply_apertus2_output_to_chat_response_choices(
@@ -249,10 +249,10 @@ index 28f32c452..04d36443a 100644
                  if worker_self._return_routed_experts_enabled():
                      response = attach_routed_experts_to_chat_response_choices(
                          response,
-@@ -1221,6 +1241,8 @@ class VllmAsyncGenerationWorkerImpl(
-                 f"params (val_temperature={generation_config['val_temperature']}, "
-                 f"val_top_p={generation_config['val_top_p']})"
-             )
+@@ -2213,6 +2233,8 @@ class VllmAsyncGenerationWorkerImpl(
+             request.top_k = top_k
+             request.min_p = 0.0
+             request.repetition_penalty = 1.0
 +            if worker_self.is_apertus2:
 +                request.allowed_token_ids = worker_self.allowed_token_ids
  
@@ -400,17 +400,17 @@ index 1f951e8e3..617cb5a9d 100644
 +    assert response.choices[0].message.content == ""
 +    assert response.choices[0].finish_reason == "length"
 diff --git a/tests/unit/reference_configs/grpo_math_1B.yaml b/tests/unit/reference_configs/grpo_math_1B.yaml
-index c597aa506..426372f0b 100644
+index f01699a20..bf3248175 100644
 --- a/tests/unit/reference_configs/grpo_math_1B.yaml
 +++ b/tests/unit/reference_configs/grpo_math_1B.yaml
-@@ -394,6 +394,7 @@ policy:
+@@ -448,6 +448,7 @@ policy:
      val_top_k: ${.top_k}
      stop_token_ids: null
      output_format: null
 +    system_prompt_file: null
      stop_strings: null
-     # null = topology default (IPC colocated, NCCL non-colocated). For
-     # non-colocated Megatron generation it selects the packed collective; use
+     disaggregation:
+       enabled: false
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

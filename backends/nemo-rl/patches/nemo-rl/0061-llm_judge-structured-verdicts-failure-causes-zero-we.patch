@@ -1,8 +1,8 @@
-From b2743744fd2d3abc43d86cb6dcc28e0941cbef10 Mon Sep 17 00:00:00 2001
+From 863365d9a2c464123ab251cae92e70b3c74f6200 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 07:21:03 +0900
-Subject: [PATCH 56/61] llm_judge: structured verdicts, failure causes, zero
- weight for failed judge calls
+Subject: [PATCH] llm_judge: structured verdicts, failure causes, zero weight
+ for failed judge calls
 
 structured: vLLM structured outputs, choice [Yes, No] for verdict (P(Yes) still read from the first
 token's logprobs) and a JSON object {reasoning, verdict} with a length cap for justify. Judge calls are
@@ -10,55 +10,44 @@ counted by outcome (ok, no_verdict, http, timeout, other) apart from answers wit
 with the first answers logged. mask_failures: a failed call marks its sample mask_sample in the
 environment metadata; native rollouts now always carry mask_sample, GRPO's mask_sample filter drops
 those samples from the loss, and the advantage estimator leaves them out of their group's baseline.
-
 ---
- nemo_rl/algorithms/grpo.py                    |  16 +++
+ nemo_rl/algorithms/grpo.py                    |  14 ++
  nemo_rl/environments/llm_judge_environment.py | 128 ++++++++++++++++--
  nemo_rl/experience/rollouts.py                |  11 ++
- 3 files changed, 145 insertions(+), 10 deletions(-)
+ 3 files changed, 143 insertions(+), 10 deletions(-)
 
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index 376ce5c1f..af49bc02e 100644
+index eda9a2e42..0c03b382e 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -3822,10 +3822,18 @@ def _grpo_train_impl(
-                     sample_mask = train_data["sample_mask"]
-                     mask = token_mask * sample_mask.unsqueeze(-1)
+@@ -4469,6 +4469,13 @@ def _grpo_train_impl(
+                         sample_mask, master_config.grpo, dataset_loss_multiplier
+                     )
  
 +                    # Samples an environment could not grade (mask_sample) stay out of
-+                    # their siblings' baseline, as they are out of the loss.
-+                    valid_mask = None
++                    # their siblings' baseline, as they are out of the loss, whatever
++                    # grpo.masked_reward_policy lets vote.
 +                    if "mask_sample" in repeated_batch:
-+                        valid_mask = (
++                        advantage_valid_mask = advantage_valid_mask * (
 +                            ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
-+                        ).float()
++                        ).to(advantage_valid_mask)
                      train_data["advantages"] = adv_estimator.compute_advantage(
                          prompt_ids=prompt_ids_for_adv,
                          rewards=rewards,
-                         mask=mask,
-+                        valid_mask=valid_mask,
-                         repeated_batch=repeated_batch,
-                         logprobs_policy=train_data["prev_logprobs"],
-                         logprobs_reference=train_data.get("reference_policy_logprobs"),
-@@ -5722,10 +5730,18 @@ def async_grpo_train(
-                     sample_mask = train_data["sample_mask"]
-                     mask = token_mask * sample_mask.unsqueeze(-1)
+@@ -6447,6 +6454,13 @@ def async_grpo_train(
+                         sample_mask, master_config.grpo, dataset_loss_multiplier
+                     )
  
 +                    # Samples an environment could not grade (mask_sample) stay out of
-+                    # their siblings' baseline, as they are out of the loss.
-+                    valid_mask = None
++                    # their siblings' baseline, as they are out of the loss, whatever
++                    # grpo.masked_reward_policy lets vote.
 +                    if "mask_sample" in repeated_batch:
-+                        valid_mask = (
++                        advantage_valid_mask = advantage_valid_mask * (
 +                            ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
-+                        ).float()
++                        ).to(advantage_valid_mask)
                      train_data["advantages"] = adv_estimator.compute_advantage(
                          prompt_ids=prompt_ids_for_adv,
                          rewards=rewards,
-                         mask=mask,
-+                        valid_mask=valid_mask,
-                         repeated_batch=repeated_batch,
-                         logprobs_policy=train_data["prev_logprobs"],
-                         logprobs_reference=train_data.get("reference_policy_logprobs"),
 diff --git a/nemo_rl/environments/llm_judge_environment.py b/nemo_rl/environments/llm_judge_environment.py
 index afdde29a7..0ca9f03fd 100644
 --- a/nemo_rl/environments/llm_judge_environment.py
@@ -287,10 +276,10 @@ index afdde29a7..0ca9f03fd 100644
          return batch, metrics
  
 diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
-index 96b18db49..2a4f210bf 100644
+index 5e87a1804..c9e90feaa 100644
 --- a/nemo_rl/experience/rollouts.py
 +++ b/nemo_rl/experience/rollouts.py
-@@ -1406,6 +1406,7 @@ async def run_sample_multi_turn_rollout(
+@@ -1475,6 +1475,7 @@ async def run_sample_multi_turn_rollout(
      env_token_count = 0
      terminated = False
      truncated = False
@@ -298,7 +287,7 @@ index 96b18db49..2a4f210bf 100644
      max_turns_reached = False
      frame_metrics: dict[str, float] | None = None  # set by format-aware environments
  
-@@ -1503,6 +1504,9 @@ async def run_sample_multi_turn_rollout(
+@@ -1572,6 +1573,9 @@ async def run_sample_multi_turn_rollout(
              total_reward += float(env_output.rewards[0].item())
          if env_output.metadata[0] is not None:
              frame_metrics = env_output.metadata[0].get("frame_metrics")
@@ -308,7 +297,7 @@ index 96b18db49..2a4f210bf 100644
          # Check termination
          terminated = env_output.terminateds[0].item()
          env_obs_content = env_output.observations[0]["content"]
-@@ -1556,6 +1560,7 @@ async def run_sample_multi_turn_rollout(
+@@ -1625,6 +1629,7 @@ async def run_sample_multi_turn_rollout(
          "total_reward": torch.tensor(total_reward),
          "stop_strings": current_stop_strings,
          "idx": sample_idx,
@@ -316,7 +305,7 @@ index 96b18db49..2a4f210bf 100644
      }
      if multi_reward_seen:
          for name, acc in reward_acc_dict.items():
-@@ -1758,6 +1763,12 @@ async def _run_multi_turn_rollout_async(
+@@ -1827,6 +1832,12 @@ async def _run_multi_turn_rollout_async(
              ),
          }
      )
@@ -330,5 +319,5 @@ index 96b18db49..2a4f210bf 100644
      if any(metrics.get("frame_metrics") for metrics in all_sample_metrics):
          final_batch["frame_metrics"] = [
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

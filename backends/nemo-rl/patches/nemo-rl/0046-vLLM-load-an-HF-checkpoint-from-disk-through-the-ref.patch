@@ -1,8 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ac26c7d6f0fb4a7c560b2bb74ec3bdc8235682df Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Thu, 12 Nov 2026 02:58:52 +0900
-Subject: [PATCH 46/46] vLLM: load an HF checkpoint from disk through the refit
- path
+Subject: [PATCH] vLLM: load an HF checkpoint from disk through the refit path
 
 update_weights_from_hf_checkpoint feeds the checkpoint shards to the same loaders, FP8 quantization and finalization as a refit from the trainer. A standalone engine with precision fp8 needs it: vLLM own loader (load_format auto) skips the quantization and the model then emits token 0 only.
 ---
@@ -11,10 +10,10 @@ update_weights_from_hf_checkpoint feeds the checkpoint shards to the same loader
  2 files changed, 39 insertions(+)
 
 diff --git a/nemo_rl/models/generation/vllm/vllm_backend.py b/nemo_rl/models/generation/vllm/vllm_backend.py
-index c37bafbae..d42f71129 100644
+index f163d75f2..3440d4ac1 100644
 --- a/nemo_rl/models/generation/vllm/vllm_backend.py
 +++ b/nemo_rl/models/generation/vllm/vllm_backend.py
-@@ -1565,6 +1565,34 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
+@@ -2420,6 +2420,34 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
          torch.cuda.empty_cache()
          return True
  
@@ -50,10 +49,10 @@ index c37bafbae..d42f71129 100644
          self, *payloads: bytes | str
      ) -> dict[str, Any]:
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-index 73e063da8..dae3b2c97 100644
+index 35497c9c6..151df9459 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-@@ -2016,6 +2016,17 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -2944,6 +2944,17 @@ class VllmAsyncGenerationWorkerImpl(
              traceback.print_exc()
              return False
  
@@ -72,5 +71,5 @@ index 73e063da8..dae3b2c97 100644
          self,
          rank_prefix: int,
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

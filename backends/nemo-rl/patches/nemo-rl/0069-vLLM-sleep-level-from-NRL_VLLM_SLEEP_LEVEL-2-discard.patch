@@ -1,4 +1,4 @@
-From 9b28c7d5f506c7f35d5b7237f7d99ee2c97ad82a Mon Sep 17 00:00:00 2001
+From 5e2bbfdab47eaff1234f4a266174d7bc52aaabc5 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Thu, 26 Nov 2026 10:22:30 +0100
 Subject: [PATCH] vLLM: sleep level from NRL_VLLM_SLEEP_LEVEL (2 discards
@@ -6,14 +6,14 @@ Subject: [PATCH] vLLM: sleep level from NRL_VLLM_SLEEP_LEVEL (2 discards
 
 ---
  nemo_rl/models/generation/vllm/vllm_worker.py       | 5 ++++-
- nemo_rl/models/generation/vllm/vllm_worker_async.py | 4 +++-
- 2 files changed, 7 insertions(+), 2 deletions(-)
+ nemo_rl/models/generation/vllm/vllm_worker_async.py | 3 ++-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker.py b/nemo_rl/models/generation/vllm/vllm_worker.py
-index 4c6f1a41e..591d92ce2 100644
+index 393c35e49..a3133f85d 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker.py
-@@ -1531,7 +1531,10 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
+@@ -1702,7 +1702,10 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
              self.llm.renderer, "clear_mm_cache"
          ):
              self.llm.renderer.clear_mm_cache()
@@ -26,18 +26,10 @@ index 4c6f1a41e..591d92ce2 100644
          gc.collect()
          torch.cuda.empty_cache()
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-index 73e063da8..4182ba83f 100644
+index f604322ff..a5fab0664 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-@@ -14,6 +14,7 @@
- 
- import asyncio
- import copy
-+import os
- import gc
- import logging
- import threading
-@@ -2153,7 +2154,8 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -3143,7 +3143,8 @@ class VllmAsyncGenerationWorkerImpl(
          # the receiver and sends data=None, causing an assertion error.
          if hasattr(self.llm, "reset_mm_cache"):
              await self.llm.reset_mm_cache()
@@ -48,5 +40,5 @@ index 73e063da8..4182ba83f 100644
          gc.collect()
          torch.cuda.empty_cache()
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

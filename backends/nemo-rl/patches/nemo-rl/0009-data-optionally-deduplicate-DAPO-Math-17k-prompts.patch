@@ -1,7 +1,7 @@
-From 802de0d1cd95dbb4f36a0427e24cccbcdce9649c Mon Sep 17 00:00:00 2001
+From 196cf6897d8e3c8ac5523318570cf44c9639da30 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 28 Oct 2026 11:12:39 +0100
-Subject: [PATCH 09/14] data: optionally deduplicate DAPO-Math-17k prompts
+Subject: [PATCH] data: optionally deduplicate DAPO-Math-17k prompts
 
 The Hugging Face upload repeats each of its ~17.4k problems about 100
 times (1.79M rows). deduplicate=true keeps the first row of each prompt.
@@ -65,5 +65,5 @@ index 096c6fe83..c6ba1d103 100644
          return {
              "messages": [
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

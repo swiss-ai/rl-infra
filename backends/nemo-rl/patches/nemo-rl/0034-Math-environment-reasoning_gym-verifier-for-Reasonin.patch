@@ -1,4 +1,4 @@
-From 191db5afc4b2d7b33ab7e687155ca8fa24968088 Mon Sep 17 00:00:00 2001
+From 36e5c5f31690d2a40a6ad40a4093b74a66650813 Mon Sep 17 00:00:00 2001
 From: Antonio Lopardo <antonio.lopardo@outlook.com>
 Date: Sat, 14 Nov 2026 04:28:00 +0900
 Subject: [PATCH] Math environment: reasoning_gym verifier for Reasoning Gym
@@ -225,5 +225,5 @@ index 1cd70e425..83830bb2b 100644
          "actor_class_fqn": "nemo_rl.environments.math_environment.MathMultiRewardEnvironment",
      },
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

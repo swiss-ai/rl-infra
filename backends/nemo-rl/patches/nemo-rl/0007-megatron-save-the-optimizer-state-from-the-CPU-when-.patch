@@ -1,4 +1,4 @@
-From 3c2da34580731f3f34722080e9de32ec2019d835 Mon Sep 17 00:00:00 2001
+From c7e66027229a02945e9c30d0553ccefab73fd667 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 17 Oct 2026 23:56:05 +0200
 Subject: [PATCH] megatron: save the optimizer state from the CPU when it is
@@ -20,10 +20,10 @@ Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
  1 file changed, 75 insertions(+), 6 deletions(-)
 
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index a2c2212dd..a11f9e482 100644
+index 573db3305..0e41f464e 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -17,6 +17,7 @@ import gc
+@@ -19,6 +19,7 @@ import inspect
  import logging
  import os
  import re
@@ -31,7 +31,7 @@ index a2c2212dd..a11f9e482 100644
  import time
  import warnings
  from collections import OrderedDict, defaultdict
-@@ -1535,6 +1536,66 @@ class MegatronPolicyWorkerImpl(
+@@ -1979,6 +1980,66 @@ class MegatronPolicyWorkerImpl(
          )
          torch.cuda.reset_peak_memory_stats(dev)
  
@@ -98,7 +98,7 @@ index a2c2212dd..a11f9e482 100644
      def _restore_saved_mcore_hooks(self, state: dict[str, Any]) -> None:
          """Restore the mcore hooks nulled in ``begin_train_step``.
  
-@@ -4616,7 +4677,15 @@ class MegatronPolicyWorkerImpl(
+@@ -5216,7 +5277,15 @@ class MegatronPolicyWorkerImpl(
                  and self.optimizer is not None
                  and not self.optimizer_cpu_offload
              ):
@@ -115,7 +115,7 @@ index a2c2212dd..a11f9e482 100644
              torch.cuda.synchronize()
  
              self.mcore_state.cfg.checkpoint.save = weights_path
-@@ -4661,12 +4730,12 @@ class MegatronPolicyWorkerImpl(
+@@ -5274,12 +5343,12 @@ class MegatronPolicyWorkerImpl(
              if not is_training:
                  self.model.train()
  
@@ -134,5 +134,5 @@ index a2c2212dd..a11f9e482 100644
              torch.cuda.empty_cache()
              self._log_gpu_mem("ckpt_save_exit_after_gc")
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

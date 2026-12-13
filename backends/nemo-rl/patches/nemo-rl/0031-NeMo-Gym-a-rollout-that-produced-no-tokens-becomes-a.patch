@@ -1,4 +1,4 @@
-From 671ae68aee79fca876878ff42be271447b5c5023 Mon Sep 17 00:00:00 2001
+From b63136b830553298736993080b5de91757ef9e25 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 4 Nov 2026 03:18:58 +0900
 Subject: [PATCH] NeMo Gym: a rollout that produced no tokens becomes a
@@ -16,18 +16,18 @@ stays in the per-turn loop: the original moved it into the new block, which
 only matters for images per turn.
 ---
  nemo_rl/environments/nemo_gym.py              | 110 ++++++++++++++++
- .../test_nemo_gym_degenerate_rollouts.py      | 118 ++++++++++++++++++
- 2 files changed, 228 insertions(+)
+ .../test_nemo_gym_degenerate_rollouts.py      | 120 ++++++++++++++++++
+ 2 files changed, 230 insertions(+)
  create mode 100644 tests/unit/environments/test_nemo_gym_degenerate_rollouts.py
 
 diff --git a/nemo_rl/environments/nemo_gym.py b/nemo_rl/environments/nemo_gym.py
-index 0bcef5b8a..56a9203fc 100644
+index 86e9a3b95..48af54350 100644
 --- a/nemo_rl/environments/nemo_gym.py
 +++ b/nemo_rl/environments/nemo_gym.py
-@@ -330,6 +330,17 @@ class NemoGymConfig(TypedDict):
-     # server, switches run_rollouts to receipt mode, and assembles receipts
-     # from the manifest control route. None/absent = legacy token-echo path.
-     token_capture: NotRequired[Dict[str, Any] | None]
+@@ -738,6 +738,17 @@ class NemoGymConfig(TypedDict):
+     # never read from user YAML.
+     checkpoint_instance: GymCheckpointInstance
+     turn_checkpointing_enabled: bool
 +    # Turn a rollout that produced no trainable token into a zero-loss sample
 +    # instead of aborting the step. Only applies to rollouts the environment has
 +    # already flagged with instance_config.mask_sample, and requires
@@ -42,8 +42,8 @@ index 0bcef5b8a..56a9203fc 100644
  
  
  # Gym control-plane server name (the model server hosting the ledger) and the
-@@ -425,6 +436,80 @@ def get_pad_dynamic_image_shapes(env_config: Mapping[str, Any]) -> bool:
-     return bool(nemo_gym_config.get("pad_dynamic_image_shapes"))
+@@ -1119,6 +1130,80 @@ def _publish_gym_resource_identity() -> None:
+     )
  
  
 +def _degenerate_message_log(
@@ -123,7 +123,7 @@ index 0bcef5b8a..56a9203fc 100644
  # Fail fast rather than restart. The servers this actor owns are started in
  # _spinup, which Ray does not re-run after a restart, so a restarted actor is
  # permanently broken: _require_spinup() rejects every later rollout call, and
-@@ -1238,6 +1323,13 @@ output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(s
+@@ -2719,6 +2804,13 @@ output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(s
              )
              turn_idx += 1
  
@@ -137,7 +137,7 @@ index 0bcef5b8a..56a9203fc 100644
          if batch_decode_items:
              prompt_strs = tokenizer.batch_decode(
                  [item[1] for item in batch_decode_items]
-@@ -1515,6 +1607,11 @@ def _build_gym_actor_config(
+@@ -3075,6 +3167,11 @@ def _build_gym_actor_config(
          _value = nemo_gym_dict.pop(_flag, None)
          if _value is not None:
              multimodal_flags[_flag] = bool(_value)
@@ -149,15 +149,15 @@ index 0bcef5b8a..56a9203fc 100644
  
      # Pass prebuilt cache + venv dirs through the global config so the gym reuses
      # image-baked venvs instead of rebuilding them.
-@@ -1544,6 +1641,7 @@ def _build_gym_actor_config(
-         token_capture=token_capture,
+@@ -3151,6 +3248,7 @@ def _build_gym_actor_config(
+         turn_checkpointing_enabled=turn_checkpointing_enabled,
          **port_range,
          **multimodal_flags,
 +        **masking_flags,
      )
  
  
-@@ -1767,6 +1865,18 @@ def build_nemo_gym_actors(
+@@ -3468,6 +3566,18 @@ def build_nemo_gym_actors(
              actors already created are torn down first.
      """
      nemo_gym_dict = dict(env_configs["nemo_gym"])
@@ -178,10 +178,10 @@ index 0bcef5b8a..56a9203fc 100644
      if plan is None:
 diff --git a/tests/unit/environments/test_nemo_gym_degenerate_rollouts.py b/tests/unit/environments/test_nemo_gym_degenerate_rollouts.py
 new file mode 100644
-index 000000000..1c16991b2
+index 000000000..083b3c236
 --- /dev/null
 +++ b/tests/unit/environments/test_nemo_gym_degenerate_rollouts.py
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,120 @@
 +# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -279,6 +279,7 @@ index 000000000..1c16991b2
 +        model_name="test-model",
 +        enable_router_replay=False,
 +        use_fastokens=False,
++        turn_checkpointing_enabled=False,
 +    )
 +
 +    assert cfg["mask_degenerate_rollouts"] is True
@@ -299,7 +300,8 @@ index 000000000..1c16991b2
 +            tokenizer=_Tokenizer(),
 +            enable_router_replay=False,
 +            use_fastokens=False,
++            turn_checkpointing_enabled=False,
 +        )
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

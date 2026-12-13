@@ -1,7 +1,7 @@
-From 462ef7871748db38a8cc3d07f616aabc820a3200 Mon Sep 17 00:00:00 2001
+From abdad20162146af3589cf47958c2053e7c1ce791 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 11 Nov 2026 11:31:24 +0900
-Subject: [PATCH 52/61] Math environment: claim_multichoice verifier for option
+Subject: [PATCH] Math environment: claim_multichoice verifier for option
  letters in the claim
 
 The Apertus 2 claim frame holds a bare answer, so a multiple-choice claim is
@@ -11,7 +11,6 @@ claim_multichoice takes the option letter from an "Answer: X" line, a
 \boxed{X}, the letter alone ("B", "(B)", "B.", "Option B") or a letter
 leading its option's text ("B) 4.5 m/s"). Lowercase letters do not count: in
 questions like GPQA's they name sub-items, not options.
-
 ---
  nemo_rl/environments/math_environment.py      | 78 +++++++++++++++++++
  .../environments/test_math_environment.py     | 51 ++++++++++++
@@ -114,10 +113,10 @@ index c18cb8602..cc6108523 100644
      }
  
 diff --git a/tests/unit/environments/test_math_environment.py b/tests/unit/environments/test_math_environment.py
-index abe791255..e8dda59cc 100644
+index d01356121..a898dda87 100644
 --- a/tests/unit/environments/test_math_environment.py
 +++ b/tests/unit/environments/test_math_environment.py
-@@ -640,3 +640,54 @@ def test_a_reward_frame_without_frames_fails_loudly(claim_env):
+@@ -641,3 +641,54 @@ def test_a_reward_frame_without_frames_fails_loudly(claim_env):
                  [{"ground_truth": "42"}],
              )
          )
@@ -173,5 +172,5 @@ index abe791255..e8dda59cc 100644
 +        ray.kill(env)
 +        time.sleep(0.2)
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

@@ -1,7 +1,7 @@
-From b1c5d3085b4921d85cacc09d44aa924fd433b1a5 Mon Sep 17 00:00:00 2001
+From 6c68b3349a963ce35f65b1879872cf32d377a802 Mon Sep 17 00:00:00 2001
 From: Philip Mueller <claude@philipmueller.ch>
 Date: Fri, 20 Nov 2026 14:20:02 +0900
-Subject: [PATCH 56/56] test(apertus2): set allowed_token_ids and
+Subject: [PATCH] test(apertus2): set allowed_token_ids and
  thinking_token_budget in the bad_words sampling test
 
 test_sampling_params_preserve_bad_words builds the worker with object.__new__, which skips
@@ -15,10 +15,10 @@ osb-v0.8.0 series, where it is part of those two commits. Test only.
  1 file changed, 2 insertions(+)
 
 diff --git a/tests/unit/models/generation/test_vllm_generation.py b/tests/unit/models/generation/test_vllm_generation.py
-index eb684f17c..b0c9a68a7 100644
+index 2f76eff23..9eeb7ba13 100644
 --- a/tests/unit/models/generation/test_vllm_generation.py
 +++ b/tests/unit/models/generation/test_vllm_generation.py
-@@ -654,6 +654,8 @@ def test_sampling_params_preserve_bad_words():
+@@ -905,6 +905,8 @@ def test_sampling_params_preserve_bad_words():
          "bad_words": ["<image>", "<img>"],
          "ignore_eos": False,
      }
@@ -28,5 +28,5 @@ index eb684f17c..b0c9a68a7 100644
  
      sampling_params = worker._build_sampling_params(
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

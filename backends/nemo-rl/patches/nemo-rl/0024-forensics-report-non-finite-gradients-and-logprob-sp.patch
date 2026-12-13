@@ -1,4 +1,4 @@
-From 6412ae0458df450aae33bcf6e2b2da6e9773e910 Mon Sep 17 00:00:00 2001
+From 8b7a9f0668133633776578b5ca4ab626d2096adf Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Mon, 2 Nov 2026 00:28:38 +0900
 Subject: [PATCH] forensics: report non-finite gradients and logprob spikes
@@ -7,16 +7,16 @@ A NaN from Megatron's gradient check says only which rank and which iteration fa
 
 Tokens whose log-probability moves by 10 or more between get_logprobs and training are also reported, at most three per microbatch, with the generation, get_logprobs and training values. The ratios are already computed for the metrics, so a step without a spike does no extra work.
 ---
- nemo_rl/algorithms/loss/loss_functions.py     |  47 +++++++
+ nemo_rl/algorithms/loss/loss_functions.py     |  50 +++++++
  .../policy/workers/megatron_policy_worker.py  |   1 +
  nemo_rl/utils/failure_forensics.py            |  69 +++++++++-
  tests/unit/algorithms/test_loss_functions.py  |  37 +++++-
  tests/unit/utils/test_failure_forensics.py    | 122 ++++++++++++++++++
- 5 files changed, 274 insertions(+), 2 deletions(-)
+ 5 files changed, 277 insertions(+), 2 deletions(-)
  create mode 100644 tests/unit/utils/test_failure_forensics.py
 
 diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
-index 282154753..09732161f 100755
+index 81bba0b02..dbb09ba69 100755
 --- a/nemo_rl/algorithms/loss/loss_functions.py
 +++ b/nemo_rl/algorithms/loss/loss_functions.py
 @@ -12,6 +12,7 @@
@@ -25,11 +25,11 @@ index 282154753..09732161f 100755
  
 +import math
  import warnings
- from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, TypeVar
+ from typing import (
+     TYPE_CHECKING,
+@@ -103,6 +104,41 @@ LOSS_TEED_METRICS = (
  
-@@ -61,6 +62,41 @@ if TYPE_CHECKING:
- 
- Tensor = TypeVar("Tensor", bound=torch.Tensor)
+ register_teed_metrics(LOSS_TEED_METRICS)
  
 +# A token whose log-probability moves this far between get_logprobs and training is
 +# reported: that is far more than one training step should move it.
@@ -69,14 +69,17 @@ index 282154753..09732161f 100755
  
  class DraftCrossEntropyLossConfig(TypedDict):
      vocab_parallel_group: Optional[torch.distributed.ProcessGroup]
-@@ -854,6 +890,17 @@ class ClippedPGLossFn(LossFunction):
-                 probs_ratio_max = masked_ratios.max().item()
-                 probs_ratio_clamped_min = masked_ratios_clamped.min().item()
-                 probs_ratio_clamped_max = masked_ratios_clamped.max().item()
-+                if not self.disable_ppo_ratio and (
-+                    probs_ratio_max >= _RATIO_SPIKE
-+                    or probs_ratio_min <= 1.0 / _RATIO_SPIKE
-+                ):
+@@ -1139,6 +1175,20 @@ class ClippedPGLossFn(LossFunction):
+             )
+ 
+         loss = actor_loss + kl + self.positive_example_nll_weight * nll_loss
++        if not self.disable_ppo_ratio:
++            with torch.no_grad():
++                # One device-to-host sync per microbatch, for the forensics report.
++                if (
++                    ((curr_logprobs - prev_logprobs).abs() >= _LOG_RATIO_SPIKE)
++                    & mask.bool()
++                ).any():
 +                    _report_ratio_spikes(
 +                        curr_logprobs.detach(),
 +                        prev_logprobs,
@@ -84,14 +87,14 @@ index 282154753..09732161f 100755
 +                        mask,
 +                        data["input_ids"],
 +                    )
-             else:
-                 probs_ratio_min = float("inf")
-                 probs_ratio_max = float("-inf")
+         # Keep all reductions on device and perform one scalar materialization
+         # for the Python-facing metric dictionary. This avoids a synchronization
+         # for every individual metric while preserving the historical values.
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index 2ba736929..3dd3f14f3 100644
+index d049c53db..6d3788a81 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -1064,6 +1064,7 @@ class MegatronPolicyWorkerImpl(
+@@ -1473,6 +1473,7 @@ class MegatronPolicyWorkerImpl(
                      batch_size=local_gbs,
                  )
                  batch = gb_result["batch"]
@@ -218,10 +221,10 @@ index 2b2776f02..21d5814a2 100644
      return wrapper
  
 diff --git a/tests/unit/algorithms/test_loss_functions.py b/tests/unit/algorithms/test_loss_functions.py
-index 22f772ee4..93eb13ac1 100644
+index 1cf95564c..d2482a03c 100644
 --- a/tests/unit/algorithms/test_loss_functions.py
 +++ b/tests/unit/algorithms/test_loss_functions.py
-@@ -27,7 +27,10 @@ from nemo_rl.algorithms.loss import (
+@@ -29,7 +29,10 @@ from nemo_rl.algorithms.loss import (
      prepare_loss_input,
  )
  from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
@@ -233,10 +236,10 @@ index 22f772ee4..93eb13ac1 100644
  from nemo_rl.algorithms.utils import calculate_kl, masked_mean
  from nemo_rl.algorithms.x_token.loss_utils import (
      build_exact_token_map,
-@@ -3142,3 +3145,35 @@ def test_vocab_parallel_gather_columns_tp_sharded(monkeypatch):
-     ref[..., idx].float().backward(grad_out)
-     torch.testing.assert_close(shards[0].grad, ref.grad[..., :v_local])
-     torch.testing.assert_close(shards[1].grad, ref.grad[..., v_local:])
+@@ -3676,3 +3679,35 @@ def test_score_centering_rejects_unsupported_importance_sampling(overrides):
+                 reference_policy_kl_penalty=0.0, score_centering=True, **overrides
+             )
+         )
 +
 +
 +def test_ratio_spikes_are_reported_worst_first_and_capped(capsys):
@@ -398,5 +401,5 @@ index 000000000..f7e175a89
 +
 +    assert torch.isnan(model.weight.grad).all()
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

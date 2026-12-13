@@ -1,8 +1,8 @@
-From 654d0f6060c0d81e882ceb1f6bae51b4baab3d33 Mon Sep 17 00:00:00 2001
+From b522ab6b8e0d2d6a03d9c0deb99cc2fe8feb956f Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 17 Oct 2026 15:32:23 +0200
-Subject: [PATCH 4/5] megatron generation: cap new tokens to the context left
- after the prompt
+Subject: [PATCH] megatron generation: cap new tokens to the context left after
+ the prompt
 
 The Megatron engine fails every request whose prompt plus num_tokens_to_generate
 exceeds its max sequence length (MaxSequenceLengthOverflowError), and the failed
@@ -20,13 +20,14 @@ Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
 ---
  .../generation/megatron/megatron_worker.py     | 18 ++++++++++++++++--
  nemo_rl/models/generation/megatron/utils.py    | 13 +++++++++++++
- 2 files changed, 29 insertions(+), 2 deletions(-)
+ .../generation/test_megatron_generation.py     |  5 ++++-
+ 3 files changed, 33 insertions(+), 3 deletions(-)
 
 diff --git a/nemo_rl/models/generation/megatron/megatron_worker.py b/nemo_rl/models/generation/megatron/megatron_worker.py
-index b55954a6e..5439491f0 100644
+index edd742e2e..5900db24f 100644
 --- a/nemo_rl/models/generation/megatron/megatron_worker.py
 +++ b/nemo_rl/models/generation/megatron/megatron_worker.py
-@@ -91,6 +91,7 @@ from nemo_rl.models.generation.megatron.utils import (
+@@ -94,6 +94,7 @@ from nemo_rl.models.generation.megatron.utils import (
      build_image_preprocessing_config,
      build_prompt_and_multimodal_data,
      build_video_preprocessing_config,
@@ -34,7 +35,7 @@ index b55954a6e..5439491f0 100644
      log_gpu_memory,
      resolve_torch_dtype,
      sample_vision_tensors,
-@@ -976,10 +977,16 @@ class MegatronGenerationMixin:
+@@ -1229,10 +1230,16 @@ class MegatronGenerationMixin:
          self,
          greedy: bool,
          stop_words: Optional[list[str]],
@@ -52,7 +53,7 @@ index b55954a6e..5439491f0 100644
          top_k_cfg = self.cfg["generation"]["top_k"]
          top_k_val = 1 if greedy else (int(top_k_cfg) if top_k_cfg is not None else 0)
  
-@@ -994,7 +1001,13 @@ class MegatronGenerationMixin:
+@@ -1247,7 +1254,13 @@ class MegatronGenerationMixin:
              top_p=top_p_val,
              skip_prompt_log_probs=True,
              return_log_probs=True,
@@ -64,10 +65,10 @@ index b55954a6e..5439491f0 100644
 +                    "max_model_len"
 +                ],
 +            ),
-             termination_id=self.megatron_tokenizer.eod,
-             stop_words=stop_words,
-             return_prompt_tokens=return_prompt_tokens,
-@@ -1064,6 +1077,7 @@ class MegatronGenerationMixin:
+             termination_id=(
+                 -1
+                 if self.cfg["generation"].get("ignore_eos", False)
+@@ -1321,6 +1334,7 @@ class MegatronGenerationMixin:
                  self._build_sampling_params(
                      greedy,
                      stop_words,
@@ -76,7 +77,7 @@ index b55954a6e..5439491f0 100644
                  )
              )
 diff --git a/nemo_rl/models/generation/megatron/utils.py b/nemo_rl/models/generation/megatron/utils.py
-index ba5edf531..d1c35c278 100644
+index d9194c087..d6e2242c9 100644
 --- a/nemo_rl/models/generation/megatron/utils.py
 +++ b/nemo_rl/models/generation/megatron/utils.py
 @@ -20,6 +20,19 @@ from megatron.core.inference.config import ImageProcessingConfig, VideoProcessin
@@ -99,6 +100,29 @@ index ba5edf531..d1c35c278 100644
  def sample_vision_tensors(data, index: int):
      """Return one sample's vision tensors from RL PackedTensors."""
      from nemo_rl.data.multimodal_utils import PackedTensor
+diff --git a/tests/unit/models/generation/test_megatron_generation.py b/tests/unit/models/generation/test_megatron_generation.py
+index d7c8f19f3..0b405bbfb 100644
+--- a/tests/unit/models/generation/test_megatron_generation.py
++++ b/tests/unit/models/generation/test_megatron_generation.py
+@@ -593,6 +593,7 @@ def test_sampling_params_can_ignore_eos(
+             "top_p": 1.0,
+             "max_new_tokens": 8,
+             "ignore_eos": ignore_eos,
++            "mcore_generation_config": {"max_model_len": 64},
+         }
+     }
+     worker.megatron_tokenizer = SimpleNamespace(eod=42)
+@@ -601,7 +602,9 @@ def test_sampling_params_can_ignore_eos(
+         lambda **kwargs: kwargs,
+     )
+ 
+-    params = worker._build_sampling_params(greedy=False, stop_words=None)
++    params = worker._build_sampling_params(
++        greedy=False, stop_words=None, prompt_length=4
++    )
+ 
+     assert params["termination_id"] == expected_termination_id
+ 
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

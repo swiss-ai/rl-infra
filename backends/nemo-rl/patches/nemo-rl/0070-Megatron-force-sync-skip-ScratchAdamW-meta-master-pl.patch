@@ -1,4 +1,4 @@
-From 30b3a4f4e4f60af2db89faff67aa15f34577e385 Mon Sep 17 00:00:00 2001
+From 75715cb45bfb1d8051fceb595bde3d650b135bef Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Mon, 30 Nov 2026 23:52:55 +0100
 Subject: [PATCH] Megatron force-sync: skip ScratchAdamW meta master
@@ -9,10 +9,10 @@ Subject: [PATCH] Megatron force-sync: skip ScratchAdamW meta master
  1 file changed, 3 insertions(+)
 
 diff --git a/nemo_rl/models/megatron/setup.py b/nemo_rl/models/megatron/setup.py
-index 988e6cca4..9fc324f2a 100644
+index 4d7abd926..b3c4496c6 100644
 --- a/nemo_rl/models/megatron/setup.py
 +++ b/nemo_rl/models/megatron/setup.py
-@@ -218,6 +218,9 @@ def _force_sync_optimizer_fp32_from_model(optimizer, model):
+@@ -234,6 +234,9 @@ def _force_sync_optimizer_fp32_from_model(optimizer, model):
          # Level 2: gpu_params_map_cpu_copy (CPU clones the CPU sub-optimizer uses)
          if hasattr(hdo, "gpu_params_map_cpu_copy"):
              for gpu_param, cpu_clone in hdo.gpu_params_map_cpu_copy.items():
@@ -23,5 +23,5 @@ index 988e6cca4..9fc324f2a 100644
  
          # Level 3: param_to_fp32_param (extra FP32 working copy)
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 159b3bf8ea805d80623809fa87e47ab5b8d6a9f6 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 18 Nov 2026 21:55:51 +0900
-Subject: [PATCH 48/48] Node IP for services follows RAY_NODE_NAME_SUFFIX
+Subject: [PATCH] Node IP for services follows RAY_NODE_NAME_SUFFIX
 
 _get_node_ip_local() returns the address of <node><RAY_NODE_NAME_SUFFIX> when the variable is set, so that services other nodes connect to (Gym servers, the ports of worker groups) use the same network as Ray (patch 0041). Ray guessed the management Ethernet on HANGANG, where the Gym servers listened on 10.161.* while Ray ran on Slingshot. Unchanged without the variable.
 ---
@@ -9,10 +9,10 @@ _get_node_ip_local() returns the address of <node><RAY_NODE_NAME_SUFFIX> when th
  1 file changed, 13 insertions(+)
 
 diff --git a/nemo_rl/distributed/virtual_cluster.py b/nemo_rl/distributed/virtual_cluster.py
-index e8ddcbf5e..b3f3d3c54 100644
+index b3eda15b7..42173420f 100644
 --- a/nemo_rl/distributed/virtual_cluster.py
 +++ b/nemo_rl/distributed/virtual_cluster.py
-@@ -237,6 +237,19 @@ def _get_node_ip_and_free_port(
+@@ -258,6 +258,19 @@ def _get_node_ip_and_free_port(
  
  
  def _get_node_ip_local() -> str:
@@ -33,5 +33,5 @@ index e8ddcbf5e..b3f3d3c54 100644
      node_ip = ray._private.services.get_node_ip_address()
  
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

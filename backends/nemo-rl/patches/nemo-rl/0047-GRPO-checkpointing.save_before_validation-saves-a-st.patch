@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e1572ce10db2d3ec8a22341f736233cfe7d17e92 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 18 Nov 2026 21:55:51 +0900
-Subject: [PATCH 47/48] GRPO: checkpointing.save_before_validation saves a step
+Subject: [PATCH] GRPO: checkpointing.save_before_validation saves a step
  before validating it
 
 In async GRPO a step that both saves a checkpoint and validates validated first and saved after. A failure during the validation then lost every step since the previous checkpoint (64K coding run, job 1298910: the Gym servers failed in the validation of step 40 and the run resumed from step 20). With checkpointing.save_before_validation=true such a step saves first and validates after; the checkpoint then carries no validation metric, so it fits checkpoints kept by recency. Steps that save on the time limit and colocated generation keep the old order. Default off.
@@ -10,10 +10,10 @@ In async GRPO a step that both saves a checkpoint and validates validated first 
  1 file changed, 124 insertions(+), 74 deletions(-)
 
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index d314c7a97..2a4eb75c5 100644
+index 31bcacda6..793ad2cb4 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -5898,85 +5898,120 @@ def async_grpo_train(
+@@ -6645,85 +6645,120 @@ def async_grpo_train(
                      and (step + 1) % val_period == 0
                  ) or (val_at_end and is_last_step)
  
@@ -208,7 +208,7 @@ index d314c7a97..2a4eb75c5 100644
                  # Get flat advantages and token mask for masked metrics computation
                  flat_advantages = train_data["advantages"]
                  flat_token_mask = flat_messages["token_loss_mask"]
-@@ -6217,6 +6252,21 @@ def async_grpo_train(
+@@ -6954,6 +6989,21 @@ def async_grpo_train(
                          policy_generation.prepare_for_generation()
                          ray.get(trajectory_collector.resume_after_refit.remote())
  
@@ -231,5 +231,5 @@ index d314c7a97..2a4eb75c5 100644
              # Log training data (match sync GRPO logging payload for parity).
              # NeMo Gym responses can be very large and expensive to log; when
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

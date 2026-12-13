@@ -1,4 +1,4 @@
-From 777505e5aab8e7deee16b59e30002cca20a015bc Mon Sep 17 00:00:00 2001
+From 4d03f7301d196a443493da8cce52df6518257e52 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sun, 1 Nov 2026 04:27:12 +0900
 Subject: [PATCH] judge pool: log how full each replica is
@@ -106,10 +106,10 @@ index 8d5671ac8..47eae9648 100644
 +            daemon=True,
 +        ).start()
 diff --git a/nemo_rl/models/generation/vllm/vllm_generation.py b/nemo_rl/models/generation/vllm/vllm_generation.py
-index 4ff91ea51..0af57495a 100644
+index 5ee6c92c3..b2639139b 100644
 --- a/nemo_rl/models/generation/vllm/vllm_generation.py
 +++ b/nemo_rl/models/generation/vllm/vllm_generation.py
-@@ -1559,6 +1559,19 @@ class VllmGeneration(GenerationInterface):
+@@ -2025,6 +2025,19 @@ class VllmGeneration(GenerationInterface):
          """Consume bounded latest-value snapshots for frequent telemetry polls."""
          return self._collect_vllm_logger_metrics("drain_latest_vllm_logger_metrics")
  
@@ -130,10 +130,10 @@ index 4ff91ea51..0af57495a 100644
          if not self.cfg["vllm_cfg"].get("enable_vllm_metrics_logger", False):
              return
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-index e84987a41..28f32c452 100644
+index 92dd8ddba..2b9d8e314 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-@@ -431,6 +431,28 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -713,6 +713,28 @@ class VllmAsyncGenerationWorkerImpl(
              self.kv_cache_usage_perc = []
              self.generation_tokens = []
  
@@ -241,5 +241,5 @@ index 000000000..87ef6e292
 +    with pytest.raises(AssertionError, match="enable_vllm_metrics_logger"):
 +        start_judge_pool(env_configs, cluster_config={})
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

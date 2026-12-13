@@ -1,12 +1,11 @@
-From 81ec73b58a3a85ace342f801385954613be079de Mon Sep 17 00:00:00 2001
+From 3ae672092024b14acb9da8f5e1c6befb7f167675 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 08:52:44 +0900
-Subject: [PATCH 61/61] ScienceWorld: mark episodes the simulator lost with
+Subject: [PATCH] ScienceWorld: mark episodes the simulator lost with
  mask_sample
 
 Rollouts that read mask_sample from the environment metadata (branch apertus2-openqa) give such episodes
 zero weight; elsewhere the key is ignored.
-
 ---
  nemo_rl/environments/scienceworld_environment.py | 3 +++
  1 file changed, 3 insertions(+)
@@ -26,5 +25,5 @@ index afada05ef..ed8c11360 100644
              )
  
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

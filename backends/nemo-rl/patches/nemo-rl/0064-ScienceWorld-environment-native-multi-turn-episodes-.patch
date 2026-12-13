@@ -1,8 +1,8 @@
-From e4eb302b6fa30f3211e4c0dbe50fcb81d6b581e0 Mon Sep 17 00:00:00 2001
+From 9b619956040aa9cb45a22970ffa84fd6c75faed1 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 07:59:52 +0900
-Subject: [PATCH 59/61] ScienceWorld environment: native multi-turn episodes in
- the Apertus 2 format
+Subject: [PATCH] ScienceWorld environment: native multi-turn episodes in the
+ Apertus 2 format
 
 ScienceWorld (AllenAI, Apache-2.0) simulates 30 elementary-school science tasks as a text game on the
 JVM. The scienceworld environment plays one episode per rollout sample: the row prompt holds the task
@@ -20,7 +20,6 @@ Rollouts take an observation token_ids from the environment when it gives them (
 by apertus-common); otherwise they tokenize the text as before. Frame metrics are averaged per name
 over the samples that report them, in rollouts and in validation, since ScienceWorld reports other
 counts than the math environment. New processor apertus2_sciworld_data_processor.
-
 ---
  nemo_rl/algorithms/grpo.py                    |  12 +-
  nemo_rl/data/processors.py                    |  52 ++
@@ -32,10 +31,10 @@ counts than the math environment. New processor apertus2_sciworld_data_processor
  create mode 100644 nemo_rl/environments/scienceworld_environment.py
 
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index af49bc02e..fadc119e1 100644
+index 0c03b382e..55997c97f 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -4615,10 +4615,14 @@ def validate(
+@@ -5275,10 +5275,14 @@ def validate(
              val_metrics["pass_k"] = pass_k
          accuracy_by_task = _mean_by_task(total_task_names, total_rewards, "accuracy")
          val_metrics.update(accuracy_by_task)
@@ -55,10 +54,10 @@ index af49bc02e..fadc119e1 100644
          # Print sample conversations only once at the end of validation
          try:
 diff --git a/nemo_rl/data/processors.py b/nemo_rl/data/processors.py
-index 52d143eb6..d738d87da 100644
+index 1e1a053c7..7b424f51b 100644
 --- a/nemo_rl/data/processors.py
 +++ b/nemo_rl/data/processors.py
-@@ -681,6 +681,57 @@ def apertus2_math_data_processor(
+@@ -673,6 +673,57 @@ def apertus2_math_data_processor(
      return output
  
  
@@ -116,19 +115,19 @@ index 52d143eb6..d738d87da 100644
  def vlm_hf_data_processor(
      datum_dict: dict[str, Any],
      task_data_spec: TaskDataSpec,
-@@ -1079,6 +1130,7 @@ PROCESSOR_REGISTRY: Dict[str, TaskDataProcessFnCallable] = cast(
+@@ -1194,6 +1245,7 @@ PROCESSOR_REGISTRY: Dict[str, TaskDataProcessFnCallable] = cast(
      {
          "default": math_hf_data_processor,
          "apertus2_math_data_processor": apertus2_math_data_processor,
 +        "apertus2_sciworld_data_processor": apertus2_sciworld_data_processor,
          "helpsteer3_data_processor": helpsteer3_data_processor,
          "kd_data_processor": kd_data_processor,
-         "math_data_processor": math_data_processor,
+         "chat_kd_processor": chat_kd_processor,
 diff --git a/nemo_rl/distributed/actor_environments.py b/nemo_rl/distributed/actor_environments.py
-index 11ee8c945..fe778fbe6 100644
+index 2e3172697..c721c3e2c 100644
 --- a/nemo_rl/distributed/actor_environments.py
 +++ b/nemo_rl/distributed/actor_environments.py
-@@ -78,6 +78,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
+@@ -93,6 +93,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
      "nemo_rl.environments.reward_model_environment.RewardModelEnvironment": None,
      "nemo_rl.environments.code_jaccard_environment.CodeJaccardEnvironment": None,
      "nemo_rl.environments.games.sliding_puzzle.SlidingPuzzleEnv": None,
@@ -836,10 +835,10 @@ index fc7b93d58..ec60dd574 100644
  
  
 diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
-index 2a4f210bf..0f2ad7fb3 100644
+index c9e90feaa..c53d0ac47 100644
 --- a/nemo_rl/experience/rollouts.py
 +++ b/nemo_rl/experience/rollouts.py
-@@ -351,6 +351,25 @@ def _save_nemo_gym_rollouts(path: str, results: list[dict]) -> None:
+@@ -457,6 +457,25 @@ def _save_nemo_gym_rollouts(path: str, results: list[dict]) -> None:
              f.write(lines)
  
  
@@ -863,9 +862,9 @@ index 2a4f210bf..0f2ad7fb3 100644
 +
 +
  def _mask_sample_flags(extras: Iterable[dict[str, Any] | None]) -> torch.Tensor:
-     """Return True for samples the environment asks GRPO to mask from loss."""
-     return torch.tensor(
-@@ -1164,13 +1183,7 @@ def run_multi_turn_rollout(
+     """Return True for samples the environment asks GRPO to mask from loss.
+ 
+@@ -1233,13 +1252,7 @@ def run_multi_turn_rollout(
          truncation_mask = torch.zeros_like(env_output.terminateds, dtype=torch.bool)
          for i, global_idx in enumerate(active_indices.tolist()):
              env_obs_content = env_output.observations[i]["content"]
@@ -880,7 +879,7 @@ index 2a4f210bf..0f2ad7fb3 100644
  
              # check if new message overflows max_seq_len
              if (
-@@ -1510,10 +1523,7 @@ async def run_sample_multi_turn_rollout(
+@@ -1579,10 +1592,7 @@ async def run_sample_multi_turn_rollout(
          # Check termination
          terminated = env_output.terminateds[0].item()
          env_obs_content = env_output.observations[0]["content"]
@@ -892,7 +891,7 @@ index 2a4f210bf..0f2ad7fb3 100644
  
          # Check for sequence length overflow
          if input_lengths + gen_token_count + len(tokenized_obs) >= max_seq_len:
-@@ -1654,13 +1664,14 @@ def _aggregate_multi_turn_rollout_metrics(
+@@ -1723,13 +1733,14 @@ def _aggregate_multi_turn_rollout_metrics(
          "min_total_reward": min(m["total_reward"] for m in all_sample_metrics),
      }
  
@@ -915,5 +914,5 @@ index 2a4f210bf..0f2ad7fb3 100644
      if "per_worker_token_counts" in all_sample_metrics[0]:
          per_worker_token_counts = {}
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 27be972cbbfa2cafaf846b914a3fbd70f3cdd6b1 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 18 Nov 2026 04:41:44 +0900
-Subject: [PATCH 42/46] GRPO: env.train_off_head keeps the trainer off the node
- the driver runs on
+Subject: [PATCH] GRPO: env.train_off_head keeps the trainer off the node the
+ driver runs on
 
 ray.sub gives every node but the Ray head the resource off_head; with env.train_off_head the bundles of the train cluster ask for it, so the head node goes to the inference cluster. The driver holds the whole padded batch: with four trainer ranks and their CPU-offloaded optimizer state on the same node, 8,192 samples of 131,072 tokens ran it out of host memory (job 1299189), while inference workers need little host memory. Default unchanged.
 ---
@@ -11,10 +11,10 @@ ray.sub gives every node but the Ray head the resource off_head; with env.train_
  2 files changed, 14 insertions(+)
 
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index a1aaae9c5..f14dc7542 100644
+index c77d4b85a..5913ec646 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -1166,6 +1166,15 @@ def setup(
+@@ -1395,6 +1395,15 @@ def setup(
                          flush=True,
                      )
  
@@ -31,10 +31,10 @@ index a1aaae9c5..f14dc7542 100644
          train_cluster = RayVirtualCluster(
              name="grpo_train_cluster",
 diff --git a/ray.sub b/ray.sub
-index fe1546e1e..c9b7774ee 100644
+index 073d4bc23..0c08a277b 100644
 --- a/ray.sub
 +++ b/ray.sub
-@@ -634,6 +634,11 @@ else
+@@ -696,6 +696,11 @@ else
    if [[ -n "\$TOPO_RANK" ]]; then
      RAY_RESOURCES+=', \"topo_rank\": '\$TOPO_RANK
    fi
@@ -47,5 +47,5 @@ index fe1546e1e..c9b7774ee 100644
  RAY_RESOURCES+='}'
  export RAY_RESOURCES
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

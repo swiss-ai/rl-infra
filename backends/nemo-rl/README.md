@@ -1,7 +1,8 @@
 # backends/nemo-rl
 
-How rl-infra runs a task on NeMo-RL: the swiss-ai NeMo-RL fork at a pinned commit, our patches, and the Apertus 2
-container under Slurm. `run.sh` calls everything here; a normal run needs nothing from this folder by hand.
+How rl-infra runs a task on NeMo-RL: upstream NeMo-RL at a pinned commit, the swiss-ai fork PRs and our patches,
+and the Apertus 2 container under Slurm. `run.sh` calls everything here; a normal run needs nothing from this folder
+by hand.
 
 | Path | Runs | Contents |
 |---|---|---|

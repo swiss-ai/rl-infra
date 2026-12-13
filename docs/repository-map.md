@@ -148,7 +148,7 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `launch.sh` | run | Config + node count → preflight, container flags, `sbatch ray.sub` with the driver command |
 | `sft/launch.sh` | run | NeMo-RL SFT (`examples/run_sft.py`) for HF checkpoints: the launcher of `backend: nemo-rl-sft` recipes |
 | `env/stack.env` | run | The stack: clone paths, image, overlay, driver, outputs (`OUT`) |
-| `env/pin` | run | NeMo-RL fork commit + PRs, Automodel, Megatron-LM-MoE, Bridge, vLLM files, Gym, apertus-common commits |
+| `env/pin` | run | NeMo-RL commit (upstream) + PRs, Automodel, Megatron-LM-MoE, Bridge, vLLM files, Gym, apertus-common commits |
 | `env/edf.toml.template` | run | Container image, mounts and environment |
 | `setup/setup.sh` | run | Builds or updates the clone (PRs, patches by subject), Megatron, Bridge, vLLM files, image |
 | `setup/stage_model.sh` | run | Stages the model export on scratch (copied small files, linked shards; modeling code check), every launch |
@@ -163,8 +163,9 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `job/numa_watch.sh`, `job/hang_watch.sh` | run | Per node: host memory on GPU HBM, Ray log copies; stack dumps when the job looks stuck, stops a hung driver |
 | `diagnostics/check_env.sh`, `check_env_job.sh` | check | Stack sanity check on one GPU node; `check_env_job.sh` runs it, the others here or a repository script as a one-node job |
 | `setup/download_model.sh` | setup | Downloads an HF repository from a compute node |
-| `patches/ray-sub/` (2) | run | NeMo-RL's `ray.sub` for the Alps container engine / pyxis, applied first |
-| `patches/nemo-rl/0001-0074` (66) | run | Our NeMo-RL changes on top of the pin, applied in order; on the Single-Controller path, 0072: the Apertus 2 format, 0073: several dataloaders, 0074: grpo.skip_zero_advantage_groups |
+| `patches/nemo-rl-prs/` (4) | run | The swiss-ai fork PRs #5, #1, #8, #9 ported to the pin, one patch each, applied first |
+| `patches/ray-sub/` (2) | run | NeMo-RL's `ray.sub` for the Alps container engine / pyxis, applied second |
+| `patches/nemo-rl/0001-0074` (63) | run | Our NeMo-RL changes on top of the pin, applied in order (0032, 0045, 0050 upstream); on the Single-Controller path, 0072: the Apertus 2 format, 0073: several dataloaders, 0074: grpo.skip_zero_advantage_groups |
 | `patches/megatron/` (7) | run | Megatron-LM-MoE: optimizer and checkpoint fixes, 0007 = KCP context parallelism for the KDA layers |
 | `patches/gym/` (15), `automodel/` (2), `vllm/` (1) | run / setup | Changes to Gym, Automodel, the vLLM Apertus 2 model |
 

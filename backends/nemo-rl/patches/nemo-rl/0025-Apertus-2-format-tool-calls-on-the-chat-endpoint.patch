@@ -1,4 +1,4 @@
-From 71a9ad10f351af1f77cff50e2965e38bd4369a7a Mon Sep 17 00:00:00 2001
+From 66bb018ee792e70486f9ef21772ba9f95507efaf Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Mon, 2 Nov 2026 02:16:45 +0900
 Subject: [PATCH] Apertus 2 format: tool calls on the chat endpoint
@@ -17,11 +17,11 @@ Rollouts on Gym now count their tool calls and the ones the model got wrong.
  nemo_rl/data/apertus2_format.py               | 119 +++++-
  nemo_rl/experience/rollouts.py                |  47 +++
  nemo_rl/models/generation/vllm/utils.py       |  24 +-
- .../generation/vllm/vllm_worker_async.py      | 117 +++---
+ .../generation/vllm/vllm_worker_async.py      | 108 +++---
  tests/unit/data/test_apertus2_format.py       | 364 +++++++++++++++++-
  .../environments/test_math_environment.py     |   2 +-
  tests/unit/experience/test_rollouts.py        |  29 ++
- 7 files changed, 625 insertions(+), 77 deletions(-)
+ 7 files changed, 622 insertions(+), 71 deletions(-)
 
 diff --git a/nemo_rl/data/apertus2_format.py b/nemo_rl/data/apertus2_format.py
 index 8b3bad357..22956f489 100644
@@ -209,10 +209,10 @@ index 8b3bad357..22956f489 100644
 +        "undeclared_call": float(bool(output.calls)),
      }
 diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
-index 4038c8c8b..619e890f1 100644
+index 6c6fdbfc8..d59bd408a 100644
 --- a/nemo_rl/experience/rollouts.py
 +++ b/nemo_rl/experience/rollouts.py
-@@ -304,6 +304,37 @@ def _add_r3_fallback_metrics(
+@@ -410,6 +410,37 @@ def _add_r3_fallback_metrics(
  _ROLLOUT_DUMP_LOCK = threading.Lock()
  
  
@@ -250,7 +250,7 @@ index 4038c8c8b..619e890f1 100644
  def nemo_gym_rollout_dump_path(env_config: dict[str, Any], filename: str) -> Optional[str]:
      """Return where to save a batch's full Gym results: ``env.rollout_dir``, or nowhere."""
      rollout_dir = env_config.get("rollout_dir")
-@@ -3106,6 +3137,7 @@ def _postprocess_single_nemo_gym_group(
+@@ -3390,6 +3421,7 @@ def _postprocess_single_nemo_gym_group(
                      ),
                      default=0,
                  ),
@@ -258,7 +258,7 @@ index 4038c8c8b..619e890f1 100644
              }
              for r in results
          ]
-@@ -3146,6 +3178,21 @@ def _postprocess_single_nemo_gym_group(
+@@ -3432,6 +3464,21 @@ def _postprocess_single_nemo_gym_group(
                  batch_size,
                  "total_reward",
              ),
@@ -281,10 +281,10 @@ index 4038c8c8b..619e890f1 100644
                  not m["hit_max_tokens"] for m in all_sample_metrics
              )
 diff --git a/nemo_rl/models/generation/vllm/utils.py b/nemo_rl/models/generation/vllm/utils.py
-index 25761276a..999a2f9d2 100644
+index 618ba7460..2d0b52ad9 100644
 --- a/nemo_rl/models/generation/vllm/utils.py
 +++ b/nemo_rl/models/generation/vllm/utils.py
-@@ -413,21 +413,29 @@ def apply_apertus2_output_to_chat_response_choices(
+@@ -777,21 +777,29 @@ def apply_apertus2_output_to_chat_response_choices(
      response: Any,
      final_request_output: Any,
      tokenizer_path: str,
@@ -317,7 +317,7 @@ index 25761276a..999a2f9d2 100644
      outputs = {output.index: output for output in final_request_output.outputs}
      for choice in response.choices:
          output = parse_output(
-@@ -437,7 +445,15 @@ def apply_apertus2_output_to_chat_response_choices(
+@@ -801,7 +809,15 @@ def apply_apertus2_output_to_chat_response_choices(
          )
          choice.message.content = output.reply or ""
          choice.message.reasoning = output.think or None
@@ -335,19 +335,19 @@ index 25761276a..999a2f9d2 100644
      return response
  
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-index 04d36443a..7db2c12ae 100644
+index 1c650eee7..e17fb34ea 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
-@@ -28,7 +28,7 @@ import torch
- import uvicorn
- from fastapi import FastAPI
+@@ -40,7 +40,7 @@ from packaging.version import Version
+ from fastapi import FastAPI, Request, Response
+ from fastapi.responses import JSONResponse
  
 -from nemo_rl.data.apertus2_format import encode_chat_prompt
 +from nemo_rl.data.apertus2_format import encode_chat_prompt, extend_chat_prompt
- from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
- from nemo_rl.distributed.batched_data_dict import BatchedDataDict
- from nemo_rl.distributed.virtual_cluster import (
-@@ -882,6 +882,13 @@ class VllmAsyncGenerationWorkerImpl(
+ from nemo_rl.data.captured_media import (
+     CapturedMedia,
+     CapturedMediaItem,
+@@ -1583,6 +1583,13 @@ class VllmAsyncGenerationWorkerImpl(
                          message["tool_calls"] = list(message["tool_calls"])
  
                  messages_for_replace_prefix_tokens = deepcopy(messages)
@@ -358,10 +358,10 @@ index 04d36443a..7db2c12ae 100644
 +                    # because it parses the model's tool arguments as JSON.
 +                    messages = [{"role": "user", "content": ""}]
 +                    tool_dicts = None
- 
-                 # Temporarily set to 1 so vLLM's pre-tokenization length check passes;
-                 # the actual value will be set through _clamp_max_tokens later.
-@@ -917,19 +924,6 @@ class VllmAsyncGenerationWorkerImpl(
+                 # #4124: processor-only cache reads retain concrete pixels even
+                 # when the engine's sender cache would return references.
+                 if (
+@@ -1625,19 +1632,6 @@ class VllmAsyncGenerationWorkerImpl(
                          )
                      raise
  
@@ -381,7 +381,7 @@ index 04d36443a..7db2c12ae 100644
                  # Token capture: build the admission once, before branching,
                  # and resolve its prefix from it (staging_chain -> cached TQ
                  # read, inline ids, or nothing for a text root). The
-@@ -951,6 +945,13 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -1723,6 +1717,13 @@ class VllmAsyncGenerationWorkerImpl(
                      not hasattr(request, "required_prefix_token_ids")
                      or request.required_prefix_token_ids is None
                  ):
@@ -395,7 +395,7 @@ index 04d36443a..7db2c12ae 100644
                      # Clamp the request's max output tokens so that input + output <= max_model_len.
                      if actual_request_max_tokens is not None:
                          self._clamp_max_tokens(
-@@ -967,50 +968,57 @@ class VllmAsyncGenerationWorkerImpl(
+@@ -1751,41 +1752,45 @@ class VllmAsyncGenerationWorkerImpl(
  
                  model_prefix_token_ids = list(request.required_prefix_token_ids)
  
@@ -405,33 +405,44 @@ index 04d36443a..7db2c12ae 100644
 -                    if messages_for_replace_prefix_tokens[i]["role"] == "assistant":
 -                        last_assistant_message_idx = i
 -                        break
-+                engine_prompt = res[1][0]
- 
--                if last_assistant_message_idx is None:
--                    messages_to_last_assistant_message = (
--                        messages_for_replace_prefix_tokens
-+                if worker_self.is_apertus2:
-+                    final_prompt_token_ids = extend_chat_prompt(
-+                        worker_self.model_name,
-+                        prefix_token_ids=model_prefix_token_ids,
-+                        messages=messages_for_replace_prefix_tokens,
-                     )
-                 else:
--                    messages_to_last_assistant_message = (
--                        messages_for_replace_prefix_tokens[
--                            : last_assistant_message_idx + 1
--                        ]
--                    )
--
--                modified_request = request.model_copy(
--                    update={"add_generation_prompt": False}
--                )
++                # Apertus 2 extends the exact tokens of the last turn instead of
++                # splicing them into a template render, so it needs no history render.
++                actual_corresponding_token_ids = None
++                if not worker_self.is_apertus2:
 +                    # Token-in splice path — shared by staging_chain and direct prefix.
 +                    last_assistant_message_idx = None
 +                    for i in reversed(range(len(messages_for_replace_prefix_tokens))):
 +                        if messages_for_replace_prefix_tokens[i]["role"] == "assistant":
 +                            last_assistant_message_idx = i
 +                            break
+ 
+-                if last_assistant_message_idx is None:
+-                    messages_to_last_assistant_message = (
+-                        messages_for_replace_prefix_tokens
+-                    )
+-                else:
+-                    messages_to_last_assistant_message = (
+-                        messages_for_replace_prefix_tokens[
+-                            : last_assistant_message_idx + 1
+-                        ]
+-                    )
++                    if last_assistant_message_idx is None:
++                        messages_to_last_assistant_message = (
++                            messages_for_replace_prefix_tokens
++                        )
++                    else:
++                        messages_to_last_assistant_message = (
++                            messages_for_replace_prefix_tokens[
++                                : last_assistant_message_idx + 1
++                            ]
++                        )
+ 
+-                modified_request = request.model_copy(
+-                    update={"add_generation_prompt": False}
+-                )
++                    modified_request = request.model_copy(
++                        update={"add_generation_prompt": False}
++                    )
  
 -                corresponding_res = await super().preprocess_chat(
 -                    request=modified_request,
@@ -446,28 +457,6 @@ index 04d36443a..7db2c12ae 100644
 -                actual_corresponding_token_ids = corresponding_res[1][0][
 -                    "prompt_token_ids"
 -                ]
-+                    if last_assistant_message_idx is None:
-+                        messages_to_last_assistant_message = (
-+                            messages_for_replace_prefix_tokens
-+                        )
-+                    else:
-+                        messages_to_last_assistant_message = (
-+                            messages_for_replace_prefix_tokens[
-+                                : last_assistant_message_idx + 1
-+                            ]
-+                        )
- 
--                engine_prompt = res[1][0]
-+                    modified_request = request.model_copy(
-+                        update={"add_generation_prompt": False}
-+                    )
- 
--                final_prompt_token_ids = replace_prefix_tokens(
--                    tokenizer=self.renderer.tokenizer,
--                    model_prefix_token_ids=model_prefix_token_ids,
--                    template_prefix_token_ids=actual_corresponding_token_ids,
--                    template_token_ids=engine_prompt["prompt_token_ids"],
--                )
 +                    corresponding_res = await super().preprocess_chat(
 +                        request=modified_request,
 +                        messages=messages_to_last_assistant_message,
@@ -481,17 +470,23 @@ index 04d36443a..7db2c12ae 100644
 +                    actual_corresponding_token_ids = corresponding_res[1][0][
 +                        "prompt_token_ids"
 +                    ]
-+
-+                    final_prompt_token_ids = replace_prefix_tokens(
-+                        tokenizer=self.renderer.tokenizer,
-+                        model_prefix_token_ids=model_prefix_token_ids,
-+                        template_prefix_token_ids=actual_corresponding_token_ids,
-+                        template_token_ids=engine_prompt["prompt_token_ids"],
+ 
+                 engine_prompt = res[1][0]
+ 
+@@ -1797,6 +1802,12 @@ class VllmAsyncGenerationWorkerImpl(
+                     # call's chat was tokenized, and vLLM does not truncate
+                     # this list again (test_vllm_progress_read_layout.py).
+                     final_prompt_token_ids = model_prefix_token_ids
++                elif worker_self.is_apertus2:
++                    final_prompt_token_ids = extend_chat_prompt(
++                        worker_self.model_name,
++                        prefix_token_ids=model_prefix_token_ids,
++                        messages=messages_for_replace_prefix_tokens,
 +                    )
- 
-                 engine_prompt["prompt_token_ids"] = final_prompt_token_ids
- 
-@@ -1104,7 +1112,10 @@ class VllmAsyncGenerationWorkerImpl(
+                 else:
+                     splice = splice_prefix_tokens(
+                         tokenizer=self.renderer.tokenizer,
+@@ -2075,7 +2086,10 @@ class VllmAsyncGenerationWorkerImpl(
  
                  if worker_self.is_apertus2:
                      response = apply_apertus2_output_to_chat_response_choices(
@@ -1007,13 +1002,13 @@ index 8685dca51..abe791255 100644
                  truncated=truncated,
              ),
 diff --git a/tests/unit/experience/test_rollouts.py b/tests/unit/experience/test_rollouts.py
-index 39b667eaf..206e0fb02 100644
+index ad29d70bf..20bf737f9 100644
 --- a/tests/unit/experience/test_rollouts.py
 +++ b/tests/unit/experience/test_rollouts.py
-@@ -2775,3 +2775,32 @@ def test_run_async_nemo_gym_rollout(
-     1. In nemo_rl/experience/rollouts.py::run_async_nemo_gym_rollout, the sampling params are passed appropriately
-     2. In nemo_rl/models/generation/vllm/vllm_worker_async.py::VllmAsyncGenerationWorker::_setup_vllm_server::create_chat_completion, the sampling params (like top_k) are set as appropriate
-     """
+@@ -3506,3 +3506,32 @@ def test_restored_turn_is_dispatched_to_its_checkpoint_owner():
+         )
+ 
+     assert selected == [second, second, second]
 +
 +
 +def test_tool_call_counts_show_the_calls_the_model_got_wrong():
@@ -1044,5 +1039,5 @@ index 39b667eaf..206e0fb02 100644
 +        "bad_argument_tool_calls": 0,
 +    }
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

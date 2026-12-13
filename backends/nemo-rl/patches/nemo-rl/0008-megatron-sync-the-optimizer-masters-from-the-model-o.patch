@@ -1,8 +1,8 @@
-From 6bc1d326ba23d2602fec28c93d883f44d4231f7e Mon Sep 17 00:00:00 2001
+From 0eccf50263281b4d4c57a5eac18a9576ac8459c3 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 28 Oct 2026 11:12:38 +0100
-Subject: [PATCH 08/14] megatron: sync the optimizer masters from the model on
- a weights-only resume
+Subject: [PATCH] megatron: sync the optimizer masters from the model on a
+ weights-only resume
 
 A checkpoint saved with save_optimizer=false is resumed with
 load_optim=False. The fp32 masters were then left at their random init,
@@ -15,10 +15,10 @@ from the model whenever the optimizer state is not loaded.
  1 file changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/nemo_rl/models/megatron/setup.py b/nemo_rl/models/megatron/setup.py
-index 6cdd5896c..af3cff8dc 100644
+index b79f1a45f..30e621b3a 100644
 --- a/nemo_rl/models/megatron/setup.py
 +++ b/nemo_rl/models/megatron/setup.py
-@@ -2595,9 +2595,15 @@ def setup_model_and_optimizer(
+@@ -2863,9 +2863,15 @@ def setup_model_and_optimizer(
          # the BF16 model params over them would silently round-trip the masters
          # through BF16 and lose precision, so we must skip the sync there.
          # state.cfg is megatron_cfg (set above), so this reads the value the
@@ -34,8 +34,8 @@ index 6cdd5896c..af3cff8dc 100644
 +                or not megatron_cfg.checkpoint.load_optim
 +            ):
                  _force_sync_optimizer_fp32_from_model(optimizer, model)
-             elif resume_checkpoint_exists:
+             elif resume_checkpoint_exists and megatron_cfg.checkpoint.load_optim:
                  _force_sync_model_from_optimizer_fp32(optimizer)
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

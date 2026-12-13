@@ -1,4 +1,4 @@
-From 3113d44a1e5cd4e9ea4f3bf0200cdb46a9e5cb20 Mon Sep 17 00:00:00 2001
+From 5a23887bda33b47031bf15f442905fdf94b115ae Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Tue, 3 Nov 2026 21:09:26 +0900
 Subject: [PATCH] Multiple dataloaders: a share of each step per dataset, with
@@ -16,15 +16,15 @@ grpo.max_val_samples validates on every row.
 ---
  docs/guides/grpo.md                         | 10 +++
  examples/run_grpo.py                        |  6 --
- nemo_rl/algorithms/grpo.py                  | 99 ++++++++++++++++++---
+ nemo_rl/algorithms/grpo.py                  | 98 ++++++++++++++++++---
  nemo_rl/data/__init__.py                    |  4 +-
  nemo_rl/data/dataloader.py                  | 33 +++++--
  tests/unit/algorithms/test_grpo.py          | 12 +++
  tests/unit/data/test_multiple_dataloader.py | 37 ++++++++
- 7 files changed, 175 insertions(+), 26 deletions(-)
+ 7 files changed, 174 insertions(+), 26 deletions(-)
 
 diff --git a/docs/guides/grpo.md b/docs/guides/grpo.md
-index 4d7d992ac..7bedab6c6 100755
+index 6477f784d..143fc607f 100755
 --- a/docs/guides/grpo.md
 +++ b/docs/guides/grpo.md
 @@ -200,6 +200,16 @@ uv run examples/run_grpo.py \
@@ -45,10 +45,10 @@ index 4d7d992ac..7bedab6c6 100755
  
  Given two datasets:
 diff --git a/examples/run_grpo.py b/examples/run_grpo.py
-index ca84cfdc3..b37f465ab 100644
+index bc1f3a202..9e5645145 100644
 --- a/examples/run_grpo.py
 +++ b/examples/run_grpo.py
-@@ -178,12 +178,6 @@ def main() -> None:
+@@ -201,12 +201,6 @@ def main() -> None:
                          "reward_scaling is not supported with async GRPO"
                      )
  
@@ -62,10 +62,10 @@ index ca84cfdc3..b37f465ab 100644
  
                  print("🚀 Running async GRPO training")
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index a52bf3965..6e0453855 100644
+index c8d15f3e9..c77d4b85a 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -16,6 +16,7 @@ import json
+@@ -17,6 +17,7 @@ import math
  import os
  import time
  import warnings
@@ -73,7 +73,7 @@ index a52bf3965..6e0453855 100644
  from concurrent.futures import Future, ThreadPoolExecutor
  from contextlib import nullcontext
  from dataclasses import dataclass, fields
-@@ -668,10 +669,19 @@ def setup(
+@@ -888,10 +889,19 @@ def setup(
          dataloader_batch_size = data_config["num_prompts_per_dataloader"]
      else:
          dataloader_batch_size = num_prompts_per_step
@@ -93,7 +93,7 @@ index a52bf3965..6e0453855 100644
          num_prompts_per_step = int(num_prompts_per_step * batch_multiplier)
          dataloader_batch_size = int(dataloader_batch_size * batch_multiplier)
      else:
-@@ -687,7 +697,16 @@ def setup(
+@@ -907,7 +917,16 @@ def setup(
          )
  
      # Validate number of prompts per step
@@ -111,7 +111,7 @@ index a52bf3965..6e0453855 100644
          assert num_prompts_per_step % dataloader_batch_size == 0, (
              "Expected num_prompts_per_step to be a multiple of num_prompts_per_dataloader, "
              f"but got {num_prompts_per_step} and {dataloader_batch_size}. "
-@@ -696,10 +715,10 @@ def setup(
+@@ -916,10 +935,10 @@ def setup(
          )
  
      # Load train dataset
@@ -124,7 +124,7 @@ index a52bf3965..6e0453855 100644
              shuffle=data_config["shuffle"],
              collate_fn=rl_collate_fn,
              drop_last=True,
-@@ -713,11 +732,17 @@ def setup(
+@@ -933,11 +952,17 @@ def setup(
          # Initialize dataloaders
          dataloaders = {}
          for task_name, task_dataset in dataset.items():
@@ -144,7 +144,7 @@ index a52bf3965..6e0453855 100644
                  flush=True,
              )
  
-@@ -732,7 +757,7 @@ def setup(
+@@ -952,7 +977,7 @@ def setup(
              dataloaders=dataloaders,
          )
      else:
@@ -153,7 +153,7 @@ index a52bf3965..6e0453855 100644
          train_sample_count = len(dataloader)
          print(
              f"  ✓ Training dataloader loaded with {train_sample_count} samples",
-@@ -4261,6 +4286,25 @@ def grpo_train(
+@@ -4955,6 +4980,25 @@ def grpo_train(
          shutdown_environments(task_to_env, val_task_to_env)
  
  
@@ -179,35 +179,48 @@ index a52bf3965..6e0453855 100644
  def validate(
      policy_generation: GenerationInterface,
      val_dataloader: Optional[StatefulDataLoader],
-@@ -4307,12 +4351,17 @@ def validate(
+@@ -4985,19 +5029,29 @@ def validate(
          )
  
          total_rewards = []
 +        total_task_names = []
-         total_lengths = []
+         # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
+         total_length_tokens = 0.0
          all_message_logs = []  # Collect all message logs
          all_frame_metrics = []  # Per-sample Apertus 2 frame counts, if any
  
 +        # None validates on everything in the validation datasets
-+        max_val_samples = master_config.grpo.max_val_samples
-         max_batches = (
--            master_config.grpo.max_val_samples // master_config.grpo.val_batch_size
+         max_val_samples = master_config.grpo.max_val_samples
+         val_batch_size = master_config.grpo.val_batch_size
+         # Include the partial final batch, then trim it to the prompt cap.
+-        max_batches = -(-max_val_samples // val_batch_size)
++        max_batches = (
 +            len(val_dataloader)
 +            if max_val_samples is None
-+            else max_val_samples // master_config.grpo.val_batch_size
-         )
++            else -(-max_val_samples // val_batch_size)
++        )
          for batch_idx, val_batch in enumerate(val_dataloader):
              if batch_idx >= max_batches:
-@@ -4401,6 +4450,8 @@ def validate(
-                 )
+                 break
+-            num_left = max_val_samples - batch_idx * val_batch_size
++            num_left = (
++                val_batch.size
++                if max_val_samples is None
++                else max_val_samples - batch_idx * val_batch_size
++            )
+             if val_batch.size > num_left:
+                 val_batch = val_batch.slice(0, num_left)
  
-             total_rewards.extend(val_batch["total_reward"].tolist())
+@@ -5093,6 +5147,8 @@ def validate(
+             total_length_tokens += gen_metrics["mean_gen_tokens_per_sample"] * len(
+                 batch_rewards
+             )
 +            if "task_name" in val_batch:
 +                total_task_names.extend(val_batch["task_name"])
-             total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
              if "frame_metrics" in val_batch:
                  all_frame_metrics.extend(val_batch["frame_metrics"])
-@@ -4449,6 +4500,8 @@ def validate(
+ 
+@@ -5138,6 +5194,8 @@ def validate(
          }
          if pass_k is not None:
              val_metrics["pass_k"] = pass_k
@@ -216,7 +229,7 @@ index a52bf3965..6e0453855 100644
          for name in all_frame_metrics[0] if all_frame_metrics else ():
              val_metrics[f"frames/{name}"] = sum(
                  metrics[name] for metrics in all_frame_metrics
-@@ -4476,6 +4529,8 @@ def validate(
+@@ -5165,6 +5223,8 @@ def validate(
      # Print summary of validation results
      print("\n📊 Validation Results:")
      print(f"    • Accuracy: {accuracy:.4f}")
@@ -225,7 +238,7 @@ index a52bf3965..6e0453855 100644
      print(f"    • Average response length: {avg_length:.1f} tokens")
      print(f"    • Samples processed: {len(total_rewards)}", flush=True)
  
-@@ -4490,6 +4545,8 @@ def validate(
+@@ -5179,6 +5239,8 @@ def validate(
              "content": all_message_logs,
              "rewards": total_rewards,
          }
@@ -234,7 +247,7 @@ index a52bf3965..6e0453855 100644
          if all_frame_metrics:
              val_log_data["frame_metrics"] = all_frame_metrics
          logger.log_batched_dict_as_jsonl(val_log_data, f"val_data_step{step}.jsonl")
-@@ -5361,6 +5418,15 @@ def async_grpo_train(
+@@ -6060,6 +6122,15 @@ def async_grpo_train(
                      print(
                          f"  📊 Rewards stats: min={rewards.min():.4f}, max={rewards.max():.4f}, mean={rewards.mean():.4f}, std={rewards.std():.4f}"
                      )
@@ -250,37 +263,29 @@ index a52bf3965..6e0453855 100644
  
                  # Prepare training data (same as sync version)
                  with (
-@@ -5994,10 +6060,21 @@ def async_grpo_train(
+@@ -6757,9 +6828,14 @@ def async_grpo_train(
                          )
                          dataloader_snapshot = collector_checkpoint["dataloader"]
                          rollouts_state = collector_checkpoint["rollouts"]
--                        torch.save(
--                            dataloader_snapshot["dataloader_state"],
--                            os.path.join(checkpoint_path, "train_dataloader.pt"),
+-                        save_dataloader_state(
+-                            dataloader_snapshot["dataloader_state"], checkpoint_path
 -                        )
 +                        dataloader_state = dataloader_snapshot["dataloader_state"]
 +                        if master_config.data["use_multiple_dataloader"]:
 +                            for task_name, task_state in dataloader_state.items():
-+                                torch.save(
-+                                    task_state,
-+                                    os.path.join(
-+                                        checkpoint_path,
-+                                        f"train_dataloader_{task_name}.pt",
-+                                    ),
++                                save_dataloader_state(
++                                    task_state, checkpoint_path, suffix=f"_{task_name}"
 +                                )
 +                        else:
-+                            torch.save(
-+                                dataloader_state,
-+                                os.path.join(checkpoint_path, "train_dataloader.pt"),
-+                            )
++                            save_dataloader_state(dataloader_state, checkpoint_path)
                          _save_async_replay_buffer_checkpoint(
                              replay_buffer,
                              checkpoint_path,
 diff --git a/nemo_rl/data/__init__.py b/nemo_rl/data/__init__.py
-index 113fa926c..b77f18e9a 100644
+index be58d5b37..0a3c427ad 100644
 --- a/nemo_rl/data/__init__.py
 +++ b/nemo_rl/data/__init__.py
-@@ -83,7 +83,9 @@ class DataConfig(TypedDict):
+@@ -99,7 +99,9 @@ class DataConfig(TypedDict):
      # multiple dataloader configs
      # currently only supported for GRPO
      use_multiple_dataloader: NotRequired[bool]
@@ -355,21 +360,21 @@ index ddef3fdf1..af945ff3f 100644
 +            for task_name, dataloader in self.dataloaders.items()
 +        }
 diff --git a/tests/unit/algorithms/test_grpo.py b/tests/unit/algorithms/test_grpo.py
-index f13652600..0ff141202 100644
+index 4a1dc273c..95e93cc3e 100644
 --- a/tests/unit/algorithms/test_grpo.py
 +++ b/tests/unit/algorithms/test_grpo.py
-@@ -47,6 +47,7 @@ from nemo_rl.algorithms.grpo import (
-     _initial_grpo_save_state,
-     _initial_policy_generation_stale,
+@@ -56,6 +56,7 @@ from nemo_rl.algorithms.grpo import (
+     _log_mixed_rewards_and_advantages_information,
+     _logprob_sample_mask,
      _maybe_restore_async_replay_buffer_checkpoint,
 +    _mean_by_task,
      _needs_hf_refit_handshake,
+     _raise_if_length_penalty_enabled_without_nemo_gym,
      _raise_if_reward_penalties_enabled_without_nemo_gym,
-     _resolve_logprob_skip_flags,
-@@ -6645,3 +6646,14 @@ def test_grpo_train_sync_logs_data_plane_metrics_before_committing_the_step(
-         if f"data_plane/{scope}/breakdown" in c.args
-     ], "the per-op breakdown table was not logged"
-     client.close()
+@@ -9705,3 +9706,14 @@ def test_trainers_never_let_over_length_prompts_vote(
+     counterfactual = all_rows[response] / all_rows[response].var(correction=0).sqrt()
+     assert counterfactual.abs().max().item() == pytest.approx(2.236, abs=1e-3)
+     assert not torch.allclose(counterfactual[:2], advantages[0][response[0]])
 +
 +
 +def test_mean_by_task_averages_each_task():
@@ -434,5 +439,5 @@ index cd276cf6c..15394cc4b 100644
 +    batch = next(iter(dataloaders["dataloader2"]))
 +    assert [message[0]["content"] for message in batch["message_log"]] == ["4", "5"]
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

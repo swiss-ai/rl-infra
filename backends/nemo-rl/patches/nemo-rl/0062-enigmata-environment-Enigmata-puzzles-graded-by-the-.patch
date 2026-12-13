@@ -1,11 +1,10 @@
-From eac46efa8946b254501f12cdd91adf28218572c4 Mon Sep 17 00:00:00 2001
+From 4e10fa27790d5609d2ea9dd7e5ff93d23c8d879d Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 07:49:03 +0900
-Subject: [PATCH 57/61] enigmata environment: Enigmata puzzles graded by the
- tasks' own verifiers
+Subject: [PATCH] enigmata environment: Enigmata puzzles graded by the tasks'
+ own verifiers
 
 A native environment, so a run can mix it with the math and multiple-choice environments. Each row's ground truth is a JSON object {task, difficulty, answer, meta} from the Enigmata generator; the verifier of that task (imported from an Enigmata checkout, env.enigmata.repo_dir) grades the claim frame, or the reply when the claim is empty (fallback_frame). Verifiers run in Ray worker actors under a per-call alarm (timeout_s); exceptions and timeouts score 0 and are counted; a hung worker is replaced after hard_timeout_s. Optional per-sample stats file (stats_path).
-
 ---
  nemo_rl/distributed/actor_environments.py    |   1 +
  nemo_rl/environments/enigmata_environment.py | 431 +++++++++++++++++++
@@ -14,10 +13,10 @@ A native environment, so a run can mix it with the math and multiple-choice envi
  create mode 100644 nemo_rl/environments/enigmata_environment.py
 
 diff --git a/nemo_rl/distributed/actor_environments.py b/nemo_rl/distributed/actor_environments.py
-index ff758b6e2..11ee8c945 100644
+index 77040eed6..2e3172697 100644
 --- a/nemo_rl/distributed/actor_environments.py
 +++ b/nemo_rl/distributed/actor_environments.py
-@@ -74,6 +74,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
+@@ -89,6 +89,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
      "nemo_rl.environments.llm_judge_environment.LLMJudgeEnvironment": None,
      "nemo_rl.environments.vlm_environment.VLMEnvironment": None,
      "nemo_rl.environments.code_environment.CodeEnvironment": None,
@@ -477,5 +476,5 @@ index 53f6c74d1..fc7b93d58 100644
          "actor_class_fqn": "nemo_rl.environments.vlm_environment.VLMEnvironment",
      },
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

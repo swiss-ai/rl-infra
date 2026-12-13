@@ -1,4 +1,4 @@
-From 9fd3aab1e73b9c26b4c8f4e3207ca6cf60b7573e Mon Sep 17 00:00:00 2001
+From 73337b3ea5d01ccfb54cf5a0f6cde56c9cd21998 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Thu, 8 Oct 2026 17:40:39 +0200
 Subject: [PATCH] ray.sub: run on CSCS Alps (container engine, single srun,
@@ -16,14 +16,14 @@ Subject: [PATCH] ray.sub: run on CSCS Alps (container engine, single srun,
 
 Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
 ---
- ray.sub | 83 ++++++++++++++++++++++++++++++++++++++++++++++++++-------
- 1 file changed, 73 insertions(+), 10 deletions(-)
+ ray.sub | 82 ++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 73 insertions(+), 9 deletions(-)
 
 diff --git a/ray.sub b/ray.sub
-index 7237cbe1a..9b189cdec 100644
+index 79982f07f..5a6b813d6 100644
 --- a/ray.sub
 +++ b/ray.sub
-@@ -96,8 +96,8 @@ detect_cpus_per_node() {
+@@ -107,8 +107,8 @@ detect_cpus_per_node() {
  # User defined variables
  ########################################################
  export OMP_NUM_THREADS=${OMP_NUM_THREADS:-16}
@@ -33,8 +33,8 @@ index 7237cbe1a..9b189cdec 100644
 +MOUNTS=${MOUNTS:-}
  COMMAND=${COMMAND:-}  # This is a script relative to the SLURM_SUBMIT_DIR. If left empty, it will leave the cluster idle after it's brought up.
  SETUP_COMMAND=${SETUP_COMMAND:-}  # Setup commands to run on all nodes before starting Ray.
- ########################################################
-@@ -219,11 +219,25 @@ else
+ NRL_MOUNT_HOST_ENROOT=${NRL_MOUNT_HOST_ENROOT:-}  # Set to 1 to bind-mount the compute node's enroot into the training container (see the block after GRES detection).
+@@ -319,11 +319,25 @@ if [[ "${NRL_MOUNT_HOST_ENROOT:-}" == "1" ]]; then
  fi
  
  COMMON_SRUN_ARGS="$GRES_ARG"
@@ -65,7 +65,7 @@ index 7237cbe1a..9b189cdec 100644
  # Pass partition/account explicitly for overlapping srun calls.
  COMMON_SRUN_ARGS+=" -p $SLURM_JOB_PARTITION"
  COMMON_SRUN_ARGS+=" -A $SLURM_JOB_ACCOUNT"
-@@ -855,21 +869,60 @@ else
+@@ -1219,9 +1233,49 @@ else
    echo "[INFO] SANDBOX_CONTAINER or SANDBOX_COMMAND not defined, skipping sandbox startup"
  fi
  
@@ -116,20 +116,16 @@ index 7237cbe1a..9b189cdec 100644
  SRUN_PIDS["ray-head"]=$!
  
  # Start the Ray workers (all nodes except the head) with a single batched srun, so
- # the number of srun/slurmctld RPCs stays constant regardless of node count. In
+@@ -1229,7 +1283,7 @@ SRUN_PIDS["ray-head"]=$!
  # single-node mode there are no workers: the head already registers its GPUs as Ray
  # resources.
--_num_workers=$((SLURM_JOB_NUM_NODES - 1))
  if [[ $_num_workers -gt 0 ]]; then
-   # srun -o with %t produces per-task log files; zero-pad to the worker-count
-   # width so ray-worker-*.log filenames sort naturally (e.g. ray-worker-007.log).
-   _task_digits=${#_num_workers}
 -  srun $COMMON_SRUN_ARGS --container-name=ray-worker --exact \
 +  srun $COMMON_SRUN_ARGS $WORKER_CONTAINER_ARGS --exact \
      --nodes=$_num_workers \
      --ntasks=$_num_workers \
      --ntasks-per-node=1 \
-@@ -882,6 +935,7 @@ if [[ $_num_workers -gt 0 ]]; then
+@@ -1242,6 +1296,7 @@ if [[ $_num_workers -gt 0 ]]; then
  else
    echo "[INFO] Single-node mode: head node is the only compute node, no workers to launch"
  fi
@@ -137,7 +133,7 @@ index 7237cbe1a..9b189cdec 100644
  
  # Wait for the head container to report, via a shared-FS file, that the Ray head
  # GCS is ready.
-@@ -900,6 +954,15 @@ if [[ -n "$COMMAND" ]]; then
+@@ -1260,6 +1315,15 @@ if [[ -n "$COMMAND" ]]; then
    # during bringup (e.g. a failed node), signal ENDED and stop promptly instead of
    # stalling until the head's 30-min worker deadline. check_srun_processes isn't used
    # here because it also watches the head, whose exit is the normal success path.
@@ -154,5 +150,5 @@ index 7237cbe1a..9b189cdec 100644
    while kill -0 "${SRUN_PIDS["ray-head"]}" 2>/dev/null; do
      for _name in ray-workers sandbox; do
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

@@ -171,8 +171,8 @@ refers to `frames.<dataset>` and run files override those keys.
 
 ## Developing NeMo-RL changes
 
-The NeMo-RL a run uses is the swiss-ai fork at the commit in `backends/nemo-rl/env/pin`, the PRs
-listed there and the patches in `backends/nemo-rl/patches/ray-sub/` and `backends/nemo-rl/patches/nemo-rl/`,
+The NeMo-RL a run uses is upstream NeMo-RL at the commit in `backends/nemo-rl/env/pin`, the PRs listed there and the
+patches in `backends/nemo-rl/patches/nemo-rl-prs/` (swiss-ai fork PRs), `patches/ray-sub/` and `patches/nemo-rl/`,
 applied in order by `backends/nemo-rl/setup/setup.sh` into `~/projects/nemo-rl-apertus2`. A fresh clone of this repository
 needs nothing else. Work on NeMo-RL in a clone of your own and keep that shared one as setup made it:
 
@@ -195,7 +195,7 @@ clone you tested on.
 
 The container image (`backends/nemo-rl/env/edf.toml.template`) contains every Python environment NeMo-RL
 needs: the driver venv and one prebuilt venv per Ray worker type (policy training, vLLM generation, ...).
-`backends/nemo-rl/env/pin` records the commits of the swiss-ai NeMo-RL fork, Megatron-LM, Megatron-Bridge, Gym
+`backends/nemo-rl/env/pin` records the commits of NeMo-RL, Megatron-LM, Megatron-Bridge, Gym
 and the vLLM model files. `backends/nemo-rl/setup/setup.sh`, which `run.sh` runs at every launch, clones them at
 those commits and applies the patches; the container mounts the NeMo-RL clone over `/opt/nemo-rl`, where the
 image's venvs expect the source. Packages the image lacks go into an overlay on `PYTHONPATH` (`backends/nemo-rl/job/pydeps.sh`).

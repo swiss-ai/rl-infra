@@ -1,13 +1,12 @@
-From 7296f90ac05a3565596ffb92e84cf9ca538cf01b Mon Sep 17 00:00:00 2001
+From 76297cc49341a108c112c552e12522e5eefabebe Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 14 Nov 2026 08:42:42 +0900
-Subject: [PATCH 60/61] ScienceWorld workers: JVM without perf data, log on
- stderr, start retried
+Subject: [PATCH] ScienceWorld workers: JVM without perf data, log on stderr,
+ start retried
 
 launch_gateway takes the first line of the JVM's stdout as its port. In job 1276579 a JVM printed a
 /tmp/hsperfdata lock warning there first, the worker failed to start and the rollout died. The JVM now
 runs with -XX:-UsePerfData and -Xlog:all=warning:stderr, and a failed start is retried twice.
-
 ---
  .../environments/scienceworld_environment.py  | 43 ++++++++++++-------
  1 file changed, 28 insertions(+), 15 deletions(-)
@@ -67,5 +66,5 @@ index f64e3e906..afada05ef 100644
              gateway_parameters=GatewayParameters(auto_field=True, port=port)
          )
 -- 
-2.51.0
+2.39.3 (Apple Git-146)
 

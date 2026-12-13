@@ -1,4 +1,4 @@
-From 0d14adeb3319abf1a81762e61e2e1169a826dc70 Mon Sep 17 00:00:00 2001
+From c9a728b5a6d0dc46025cc637bebeadae775b338a Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sun, 1 Nov 2026 06:11:16 +0900
 Subject: [PATCH] Apertus 2 format: encode prompts to IDs and grade one output
@@ -21,29 +21,29 @@ token IDs can split safely. Selected by config, so other models are unchanged.
  nemo_rl/environments/math_environment.py      | 145 ++++++++++----
  nemo_rl/experience/rollouts.py                |  39 +++-
  nemo_rl/models/generation/interfaces.py       |   2 +
- nemo_rl/models/generation/vllm/vllm_worker.py |   7 +
+ nemo_rl/models/generation/vllm/vllm_worker.py |  11 ++
  pyrefly.toml                                  |   1 +
  tests/unit/data/test_apertus2_format.py       | 171 +++++++++++++++++
  .../environments/test_math_environment.py     |  73 +++++++
  .../unit/reference_configs/grpo_math_1B.yaml  |   2 +
- 12 files changed, 654 insertions(+), 35 deletions(-)
+ 12 files changed, 658 insertions(+), 35 deletions(-)
  create mode 100644 nemo_rl/data/apertus2_format.py
  create mode 100644 tests/unit/data/test_apertus2_format.py
 
 diff --git a/examples/configs/grpo_math_1B.yaml b/examples/configs/grpo_math_1B.yaml
-index 35f1d8a05..e4aa7fc98 100644
+index f79305550..566fcc051 100644
 --- a/examples/configs/grpo_math_1B.yaml
 +++ b/examples/configs/grpo_math_1B.yaml
-@@ -418,6 +418,8 @@ policy:
+@@ -496,6 +496,8 @@ policy:
      val_top_p: ${.top_p}
      val_top_k: ${.top_k}
      stop_token_ids: null
 +    # null, or "apertus2": block the format's forbidden token IDs and split outputs into frames (needs env.math.reward_frame)
 +    output_format: null
      stop_strings: null
-     # null = topology default (IPC colocated, NCCL non-colocated). For
-     # non-colocated Megatron generation it selects the packed collective; use
-@@ -556,6 +558,8 @@ env:
+     # Prefill/decode disaggregation: split each rollout replica into context
+     # (prefill) and generation (decode) engines, fronted by servers that expose
+@@ -673,6 +675,8 @@ env:
    math:
      num_workers: 8
      math_verify_impl: "hf_math_verify"
@@ -53,27 +53,27 @@ index 35f1d8a05..e4aa7fc98 100644
  logger:
    log_dir: "logs"  # Base directory for all logs
 diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
-index 18e0677bd..a52bf3965 100644
+index 34170996c..c8d15f3e9 100644
 --- a/nemo_rl/algorithms/grpo.py
 +++ b/nemo_rl/algorithms/grpo.py
-@@ -4309,6 +4309,7 @@ def validate(
-         total_rewards = []
-         total_lengths = []
+@@ -4988,6 +4988,7 @@ def validate(
+         # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
+         total_length_tokens = 0.0
          all_message_logs = []  # Collect all message logs
 +        all_frame_metrics = []  # Per-sample Apertus 2 frame counts, if any
  
-         max_batches = (
-             master_config.grpo.max_val_samples // master_config.grpo.val_batch_size
-@@ -4401,6 +4402,8 @@ def validate(
- 
-             total_rewards.extend(val_batch["total_reward"].tolist())
-             total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
+         max_val_samples = master_config.grpo.max_val_samples
+         val_batch_size = master_config.grpo.val_batch_size
+@@ -5092,6 +5093,8 @@ def validate(
+             total_length_tokens += gen_metrics["mean_gen_tokens_per_sample"] * len(
+                 batch_rewards
+             )
 +            if "frame_metrics" in val_batch:
 +                all_frame_metrics.extend(val_batch["frame_metrics"])
  
              # Collect message logs for later display
              to_env = [
-@@ -4446,6 +4449,10 @@ def validate(
+@@ -5135,6 +5138,10 @@ def validate(
          }
          if pass_k is not None:
              val_metrics["pass_k"] = pass_k
@@ -84,7 +84,7 @@ index 18e0677bd..a52bf3965 100644
  
          # Print sample conversations only once at the end of validation
          try:
-@@ -4483,6 +4490,8 @@ def validate(
+@@ -5172,6 +5179,8 @@ def validate(
              "content": all_message_logs,
              "rewards": total_rewards,
          }
@@ -280,18 +280,18 @@ index 000000000..73a2ed660
 +        "undeclared_call": float(output.has_call),
 +    }
 diff --git a/nemo_rl/data/processors.py b/nemo_rl/data/processors.py
-index 4c1439a3a..3573b72ec 100644
+index ac905d418..11b9c6370 100644
 --- a/nemo_rl/data/processors.py
 +++ b/nemo_rl/data/processors.py
-@@ -30,6 +30,7 @@ from nemo_rl.data.interfaces import (
+@@ -32,6 +32,7 @@ from nemo_rl.data.interfaces import (
      TaskDataSpec,
      VLMMessageLogType,
  )
 +from nemo_rl.data.apertus2_format import encode_prompt
  from nemo_rl.data.llm_message_utils import get_formatted_message_log
- 
- TokenizerType = PreTrainedTokenizerBase
-@@ -622,6 +623,60 @@ def math_hf_data_processor(
+ from nemo_rl.data.multimodal_utils import VIDEO_CONTENT_TYPES
+ from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
+@@ -614,6 +615,60 @@ def math_hf_data_processor(
      return output
  
  
@@ -352,14 +352,14 @@ index 4c1439a3a..3573b72ec 100644
  def vlm_hf_data_processor(
      datum_dict: dict[str, Any],
      task_data_spec: TaskDataSpec,
-@@ -1014,6 +1069,7 @@ PROCESSOR_REGISTRY: Dict[str, TaskDataProcessFnCallable] = cast(
+@@ -1129,6 +1184,7 @@ PROCESSOR_REGISTRY: Dict[str, TaskDataProcessFnCallable] = cast(
      Dict[str, TaskDataProcessFnCallable],
      {
          "default": math_hf_data_processor,
 +        "apertus2_math_data_processor": apertus2_math_data_processor,
          "helpsteer3_data_processor": helpsteer3_data_processor,
          "kd_data_processor": kd_data_processor,
-         "math_data_processor": math_data_processor,
+         "chat_kd_processor": chat_kd_processor,
 diff --git a/nemo_rl/environments/math_environment.py b/nemo_rl/environments/math_environment.py
 index e453f3b3b..8874fec8c 100644
 --- a/nemo_rl/environments/math_environment.py
@@ -547,10 +547,10 @@ index e453f3b3b..8874fec8c 100644
              {
                  "role": "environment",
 diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
-index 38a518d16..4038c8c8b 100644
+index 3872066f2..6c6fdbfc8 100644
 --- a/nemo_rl/experience/rollouts.py
 +++ b/nemo_rl/experience/rollouts.py
-@@ -35,6 +35,7 @@ from transformers import PreTrainedTokenizerBase
+@@ -36,6 +36,7 @@ from transformers import PreTrainedTokenizerBase
  from wandb import Table
  
  from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
@@ -558,7 +558,7 @@ index 38a518d16..4038c8c8b 100644
  from nemo_rl.data.interfaces import (
      DatumSpec,
      FlatMessagesType,
-@@ -740,6 +741,12 @@ async def generate_responses_async(
+@@ -809,6 +810,12 @@ async def generate_responses_async(
          "generation backend must also implement generate_async."
      )
  
@@ -571,7 +571,7 @@ index 38a518d16..4038c8c8b 100644
      # Use async generation with per-sample streaming
      collected_indexed_outputs: list[
          tuple[int, BatchedDataDict[GenerationOutputSpec]]
-@@ -781,7 +788,10 @@ async def generate_responses_async(
+@@ -850,7 +857,10 @@ async def generate_responses_async(
          generated_part = full_output[input_len:total_length]
          generated_ids.append(generated_part)
  
@@ -583,7 +583,7 @@ index 38a518d16..4038c8c8b 100644
  
      # Append to message log
      for i, (text, input_length, total_length) in enumerate(
-@@ -797,6 +807,12 @@ async def generate_responses_async(
+@@ -866,6 +876,12 @@ async def generate_responses_async(
              assistant_message["generation_logprobs"] = generation_outputs["logprobs"][
                  i, input_length:total_length
              ]
@@ -596,7 +596,7 @@ index 38a518d16..4038c8c8b 100644
          if "routed_experts" in generation_outputs:
              routed_experts = generation_outputs["routed_experts"][i]
              prefix_length = _attach_routed_experts_to_message_log_prefix(
-@@ -857,7 +873,9 @@ def calculate_rewards(
+@@ -926,7 +942,9 @@ def calculate_rewards(
      """
      # Extract message logs for environment (most recent interaction)
      to_env = [
@@ -607,7 +607,7 @@ index 38a518d16..4038c8c8b 100644
          for i in range(len(batch["message_log"]))
      ]
      task_names = batch["task_name"]
-@@ -1357,6 +1375,7 @@ async def run_sample_multi_turn_rollout(
+@@ -1426,6 +1444,7 @@ async def run_sample_multi_turn_rollout(
      terminated = False
      truncated = False
      max_turns_reached = False
@@ -615,7 +615,7 @@ index 38a518d16..4038c8c8b 100644
  
      # Track per-turn metrics
      turn_gen_tokens = []
-@@ -1450,6 +1469,8 @@ async def run_sample_multi_turn_rollout(
+@@ -1519,6 +1538,8 @@ async def run_sample_multi_turn_rollout(
              total_reward += sum(float(r[0].item()) for r in env_output.rewards.values())
          else:
              total_reward += float(env_output.rewards[0].item())
@@ -624,7 +624,7 @@ index 38a518d16..4038c8c8b 100644
          # Check termination
          terminated = env_output.terminateds[0].item()
          env_obs_content = env_output.observations[0]["content"]
-@@ -1527,6 +1548,7 @@ async def run_sample_multi_turn_rollout(
+@@ -1596,6 +1617,7 @@ async def run_sample_multi_turn_rollout(
          "max_gen_tokens_per_turn": max_gen_tokens_per_turn,
          # Pass-through per-worker per-turn accounting for aggregation at batch level
          "per_worker_token_counts": per_worker_token_counts,
@@ -632,7 +632,7 @@ index 38a518d16..4038c8c8b 100644
      }
  
      return final_sample_state, sample_metrics
-@@ -1595,6 +1617,14 @@ def _aggregate_multi_turn_rollout_metrics(
+@@ -1664,6 +1686,14 @@ def _aggregate_multi_turn_rollout_metrics(
          "min_total_reward": min(m["total_reward"] for m in all_sample_metrics),
      }
  
@@ -647,7 +647,7 @@ index 38a518d16..4038c8c8b 100644
      if "per_worker_token_counts" in all_sample_metrics[0]:
          per_worker_token_counts = {}
          for sample_metrics in all_sample_metrics:
-@@ -1697,6 +1727,11 @@ async def _run_multi_turn_rollout_async(
+@@ -1766,6 +1796,11 @@ async def _run_multi_turn_rollout_async(
          }
      )
  
@@ -660,20 +660,20 @@ index 38a518d16..4038c8c8b 100644
      # use zero for samples that do not expose a given reward component.
      reward_component_keys = sorted(
 diff --git a/nemo_rl/models/generation/interfaces.py b/nemo_rl/models/generation/interfaces.py
-index 7b5460f8e..000b15d42 100644
+index 431f7fe98..eee45adf2 100644
 --- a/nemo_rl/models/generation/interfaces.py
 +++ b/nemo_rl/models/generation/interfaces.py
-@@ -232,6 +232,8 @@ class GenerationConfig(TypedDict):
-     stop_token_ids: list[int] | None
+@@ -275,6 +275,8 @@ class GenerationConfig(TypedDict):
      stop_strings: list[str] | None
      bad_words: NotRequired[list[str] | None]
+     ignore_eos: NotRequired[bool]
 +    # "apertus2" blocks the format's forbidden token IDs and splits outputs into frames.
 +    output_format: NotRequired[str | None]
      colocated: NotRequired[ColocationConfig]
      port_range_low: NotRequired[int]
      port_range_high: NotRequired[int]
 diff --git a/nemo_rl/models/generation/vllm/vllm_worker.py b/nemo_rl/models/generation/vllm/vllm_worker.py
-index 3f5ee705e..b5553717c 100644
+index 12ae3cdc3..987b9dd7f 100644
 --- a/nemo_rl/models/generation/vllm/vllm_worker.py
 +++ b/nemo_rl/models/generation/vllm/vllm_worker.py
 @@ -24,6 +24,7 @@ import ray
@@ -684,7 +684,18 @@ index 3f5ee705e..b5553717c 100644
  from nemo_rl.distributed.batched_data_dict import BatchedDataDict
  from nemo_rl.distributed.refit_watchdog import RefitAborted, is_refit_abort
  from nemo_rl.distributed.virtual_cluster import (
-@@ -459,6 +460,11 @@ class BaseVllmGenerationWorker:
+@@ -303,6 +304,10 @@ def _configure_nvfp4_pertoken_engine_kwargs(
+ 
+ # Use a base class to share some functions to avoid code duplication.
+ class BaseVllmGenerationWorker:
++    # Set by _init_config; defaults for workers built without it (tests, chat-server hosts).
++    is_apertus2: bool = False
++    allowed_token_ids: Optional[list[int]] = None
++
+     def __repr__(self) -> str:
+         """Customizes the actor's prefix in the Ray logs.
+ 
+@@ -520,6 +525,11 @@ class BaseVllmGenerationWorker:
          """Lightweight config setup. No model loading, no heavy imports."""
          self.cfg = config
          self.model_name = self.cfg["model_name"]
@@ -696,7 +707,7 @@ index 3f5ee705e..b5553717c 100644
          # Refined from the model's expert count in _load_model.
          self.routed_experts_dtype = ROUTED_EXPERTS_FALLBACK_DTYPE
          self.tensor_parallel_size = self.cfg["vllm_cfg"]["tensor_parallel_size"]
-@@ -826,6 +832,7 @@ class BaseVllmGenerationWorker:
+@@ -914,6 +924,7 @@ class BaseVllmGenerationWorker:
              include_stop_str_in_output=True,
              bad_words=self.cfg.get("bad_words"),
              ignore_eos=self.cfg.get("ignore_eos", False),
@@ -705,17 +716,17 @@ index 3f5ee705e..b5553717c 100644
  
      def start_gpu_profiling(self) -> None:
 diff --git a/pyrefly.toml b/pyrefly.toml
-index 4da90a30b..284097c88 100644
+index 788b48d72..5794bcfdd 100644
 --- a/pyrefly.toml
 +++ b/pyrefly.toml
-@@ -75,6 +75,7 @@ project-includes = [
-   "nemo_rl/algorithms/x_token/__init__.py",
+@@ -95,6 +95,7 @@ project-includes = [
+   "nemo_rl/algorithms/x_token/token_aligner.py",
    "nemo_rl/algorithms/x_token/utils.py",
    "nemo_rl/data/__init__.py",
 +  "nemo_rl/data/apertus2_format.py",
    "nemo_rl/data/chat_templates.py",
-   "nemo_rl/data/collate_fn.py",
-   "nemo_rl/data/dataloader.py",
+   "nemo_rl/data/chat_utils.py",
+   "nemo_rl/data/cross_tokenizer/__init__.py",
 diff --git a/tests/unit/data/test_apertus2_format.py b/tests/unit/data/test_apertus2_format.py
 new file mode 100644
 index 000000000..1f951e8e3
@@ -982,18 +993,18 @@ index 458f1ab55..8685dca51 100644
 +            )
 +        )
 diff --git a/tests/unit/reference_configs/grpo_math_1B.yaml b/tests/unit/reference_configs/grpo_math_1B.yaml
-index 4f8afce71..c597aa506 100644
+index 8e59aee6f..f01699a20 100644
 --- a/tests/unit/reference_configs/grpo_math_1B.yaml
 +++ b/tests/unit/reference_configs/grpo_math_1B.yaml
-@@ -393,6 +393,7 @@ policy:
+@@ -447,6 +447,7 @@ policy:
      val_top_p: ${.top_p}
      val_top_k: ${.top_k}
      stop_token_ids: null
 +    output_format: null
      stop_strings: null
-     # null = topology default (IPC colocated, NCCL non-colocated). For
-     # non-colocated Megatron generation it selects the packed collective; use
-@@ -528,6 +529,7 @@ env:
+     disaggregation:
+       enabled: false
+@@ -599,6 +600,7 @@ env:
    math:
      num_workers: 8
      math_verify_impl: "hf_math_verify"
@@ -1002,5 +1013,5 @@ index 4f8afce71..c597aa506 100644
  logger:
    log_dir: "logs"  # Base directory for all logs
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

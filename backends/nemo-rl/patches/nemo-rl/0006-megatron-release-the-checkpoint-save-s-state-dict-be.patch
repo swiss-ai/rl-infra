@@ -1,4 +1,4 @@
-From bec1ef97c28a7e395f171db0959d332fbde6506e Mon Sep 17 00:00:00 2001
+From 28c68bb22929190962ac2310a91262e60d6e0ee9 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Sat, 17 Oct 2026 22:22:03 +0200
 Subject: [PATCH] megatron: release the checkpoint save's state dict before the
@@ -17,10 +17,10 @@ Co-Authored-By: Claude Opus 5.5 (1M context) <noreply@anthropic.com>
  1 file changed, 10 insertions(+)
 
 diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-index bd1fb2077..a2c2212dd 100644
+index 4de26bcf3..573db3305 100644
 --- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
 +++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
-@@ -4661,6 +4661,16 @@ class MegatronPolicyWorkerImpl(
+@@ -5274,6 +5274,16 @@ class MegatronPolicyWorkerImpl(
              if not is_training:
                  self.model.train()
  
@@ -38,5 +38,5 @@ index bd1fb2077..a2c2212dd 100644
              print(f"Failed to save checkpoint to {weights_path}: {e}")
              raise
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

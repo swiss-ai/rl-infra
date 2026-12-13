@@ -1,4 +1,4 @@
-From 1604f849114f986a94b8da640fe88d80014a38ad Mon Sep 17 00:00:00 2001
+From 4d235ba5906c19440bb95d7d4175706b6feb6897 Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 4 Nov 2026 21:50:49 +0900
 Subject: [PATCH] Gym rollouts: pickle the rows before Ray sends them to the
@@ -15,44 +15,43 @@ _merge_nemo_gym_instance_streams pickles the rows, and NemoGym.run_rollouts unpi
 come as bytes. Job 1208963: driver 21 GB and raylet 8 GB, against 55 and 43 GB without it (job
 1208371); its two validations scored 42.6 and 43.2%.
 ---
- nemo_rl/environments/nemo_gym.py | 10 ++++++++--
- nemo_rl/experience/rollouts.py   |  7 ++++++-
- 2 files changed, 14 insertions(+), 3 deletions(-)
+ nemo_rl/environments/nemo_gym.py | 6 +++++-
+ nemo_rl/experience/rollouts.py   | 8 +++++++-
+ 2 files changed, 12 insertions(+), 2 deletions(-)
 
 diff --git a/nemo_rl/environments/nemo_gym.py b/nemo_rl/environments/nemo_gym.py
-index 0bcef5b8a..a5a661bd4 100644
+index e26a5cb46..b7d681043 100644
 --- a/nemo_rl/environments/nemo_gym.py
 +++ b/nemo_rl/environments/nemo_gym.py
-@@ -15,6 +15,7 @@ import asyncio
+@@ -17,6 +17,7 @@ import errno
  import json
  import math
  import os
 +import pickle
+ import secrets
+ import signal
  import subprocess
- import sys
- import threading
-@@ -741,12 +742,17 @@ Depending on your data shape, you may want to change these values."""
- 
+@@ -1708,7 +1709,7 @@ Depending on your data shape, you may want to change these values."""
+     @accepts_trace_context
      async def run_rollouts(
          self,
 -        nemo_gym_examples: list[dict],
 +        nemo_gym_examples: list[dict] | bytes,
          timer_prefix: str,
          deduplicate_multimodal_data: bool = False,
-     ) -> AsyncGenerator[tuple[int, dict, dict, dict | None], None]:
--        """Stream postprocessed rollouts as NeMo-Gym tasks complete."""
-+        """Stream postprocessed rollouts as NeMo-Gym tasks complete.
-+
-+        The rows may come pickled, which keeps one copy of what repeated rows share.
-+        """
-         self._require_spinup()
+         per_prompt: bool = False,
+@@ -1755,6 +1756,9 @@ Depending on your data shape, you may want to change these values."""
+             naming its ``rowidx`` instead of a tuple, and a row whose ``/run``
+             failed as a ``GymRowFailure``, so the other rows keep streaming.
+         """
++        # The rows may come pickled, which keeps one copy of what repeated rows share.
 +        if isinstance(nemo_gym_examples, bytes):
 +            nemo_gym_examples = pickle.loads(nemo_gym_examples)
-         if not nemo_gym_examples:
-             raise ValueError("NeMo-Gym rollout batch must not be empty")
-         if self._tokenizer is None:
+         attributes = {"rl.gym.batch_size": len(nemo_gym_examples)}
+         # Two branches rather than a group variable, so the drift test can read
+         # the group/helper pairing at the call site.
 diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
-index 619e890f1..96b18db49 100644
+index d59bd408a..5e87a1804 100644
 --- a/nemo_rl/experience/rollouts.py
 +++ b/nemo_rl/experience/rollouts.py
 @@ -19,6 +19,7 @@ import asyncio
@@ -63,20 +62,22 @@ index 619e890f1..96b18db49 100644
  import statistics
  import threading
  import uuid
-@@ -2593,8 +2594,12 @@ async def _merge_nemo_gym_instance_streams(
-                 enabled=debug_payload_metrics,
-             )
+@@ -2639,9 +2640,14 @@ async def _merge_nemo_gym_instance_streams(
          )
+         # Every shard's stream is parented to the caller's span, so a sharded
+         # rollout stays one trace rather than K roots.
 +        # Ray encodes plain lists and dicts with msgpack, which writes out every
 +        # repeat of a row in full although the repeats share their strings: ten
 +        # repeats of a validation set with 4.4 GB of unit tests came to 44 GB on
 +        # the driver's node. Pickle keeps one copy of each shared object.
-         stream = handle.run_rollouts.options(num_returns="streaming").remote(
--            *ray_arguments
-+            pickle.dumps(rows, protocol=pickle.HIGHEST_PROTOCOL), *ray_arguments[1:]
+         stream = dispatch_with_trace_context(
+             handle.run_rollouts.options(num_returns="streaming"),
+-            *ray_arguments,
++            pickle.dumps(rows, protocol=pickle.HIGHEST_PROTOCOL),
++            *ray_arguments[1:],
          )
          iterator = stream.__aiter__()
          iterators[iterator] = instance_label
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

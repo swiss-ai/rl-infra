@@ -1,4 +1,4 @@
-From 74bd85300bdd02e5907f0cf2d28f700eefe90800 Mon Sep 17 00:00:00 2001
+From 7747ba237eb317a5933e8f46d8c1c84f7bd11bfc Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Wed, 4 Nov 2026 21:51:19 +0900
 Subject: [PATCH] Gym: env.nemo_gym.place_on_generation_node runs the Gym actor
@@ -17,15 +17,15 @@ the driver's node, is set as well. The key is NeMo-RL's own and does not reach G
 may change it. Jobs 1210281 and 1213376 passed 10x validations this way: the agent server peaked at
 81 GB on a generation node and the training nodes kept their headroom.
 ---
- .../rollout_checkpoint.py                     |  1 +
+ .../rollout_checkpointing/manifest.py         |  1 +
  nemo_rl/environments/nemo_gym.py              | 44 ++++++++++++++++++-
  2 files changed, 44 insertions(+), 1 deletion(-)
 
-diff --git a/nemo_rl/algorithms/single_controller_utils/rollout_checkpoint.py b/nemo_rl/algorithms/single_controller_utils/rollout_checkpoint.py
-index c79163d9e..6c03e90ed 100644
---- a/nemo_rl/algorithms/single_controller_utils/rollout_checkpoint.py
-+++ b/nemo_rl/algorithms/single_controller_utils/rollout_checkpoint.py
-@@ -122,6 +122,7 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
+diff --git a/nemo_rl/algorithms/rollout_checkpointing/manifest.py b/nemo_rl/algorithms/rollout_checkpointing/manifest.py
+index 3582bd1d1..13d7440e2 100644
+--- a/nemo_rl/algorithms/rollout_checkpointing/manifest.py
++++ b/nemo_rl/algorithms/rollout_checkpointing/manifest.py
+@@ -113,6 +113,7 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
          "env.**.model_endpoint_readiness_timeout_seconds",
          "env.**.nemo_gym_log_dir",
          "env.**.num_gpu_nodes",
@@ -34,18 +34,18 @@ index c79163d9e..6c03e90ed 100644
          "env.**.num_workers",
          "env.**.observability_enabled",
 diff --git a/nemo_rl/environments/nemo_gym.py b/nemo_rl/environments/nemo_gym.py
-index a5a661bd4..2b9870141 100644
+index b7d681043..86e9a3b95 100644
 --- a/nemo_rl/environments/nemo_gym.py
 +++ b/nemo_rl/environments/nemo_gym.py
-@@ -26,6 +26,7 @@ from functools import lru_cache
+@@ -32,6 +32,7 @@ from functools import lru_cache
  from pathlib import Path
- from time import monotonic
- from typing import Any, Dict, List, NotRequired, Optional, Protocol, TypedDict
+ from time import monotonic, sleep
+ from typing import Any, Dict, List, NotRequired, Optional, Protocol, Self, TypedDict
 +from urllib.parse import urlparse
  
  import ray
  import torch
-@@ -1502,6 +1503,8 @@ def _build_gym_actor_config(
+@@ -3052,6 +3053,8 @@ def _build_gym_actor_config(
      # dict-shaped top-level keys are parsed as server instance configs.
      for key in SHARDING_CONFIG_KEYS:
          nemo_gym_dict.pop(key, None)
@@ -54,7 +54,7 @@ index a5a661bd4..2b9870141 100644
  
      # NeMo-RL-side detection knobs are top-level NemoGymConfig fields
      # (where the detector reads them), not part of Gym's global config.
-@@ -1800,6 +1803,35 @@ def build_nemo_gym_actors(
+@@ -3498,6 +3501,35 @@ def build_nemo_gym_actors(
      )
  
  
@@ -90,7 +90,7 @@ index a5a661bd4..2b9870141 100644
  def _build_single_gym_actor(
      nemo_gym_dict: dict[str, Any],
      *,
-@@ -1827,7 +1859,17 @@ def _build_single_gym_actor(
+@@ -3531,7 +3563,17 @@ def _build_single_gym_actor(
      actor_options: dict[str, Any] = {
          "runtime_env": make_actor_runtime_env(NEMO_GYM_ACTOR_FQN)
      }
@@ -110,5 +110,5 @@ index a5a661bd4..2b9870141 100644
              node_id=ray.get_runtime_context().get_node_id(),
              soft=True,
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 

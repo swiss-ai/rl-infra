@@ -1,4 +1,4 @@
-From bda729c11e6acdf8f39f62551a8615aa371bcb17 Mon Sep 17 00:00:00 2001
+From 8c03383d55a4a80a9ec224b47ad5c32307a752fc Mon Sep 17 00:00:00 2001
 From: davmels <davmelous@gmail.com>
 Date: Thu, 29 Oct 2026 06:48:48 +0900
 Subject: [PATCH] vLLM FP8: build the MoE kernel without layer on the
@@ -13,7 +13,7 @@ the installed vLLM takes it, for both the FP8 and MXFP8 paths.
  1 file changed, 16 insertions(+), 2 deletions(-)
 
 diff --git a/nemo_rl/models/generation/vllm/quantization/fp8.py b/nemo_rl/models/generation/vllm/quantization/fp8.py
-index d5aa20cc5..efd18368d 100644
+index 75dbc56c9..c0c7a08a5 100644
 --- a/nemo_rl/models/generation/vllm/quantization/fp8.py
 +++ b/nemo_rl/models/generation/vllm/quantization/fp8.py
 @@ -12,6 +12,7 @@
@@ -24,7 +24,7 @@ index d5aa20cc5..efd18368d 100644
  import json
  import os
  import warnings
-@@ -1128,6 +1129,17 @@ def create_weights_mxfp8_moe(
+@@ -1422,6 +1423,17 @@ def create_weights_mxfp8_moe(
      )
  
  
@@ -42,7 +42,7 @@ index d5aa20cc5..efd18368d 100644
  def process_weights_after_loading_moe(self, layer) -> None:
      """This function is used to process the weights after loading for a FusedMoE layer.
  
-@@ -1189,7 +1201,8 @@ def process_weights_after_loading_moe(self, layer) -> None:
+@@ -1487,7 +1499,8 @@ def process_weights_after_loading_moe(self, layer) -> None:
          from vllm.model_executor.layers.quantization.fp8 import make_fp8_moe_kernel
  
          assert self.experts_cls is not None
@@ -52,7 +52,7 @@ index d5aa20cc5..efd18368d 100644
              moe_quant_config=self.moe_quant_config,
              moe_config=self.moe,
              fp8_backend=self.fp8_backend,
-@@ -1518,7 +1531,8 @@ def process_weights_after_loading_mxfp8_moe(self, layer) -> None:
+@@ -1833,7 +1846,8 @@ def process_weights_after_loading_mxfp8_moe(self, layer) -> None:
          self.moe_quant_config = self.get_fused_moe_quant_config(layer)
          assert self.moe_quant_config is not None
          assert self.experts_cls is not None
@@ -63,5 +63,5 @@ index d5aa20cc5..efd18368d 100644
              moe_config=kernel_moe_config,
              fp8_backend=self.mxfp8_backend,
 -- 
-2.43.0
+2.39.3 (Apple Git-146)
 
