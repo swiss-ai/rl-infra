@@ -1,0 +1,264 @@
+From 899ccda45d83ba982c2d54f8402957a81e1dae10 Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <cwstas2007@hotmail.com>
+Date: Sun, 13 Dec 2026 09:32:38 +0100
+Subject: [PATCH] fix(single-controller): pause async vLLM generation around
+ weight refit
+
+SingleControllerActor._sync_weights previously ran the NCCL refit collective
+while async vLLM engines continued scheduling forward passes. On DP=4/EP=4
+nodes, one DP rank can enter the refit broadcast while sibling DP/EP ranks on
+the same node enter execute_model/sample_tokens EP all-to-all collectives,
+causing an AB-BA NCCL deadlock (EngineDeadError / RefitAborted).
+
+Pause async vLLM generation with mode=keep via pause_generation_for_refit
+immediately before the refit collective and resume it in a finally block,
+matching trajectory_collector.py, and scope VllmGeneration pause/resume to
+_refit_leader_workers when _refit_membership excludes dead shards.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ nemo_rl/algorithms/single_controller.py       | 158 ++++++++++++------
+ .../models/generation/vllm/vllm_generation.py |  30 +++-
+ 2 files changed, 130 insertions(+), 58 deletions(-)
+
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index a9590172a..27d4d4a4e 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -4758,6 +4758,15 @@ class SingleControllerActor:
+                 "is unbounded. Giving up so the fleet can be reconciled and retried."
+             ) from None
+ 
++    def _should_pause_generation_for_refit(self) -> bool:
++        """Return True when async vLLM engines should pause around weight refit."""
++        if self._gen.blocks_training():
++            return False
++        gen_cfg = getattr(self._gen, "cfg", None)
++        if isinstance(gen_cfg, dict) and "vllm_cfg" in gen_cfg:
++            return bool(gen_cfg["vllm_cfg"].get("async_engine", False))
++        return False
++
+     async def _sync_weights(
+         self,
+         *,
+@@ -4765,15 +4774,17 @@ class SingleControllerActor:
+     ) -> int:
+         """Pause new rollout dispatches, synchronize weights, resume.
+ 
+-        SC owns the pause gate. vLLM serves through the refit; it supports live weight updates.
+-        A colocated engine is instead already stood down: the synchronizer's sync is the wake,
+-        and step 4 resumes dispatch.
++        SC owns the pause gate. For non-colocated async vLLM engines, generation is
++        briefly paused with ``mode="keep"`` around the refit collective so DP/EP ranks
++        quiesce at a step boundary and cannot deadlock between forward-pass collectives
++        and the refit broadcast. A colocated engine is instead already stood down: the
++        synchronizer's sync is the wake, and the final step resumes dispatch.
+ 
+         Flow:
+           1. _rollout_permitted.clear()  — no new dispatches
+           2. Optionally calibrate FP8 KV-cache scales.
+           3. Materialize deferred policy parameter all-gathers.
+-          4. weight_synchronizer.sync_weights(kv_scales=...)
++          4. Pause async vLLM generation (mode="keep"), run weight_synchronizer.sync_weights, resume.
+           5. _rollout_permitted.set()   — resume
+ 
+         Args:
+@@ -4838,53 +4849,102 @@ class SingleControllerActor:
+         with self._timer.time("prepare_for_generation/sync_policy_params"):
+             await asyncio.to_thread(self._trainer.sync_params_before_refit)
+ 
+-        try:
+-            await self._sync_weights_within(kv_scales, "first")
+-        except (RefitAborted, RayActorError) as failure:
+-            # DETECT AND FAIL FAST, because this one cannot be recovered from.
+-            #
+-            # sync_stream_within gives up on kernels already enqueued on THIS trainer's
+-            # stream, and aborting a communicator does not retire them. Its CUDA context is
+-            # unusable afterwards: ncclCommAbort never returns and no rebuild on that device
+-            # can bootstrap, so entering the recovery here does not fail -- it wedges, for
+-            # the full harness deadline, with no attribution. Jobs 6521181, 6523731, 6582457
+-            # and 6584636 each eliminated one candidate explanation and left this one.
+-            #
+-            # Narrow by construction: the token is applied only by sync_stream_within, which
+-            # is reachable only from _nccl_reshard_refit. The packed-broadcast transport
+-            # takes the same fault, fires the same deadline, aborts and recovers, and so
+-            # does reshard when the fault lands at a step boundary. Recovering this last
+-            # case is deliberately left to a future change; see the design doc, 8.5.7.
+-            if is_refit_context_lost(failure):
+-                print(
+-                    "  _sync_weights: the refit aborted mid-transfer on the nccl_reshard "
+-                    "bulk path, which orphans GPU work on the trainers and leaves their "
+-                    "CUDA contexts unusable. Recovery is not possible from here, so the "
+-                    "run ends now rather than wedging in a rebuild that cannot complete.",
+-                    flush=True,
++        generation_paused = False
++        if self._should_pause_generation_for_refit():
++            clear_cache = bool(
++                self._async_cfg.recompute_kv_cache_after_weight_updates
++            )
++            t_pause = time.monotonic()
++            print(
++                f"  _sync_weights: pausing generation before refit "
++                f"(clear_cache={clear_cache})...",
++                flush=True,
++            )
++            generation_paused = bool(
++                await asyncio.to_thread(
++                    self._gen.pause_generation_for_refit,
++                    clear_cache=clear_cache,
+                 )
+-                raise
+-            with self._recovery_window():
+-                await self._recover_from_failed_refit(failure)
+-                # Re-read: the recovery condemns the silent participant and rebuilds over
+-                # the survivors, so the retry's membership is not the first attempt's. This
+-                # is the likelier of the two windows -- the shard is restarting precisely
+-                # because this refit just failed.
+-                participants = self._refit_participants()
+-                # Once only: a second failure is a real fault, not a membership problem,
+-                # and retrying forever would recreate the wedge this exists to remove.
+-                await self._sync_weights_within(kv_scales, "retry")
+-                # Inside the window: this is what refills the serving set, so releasing
+-                # the flag before it runs would reopen the gap it exists to close.
++            )
++            print(
++                f"  _sync_weights: generation paused={generation_paused} "
++                f"in {time.monotonic() - t_pause:.3f}s",
++                flush=True,
++            )
++
++        refit_succeeded = False
++        try:
++            try:
++                await self._sync_weights_within(kv_scales, "first")
++            except (RefitAborted, RayActorError) as failure:
++                # DETECT AND FAIL FAST, because this one cannot be recovered from.
++                #
++                # sync_stream_within gives up on kernels already enqueued on THIS trainer's
++                # stream, and aborting a communicator does not retire them. Its CUDA context is
++                # unusable afterwards: ncclCommAbort never returns and no rebuild on that device
++                # can bootstrap, so entering the recovery here does not fail -- it wedges, for
++                # the full harness deadline, with no attribution. Jobs 6521181, 6523731, 6582457
++                # and 6584636 each eliminated one candidate explanation and left this one.
++                #
++                # Narrow by construction: the token is applied only by sync_stream_within, which
++                # is reachable only from _nccl_reshard_refit. The packed-broadcast transport
++                # takes the same fault, fires the same deadline, aborts and recovers, and so
++                # does reshard when the fault lands at a step boundary. Recovering this last
++                # case is deliberately left to a future change; see the design doc, 8.5.7.
++                if is_refit_context_lost(failure):
++                    print(
++                        "  _sync_weights: the refit aborted mid-transfer on the nccl_reshard "
++                        "bulk path, which orphans GPU work on the trainers and leaves their "
++                        "CUDA contexts unusable. Recovery is not possible from here, so the "
++                        "run ends now rather than wedging in a rebuild that cannot complete.",
++                        flush=True,
++                    )
++                    raise
++                with self._recovery_window():
++                    await self._recover_from_failed_refit(failure)
++                    # Re-read: the recovery condemns the silent participant and rebuilds over
++                    # the survivors, so the retry's membership is not the first attempt's. This
++                    # is the likelier of the two windows -- the shard is restarting precisely
++                    # because this refit just failed.
++                    participants = self._refit_participants()
++                    # Once only: a second failure is a real fault, not a membership problem,
++                    # and retrying forever would recreate the wedge this exists to remove.
++                    await self._sync_weights_within(kv_scales, "retry")
++                    # Inside the window: this is what refills the serving set, so releasing
++                    # the flag before it runs would reopen the gap it exists to close.
++                    self._record_refit_landed(participants)
++                    refit_succeeded = True
++            else:
++                # A completed refit is what makes an engine's weights current, so this is
++                # where a shard pulled out of service for holding partial ones earns its way
++                # back. else, not a trailing statement: the recovery path above already
++                # promoted inside its window, and everything below this must still run on
++                # both paths.
+                 self._record_refit_landed(participants)
+-        else:
+-            # A completed refit is what makes an engine's weights current, so this is
+-            # where a shard pulled out of service for holding partial ones earns its way
+-            # back. else, not a trailing statement: the recovery path above already
+-            # promoted inside its window, and everything below this must still run on
+-            # both paths.
+-            self._record_refit_landed(participants)
+-        if self._async_cfg.recompute_kv_cache_after_weight_updates:
++                refit_succeeded = True
++        finally:
++            if generation_paused:
++                t_resume = time.monotonic()
++                try:
++                    await asyncio.to_thread(self._gen.resume_generation_after_refit)
++                except Exception as resume_err:
++                    if refit_succeeded:
++                        raise
++                    print(
++                        f"  _sync_weights: failed to resume generation after refit "
++                        f"error ({resume_err}); preserving original exception",
++                        flush=True,
++                    )
++                else:
++                    print(
++                        f"  _sync_weights: generation resumed in "
++                        f"{time.monotonic() - t_resume:.3f}s",
++                        flush=True,
++                    )
++        if (
++            self._async_cfg.recompute_kv_cache_after_weight_updates
++            and not generation_paused
++        ):
+             # to_thread, like every other call into the workers here. Run directly on
+             # the loop this is a blocking Ray call, and a wedged generation worker would
+             # freeze the event loop itself -- taking the watchdog, which is an asyncio
+diff --git a/nemo_rl/models/generation/vllm/vllm_generation.py b/nemo_rl/models/generation/vllm/vllm_generation.py
+index 0af57495a..c0bc97428 100644
+--- a/nemo_rl/models/generation/vllm/vllm_generation.py
++++ b/nemo_rl/models/generation/vllm/vllm_generation.py
+@@ -1633,11 +1633,17 @@ class VllmGeneration(GenerationInterface):
+         if not self.worker_group or not self.worker_group.workers:
+             raise RuntimeError("Worker group is not initialized")
+ 
+-        futures = self.worker_group.run_all_workers_single_data(
+-            "pause_generation_async",
+-            clear_cache=clear_cache,
+-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+-        )
++        if getattr(self, "_refit_membership", None) is not None:
++            futures = [
++                worker.pause_generation_async.remote(clear_cache=clear_cache)
++                for worker in self._refit_leader_workers()
++            ]
++        else:
++            futures = self.worker_group.run_all_workers_single_data(
++                "pause_generation_async",
++                clear_cache=clear_cache,
++                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
++            )
+         if not all(ray.get(futures)):
+             raise RuntimeError("Failed to pause every async vLLM engine")
+         return True
+@@ -1651,10 +1657,16 @@ class VllmGeneration(GenerationInterface):
+         if not self.worker_group or not self.worker_group.workers:
+             raise RuntimeError("Worker group is not initialized")
+ 
+-        futures = self.worker_group.run_all_workers_single_data(
+-            "resume_generation_async",
+-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+-        )
++        if getattr(self, "_refit_membership", None) is not None:
++            futures = [
++                worker.resume_generation_async.remote()
++                for worker in self._refit_leader_workers()
++            ]
++        else:
++            futures = self.worker_group.run_all_workers_single_data(
++                "resume_generation_async",
++                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
++            )
+         if not all(ray.get(futures)):
+             raise RuntimeError("Failed to resume every async vLLM engine")
+         return True
+-- 
+2.43.0
+
