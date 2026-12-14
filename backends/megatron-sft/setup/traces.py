@@ -115,7 +115,13 @@ def _scan_file(path):
                 counts["no_bos"] += 1
                 continue
             first = int(np.argmax(mask > 0))
-            task = str(one(row.get("task_name", row.get("agent_ref", ""))) or "")
+            task = one(row.get("task_name")) or one(row.get("agent_ref")) or ""
+            if isinstance(task, dict):  # Gym rows name their agent: {"type": ..., "name": ...}
+                task = task.get("name", "")
+            task = str(task)
+            m = re.search(r"'name': '([^']+)'", task)  # the same, written as a Python repr
+            if m:
+                task = m.group(1)
             prompt_idx = one(row.get("prompt_idx"))
             if prompt_idx is not None and not isinstance(prompt_idx, list):
                 key = f"{task}:{prompt_idx}"
