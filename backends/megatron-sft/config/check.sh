@@ -14,7 +14,7 @@ TASK="$(realpath "$1")"
 source "${ROOT}/sites/load.sh" && rl_infra_load
 ok() { echo "  ok    $*"; }
 bad() { echo "  FAIL  $*" >&2; exit 1; }
-key() { local f v; for f in "${TASK}" "${RECIPE_FILE}"; do v="$(yq r "${f}" "$1")"; [[ -n "${v}" && "${v}" != null ]] && { echo "${v}"; return; }; done; }
+key() { local f v; for f in "${TASK}" "${RECIPE_FILE}"; do v="$(yq r "${f}" "$1")"; [[ -n "${v}" && "${v}" != null ]] && { echo "${v}"; return; }; done; return 0; }
 
 echo "== ${TASK}"
 RECIPE_FILE="$(yq r "${TASK}" recipe)"; [[ "${RECIPE_FILE}" == /* ]] || RECIPE_FILE="${ROOT}/${RECIPE_FILE}"
@@ -42,7 +42,7 @@ if [[ -n "${VALID}" ]]; then
     COMMIT="$(key megatron_commit)"; COMMIT="${COMMIT:-${MEGATRON_SFT_COMMIT}}"
     DIR="${MEGATRON_SFT_DIR}"; [[ "${COMMIT}" == "${MEGATRON_SFT_COMMIT}" ]] || DIR="${MEGATRON_SFT_DIR}-${COMMIT:0:9}"
     if [[ -d "${DIR}/.git" ]]; then
-        git -C "${DIR}" grep -q -- "--multiple-validation-sets" "${COMMIT}" -- megatron/training/arguments.py \
+        grep -rqs multiple_validation_sets "${DIR}/megatron" \
             && ok "trainer ${COMMIT:0:9} has full validation with named sets" \
             || bad "trainer ${COMMIT:0:9} lacks --multiple-validation-sets (set megatron_commit, e.g. 6351f82b5)"
     else

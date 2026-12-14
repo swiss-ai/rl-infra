@@ -20,7 +20,7 @@ HFCONV_KDA_COMMIT="${HFCONV_KDA_COMMIT:-c28ed66}"
 HFCONV_KDA_DIR="${HFCONV_KDA_DIR:-${PROJECTS_DIR}/hfconverter-kda}"
 # The exporter's image (built by hfconverter cluster/container/build_container.sbatch), kept on capstor.
 HF_EXPORT_IMAGE="${HF_EXPORT_IMAGE:-/capstor/store/cscs/swissai/infra01/users/${USER}/containers/apertus2-hf.sqsh}"
-[[ -d "${HFCONV_KDA_DIR}/.git" ]] || git clone -q https://github.com/swiss-ai/hfconverter.git "${HFCONV_KDA_DIR}"
+[[ -e "${HFCONV_KDA_DIR}/.git" ]] || git clone -q https://github.com/swiss-ai/hfconverter.git "${HFCONV_KDA_DIR}"
 if [[ "$(git -C "${HFCONV_KDA_DIR}" rev-parse --short=7 HEAD)" != "${HFCONV_KDA_COMMIT:0:7}" ]]; then
     git -C "${HFCONV_KDA_DIR}" cat-file -e "${HFCONV_KDA_COMMIT}^{commit}" 2>/dev/null || git -C "${HFCONV_KDA_DIR}" fetch -q origin
     git -C "${HFCONV_KDA_DIR}" -c advice.detachedHead=false checkout -q "${HFCONV_KDA_COMMIT}"
