@@ -55,6 +55,10 @@ and vLLM fixes, memory and NCCL knobs, debugging dumps). Two matter for agent RL
 
 - **0057**: masked rows stay out of the GRPO group baseline (Gym entrypoint, sync and async). The Single Controller
   path already leaves them out.
+- **0058**: a training chunk with zero valid rows (every rollout masked or rejected) is skipped instead of crashing
+  the logprob pass (the fla CP-8 KCP conv shape error, phase `lp_prep_exit`).
+- **0059**: the level-2 filter that drops degenerate `no_records` rows pads the count back up to a DP-shard multiple
+  with masked dummy rows, so the DP sharding keeps the shard sizes equal.
 - `env.should_mask_flagged_samples: true` (a config key, not a patch): NeMo-RL drops the rows Gym flags with
   `mask_sample` only with it. Without it, masked rollouts train as reward 0.
 
