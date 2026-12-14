@@ -1,0 +1,565 @@
+From 9ea02f55dc076a19a3744615c747772f81b2423b Mon Sep 17 00:00:00 2001
+From: Elia Palme <elia.palme@cscs.ch>
+Date: Sun, 13 Dec 2026 10:04:12 +0100
+Subject: [PATCH] Single controller: grpo.reward_shaping
+
+Backport of NVIDIA-NeMo/RL#4882 (d51b2842e, "support reward_shaping on the SC
+path") to this tree, where the SC advantage code still lives in
+single_controller.py rather than advantage_stage.py.
+
+- _shape_rewards applies apply_reward_shaping in the advantage stage, before
+  the baseline, the logged reward and the sequence-error masking read the
+  rewards; the response length is the row's token_mask count.
+- grpo.skip_zero_advantage_groups judges groups on the same shaped rewards,
+  as the legacy loop shapes before it skips: a truncation or overlong penalty
+  can give equal raw rewards different values.
+- setup no longer refuses reward_shaping (reward_scaling and dynamic sampling
+  stay refused).
+- RewardShapingConfig validates enabled settings when the config loads
+  (upstream's validator): missing DAPO fields, a non-positive buffer, a
+  negative or non-finite penalty, a coefficient outside [0, 1].
+
+Co-authored-by: ruit <ruit@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/guides/single-controller.md              |   2 +-
+ nemo_rl/algorithms/reward_functions.py        |  67 ++++++++++-
+ nemo_rl/algorithms/single_controller.py       |  60 +++++++++-
+ .../single_controller_utils/config.py         |   6 +-
+ .../unit/algorithms/test_reward_functions.py  |  94 +++++++++++++++-
+ .../unit/single_controller/test_ppo_setup.py  |  15 ++-
+ .../single_controller/test_reward_shaping.py  | 104 ++++++++++++++++++
+ .../test_single_controller_actor.py           |   7 +-
+ 8 files changed, 342 insertions(+), 13 deletions(-)
+ create mode 100644 tests/unit/single_controller/test_reward_shaping.py
+
+diff --git a/docs/guides/single-controller.md b/docs/guides/single-controller.md
+index 68671b530..ee6d52b76 100644
+--- a/docs/guides/single-controller.md
++++ b/docs/guides/single-controller.md
+@@ -401,6 +401,6 @@ The SC path is still under active development. Feature gaps are tracked in [issu
+ - Generation backend: vLLM and Megatron generation are supported (Megatron in both non-colocated and colocated modes); SGLang and TRT-LLM have not been tested on SC.
+ - Validation is not yet supported (setup raises on `val_period > 0`, `val_at_start`, or `val_at_end`); checkpointing is.
+ - (PPO) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, and the critic shards it against the configured `value.train_global_batch_size` rather than its actual size, so setup rejects a non-zero budget. The resiliency layer stays available on GRPO.
+-- Reward shaping and sample filtering — `reward_shaping`, `reward_scaling`, and `use_dynamic_sampling` are implemented on neither algorithm block, so setup rejects them rather than silently skipping the shaping. Environment-flagged sample masking and `overlong_filtering` are supported; truncated completions are excluded from the loss through `sample_mask`, and a step in which every completion is filtered is rejected rather than skipped.
++- Reward shaping and sample filtering — `reward_scaling` and `use_dynamic_sampling` are implemented on neither algorithm block, so setup rejects them rather than silently skipping the shaping. `reward_shaping` is supported, both the DAPO overlong penalty and the `stop_properly_penalty_coef` truncation penalty: the advantage stage applies it before the baseline, the logged reward and `grpo.skip_zero_advantage_groups` read the rewards, taking the response length from `token_mask`. The configuration rejects an enabled DAPO block missing any of `overlong_buffer_length` / `overlong_buffer_penalty` / `max_response_length`, a non-positive `overlong_buffer_length`, a negative or non-finite `overlong_buffer_penalty`, and a `stop_properly_penalty_coef` outside `[0, 1]`. Environment-flagged sample masking and `overlong_filtering` are supported; truncated completions are excluded from the loss through `sample_mask`, and a step in which every completion is filtered is rejected rather than skipped.
+ - The `windowed` sampler has no `over_sampling_ratio` cap — over-produced groups aged past the window are evicted, wasting rollout compute.
+ - The drain gate in refit is not yet supported.
+diff --git a/nemo_rl/algorithms/reward_functions.py b/nemo_rl/algorithms/reward_functions.py
+index 644a2aa70..5894beecc 100644
+--- a/nemo_rl/algorithms/reward_functions.py
++++ b/nemo_rl/algorithms/reward_functions.py
+@@ -11,10 +11,12 @@
+ # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
++import math
++import warnings
+ from typing import TypeVar
+ 
+ import torch
+-from pydantic import BaseModel
++from pydantic import BaseModel, model_validator
+ 
+ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+ 
+@@ -46,6 +48,69 @@ class RewardShapingConfig(BaseModel, extra="allow"):
+     # When set to 1, no penalty is applied (default behavior).
+     stop_properly_penalty_coef: float | None = None
+ 
++    @model_validator(mode="after")
++    def validate_settings(self) -> "RewardShapingConfig":
++        """Validate active shaping parameters before any backend consumes them."""
++        if not self.enabled:
++            return self
++
++        coef = self.stop_properly_penalty_coef
++        if coef is not None:
++            if not 0 <= coef <= 1:
++                raise ValueError(
++                    f"reward_shaping.stop_properly_penalty_coef={coef} must be in "
++                    "[0, 1]. It scales a truncated row's reward."
++                )
++            return self
++
++        buffer_length = self.overlong_buffer_length
++        buffer_penalty = self.overlong_buffer_penalty
++        max_response_length = self.max_response_length
++        if (
++            buffer_length is None
++            or buffer_penalty is None
++            or max_response_length is None
++        ):
++            missing = [
++                name
++                for name, value in (
++                    ("overlong_buffer_length", buffer_length),
++                    ("overlong_buffer_penalty", buffer_penalty),
++                    ("max_response_length", max_response_length),
++                )
++                if value is None
++            ]
++            raise ValueError(
++                f"reward_shaping is enabled but {', '.join(missing)} "
++                f"{'is' if len(missing) == 1 else 'are'} unset. DAPO overlong "
++                "shaping needs all three, or set stop_properly_penalty_coef to use "
++                "the truncation penalty instead."
++            )
++
++        # The buffer is the divisor; non-positive values crash or invert the penalty.
++        if buffer_length <= 0:
++            raise ValueError(
++                f"reward_shaping.overlong_buffer_length={buffer_length} must be "
++                "positive. The overlong penalty divides by it."
++            )
++        # NaN fails only at consumption, while infinity produces non-finite rewards.
++        if not math.isfinite(buffer_penalty) or buffer_penalty < 0:
++            raise ValueError(
++                f"reward_shaping.overlong_buffer_penalty={buffer_penalty} must be "
++                "finite and >= 0. It is subtracted from the reward, so a negative "
++                "one rewards overlong responses and a non-finite one makes every "
++                "overlong row's reward non-finite."
++            )
++        if max_response_length <= buffer_length:
++            warnings.warn(
++                f"reward_shaping.max_response_length={max_response_length} is not "
++                f"greater than reward_shaping.overlong_buffer_length={buffer_length}. "
++                "The overlong penalty starts at a non-positive response length; "
++                "check whether these values were swapped.",
++                stacklevel=2,
++            )
++        return self
++
+ 
+ def apply_reward_shaping(
+     batch: BatchedDataDict, cfg: RewardShapingConfig
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index 7e0765f30..0de6bbbaa 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -98,6 +98,10 @@ from nemo_rl.algorithms.grpo import (
+     compute_and_apply_seq_logprob_error_masking,
+ )
+ from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
++from nemo_rl.algorithms.reward_functions import (
++    RewardShapingConfig,
++    apply_reward_shaping,
++)
+ from nemo_rl.algorithms.ppo import _compute_critic_metrics
+ from nemo_rl.algorithms.single_controller_utils.config import (
+     AdvantageConfig,
+@@ -266,6 +270,31 @@ def _pooled_opd_metrics(
+     }
+ 
+ 
++def _shape_rewards(
++    rewards: torch.Tensor,
++    token_mask: torch.Tensor,
++    truncated: torch.Tensor,
++    cfg: RewardShapingConfig,
++) -> torch.Tensor:
++    """Rewards after grpo.reward_shaping, as the legacy loop shapes them before advantages.
++
++    The response length is the row's generated tokens, which ``token_mask`` marks on
++    every producer. Returns ``rewards`` itself when shaping is off.
++    """
++    if not cfg.enabled:
++        return rewards
++    return apply_reward_shaping(
++        BatchedDataDict(
++            {
++                "total_reward": rewards,
++                "response_token_lengths": token_mask.sum(dim=-1).long(),
++                "truncated": truncated,
++            }
++        ),
++        cfg,
++    )["total_reward"]
++
++
+ def _rows_to_train(
+     prompt_ids: torch.Tensor,
+     rewards: torch.Tensor,
+@@ -5063,18 +5092,38 @@ class SingleControllerActor:
+     async def _rows_to_train(
+         self, meta: KVBatchMeta, *, keep_one_group: bool
+     ) -> list[int]:
+-        """Rows of ``meta`` to put through the logprob and training passes."""
++        """Rows of ``meta`` to put through the logprob and training passes.
++
++        Groups are judged on the shaped rewards the advantage stage will use, as the
++        legacy loop does: shaping can give equal raw rewards different values.
++        """
+         adv_cfg = self._advantage_cfg
++        shaping = self._algo_cfg.reward_shaping
++        fields = [adv_cfg.prompt_ids_field, adv_cfg.reward_field]
++        if shaping.enabled:
++            fields += [adv_cfg.token_mask_field, adv_cfg.truncated_field]
+         data = await call_data_plane(
+             self._dp_client,
+             "get_samples",
+             sample_ids=meta.sample_ids,
+             partition_id=meta.partition_id,
+-            select_fields=[adv_cfg.prompt_ids_field, adv_cfg.reward_field],
++            select_fields=fields,
+         )
++        rewards = squeeze_trailing_unit_dim(
++            tensor_field(data, adv_cfg.reward_field)
++        ).float()
++        if shaping.enabled:
++            rewards = _shape_rewards(
++                rewards,
++                tensor_field(data, adv_cfg.token_mask_field).float(),
++                squeeze_trailing_unit_dim(
++                    tensor_field(data, adv_cfg.truncated_field)
++                ).bool(),
++                shaping,
++            )
+         return _rows_to_train(
+             tensor_field(data, adv_cfg.prompt_ids_field),
+-            squeeze_trailing_unit_dim(tensor_field(data, adv_cfg.reward_field)),
++            rewards,
+             meta.sequence_lengths,
+             keep_one_group=keep_one_group,
+         )
+@@ -5161,6 +5210,11 @@ class SingleControllerActor:
+         truncated = squeeze_trailing_unit_dim(
+             tensor_field(data, adv_cfg.truncated_field)
+         ).bool()
++        # grpo.reward_shaping, before the baseline, the logged reward and the
++        # sequence-error masking read the rewards, as on the legacy loop.
++        rewards = _shape_rewards(
++            rewards, token_mask, truncated, self._algo_cfg.reward_shaping
++        )
+ 
+         num_mask_sample_filtered = int(mask_sample.sum().item())
+         self._step_log_dict["num_mask_sample_filtered"].append(num_mask_sample_filtered)
+diff --git a/nemo_rl/algorithms/single_controller_utils/config.py b/nemo_rl/algorithms/single_controller_utils/config.py
+index 93c0e81c5..bfcf3bf23 100644
+--- a/nemo_rl/algorithms/single_controller_utils/config.py
++++ b/nemo_rl/algorithms/single_controller_utils/config.py
+@@ -1076,8 +1076,9 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
+     """Reject algorithm blocks the SingleController path cannot honour.
+ 
+     Both directions on the critic: one the PPO path needs and does not have, and
+-    one a GRPO run carries and would never build. Plus the reward-shaping and
+-    sampling knobs SC reads on neither path.
++    one a GRPO run carries and would never build. Plus the reward-scaling and
++    sampling knobs SC reads on neither path; reward_shaping is applied by the
++    advantage stage.
+     """
+     algo_cfg = algo_config(master_config)
+ 
+@@ -1099,7 +1100,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
+         for name, enabled in (
+             ("use_dynamic_sampling", algo_cfg.use_dynamic_sampling),
+             ("reward_scaling", algo_cfg.reward_scaling.enabled),
+-            ("reward_shaping", algo_cfg.reward_shaping.enabled),
+         )
+         if enabled
+     ]
+diff --git a/tests/unit/algorithms/test_reward_functions.py b/tests/unit/algorithms/test_reward_functions.py
+index b8743412b..4cee16271 100755
+--- a/tests/unit/algorithms/test_reward_functions.py
++++ b/tests/unit/algorithms/test_reward_functions.py
+@@ -12,10 +12,14 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import math
++
+ import pytest
+ import torch
++from pydantic import ValidationError
+ 
+-from nemo_rl.algorithms.grpo import RewardScalingConfig, scale_rewards
++from nemo_rl.algorithms.grpo import GRPOConfig, RewardScalingConfig, scale_rewards
++from nemo_rl.algorithms.ppo import PPOConfig
+ from nemo_rl.algorithms.reward_functions import (
+     RewardShapingConfig,
+     apply_reward_shaping,
+@@ -275,11 +279,13 @@ def test_reward_shaping_missing_config_values():
+         num_samples=1, response_lengths=[20], initial_rewards=[1.0]
+     )
+ 
++    # Built disabled: enabled, the config itself refuses the missing field.
+     config = RewardShapingConfig(
+-        enabled=True,
++        enabled=False,
+         overlong_buffer_penalty=0.1,
+         max_response_length=25,
+     )
++    config.enabled = True
+ 
+     with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
+         apply_reward_shaping(batch, config)
+@@ -410,3 +416,87 @@ def test_stop_properly_penalty_error_cases():
+     config.stop_properly_penalty_coef = 1.5
+     with pytest.raises(AssertionError, match="stop_properly_penalty_coef must be in"):
+         apply_reward_shaping(batch, config)
++
++
++class TestRewardShapingValidation:
++    """Reject invalid active settings when either algorithm loads its config."""
++
++    @pytest.mark.parametrize("max_response_length", [256, 512, 1024])
++    def test_warns_when_the_buffer_covers_the_response_length(
++        self, max_response_length: int, recwarn: pytest.WarningsRecorder
++    ) -> None:
++        RewardShapingConfig(
++            enabled=True,
++            overlong_buffer_length=512,
++            overlong_buffer_penalty=1,
++            max_response_length=max_response_length,
++        )
++
++        assert len(recwarn) == int(max_response_length <= 512)
++        if recwarn:
++            message = str(recwarn[0].message)
++            assert (
++                f"reward_shaping.max_response_length={max_response_length}" in message
++            )
++            assert "reward_shaping.overlong_buffer_length=512" in message
++
++    def test_accepts_a_zero_overlong_penalty(self) -> None:
++        RewardShapingConfig(
++            enabled=True,
++            overlong_buffer_length=512,
++            overlong_buffer_penalty=0,
++            max_response_length=4096,
++        )
++
++    @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
++    @pytest.mark.parametrize(
++        ("buffer_length", "penalty", "max_length", "coef"),
++        [
++            (None, 1.0, 4096, None),
++            (512, None, 4096, None),
++            (512, 1.0, None, None),
++            (0, 1.0, 4096, None),
++            (-1, 1.0, 4096, None),
++            (512, -1.0, 4096, None),
++            (512, math.nan, 4096, None),
++            (512, math.inf, 4096, None),
++            (512, -math.inf, 4096, None),
++            (512, 1.0, 4096, -0.1),
++            (512, 1.0, 4096, 1.1),
++        ],
++    )
++    def test_algorithm_reports_the_invalid_shaping_field(
++        self,
++        algorithm_type: type[GRPOConfig] | type[PPOConfig],
++        buffer_length: int | None,
++        penalty: float | None,
++        max_length: int | None,
++        coef: float | None,
++    ) -> None:
++        with pytest.raises(ValidationError) as error:
++            algorithm_type(
++                reward_shaping={
++                    "enabled": True,
++                    "overlong_buffer_length": buffer_length,
++                    "overlong_buffer_penalty": penalty,
++                    "max_response_length": max_length,
++                    "stop_properly_penalty_coef": coef,
++                }
++            )
++        assert error.value.errors()[0]["loc"] == ("reward_shaping",)
++
++    @pytest.mark.parametrize("coef", [0.0, 0.5, 1.0])
++    def test_truncation_mode_accepts_ignored_invalid_dapo_settings(
++        self, coef: float, recwarn: pytest.WarningsRecorder
++    ) -> None:
++        RewardShapingConfig(
++            enabled=True,
++            stop_properly_penalty_coef=coef,
++            overlong_buffer_length=0,
++            overlong_buffer_penalty=math.nan,
++            max_response_length=-1,
++        )
++        assert not recwarn
++
++    def test_disabled_shaping_ignores_its_settings(self) -> None:
++        RewardShapingConfig(enabled=False, overlong_buffer_length=-1)
+diff --git a/tests/unit/single_controller/test_ppo_setup.py b/tests/unit/single_controller/test_ppo_setup.py
+index 548765d45..068306622 100644
+--- a/tests/unit/single_controller/test_ppo_setup.py
++++ b/tests/unit/single_controller/test_ppo_setup.py
+@@ -43,6 +43,7 @@ from nemo_rl.algorithms.grpo import GRPOConfig
+ from nemo_rl.algorithms.loss import ClippedPGLossConfig
+ from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
+ from nemo_rl.algorithms.ppo import PPOConfig
++from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+ from nemo_rl.algorithms.single_controller_utils import (
+     AsyncRLConfig,
+     MasterConfig,
+@@ -353,12 +354,10 @@ class TestPPOValidation:
+         [
+             lambda cfg: setattr(cfg, "use_dynamic_sampling", True),
+             lambda cfg: setattr(cfg.reward_scaling, "enabled", True),
+-            lambda cfg: setattr(cfg.reward_shaping, "enabled", True),
+         ],
+         ids=[
+             "use_dynamic_sampling",
+             "reward_scaling",
+-            "reward_shaping",
+         ],
+     )
+     def test_rejects_shaping_the_sc_path_does_not_implement(self, enable):
+@@ -370,6 +369,18 @@ class TestPPOValidation:
+         ):
+             validate_single_controller_config(mc)
+ 
++    @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
++    def test_accepts_reward_shaping(self, algorithm: str):
++        mc = _make_master_config() if algorithm == "grpo" else _ppo_master_config()
++        getattr(mc, algorithm).reward_shaping = RewardShapingConfig(
++            enabled=True,
++            overlong_buffer_length=512,
++            overlong_buffer_penalty=1,
++            max_response_length=4096,
++        )
++
++        validate_single_controller_config(mc)
++
+     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
+     def test_accepts_overlong_filtering(self, algorithm: str):
+         mc = _make_master_config() if algorithm == "grpo" else _ppo_master_config()
+diff --git a/tests/unit/single_controller/test_reward_shaping.py b/tests/unit/single_controller/test_reward_shaping.py
+new file mode 100644
+index 000000000..4ca27df30
+--- /dev/null
++++ b/tests/unit/single_controller/test_reward_shaping.py
+@@ -0,0 +1,104 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""grpo.reward_shaping on the single-controller path."""
++
++import asyncio
++
++import torch
++
++from nemo_rl.algorithms.grpo import GRPOConfig
++from nemo_rl.algorithms.reward_functions import RewardShapingConfig
++from nemo_rl.algorithms.single_controller import _shape_rewards
++from tests.unit.single_controller.test_skip_zero_advantage_groups import (
++    _controller,
++    _data,
++    _meta,
++)
++
++TRUNCATION_ZERO = RewardShapingConfig(enabled=True, stop_properly_penalty_coef=0.0)
++
++
++def test_disabled_shaping_returns_the_rewards_unchanged() -> None:
++    rewards = torch.tensor([1.0, 0.0])
++    shaped = _shape_rewards(
++        rewards,
++        torch.ones(2, 3),
++        torch.ones(2, dtype=torch.bool),
++        RewardShapingConfig(),
++    )
++    assert shaped is rewards
++
++
++def test_truncation_penalty_scales_truncated_rows() -> None:
++    shaped = _shape_rewards(
++        torch.tensor([1.0, 1.0, 0.5]),
++        torch.ones(3, 4),
++        torch.tensor([True, False, True]),
++        RewardShapingConfig(enabled=True, stop_properly_penalty_coef=0.5),
++    )
++    assert shaped.tolist() == [0.5, 1.0, 0.25]
++
++
++def test_overlong_penalty_counts_the_generated_tokens() -> None:
++    # Expected length 8 - 4 = 4: 6 generated tokens exceed it by 2, half the buffer.
++    token_mask = torch.zeros(2, 10)
++    token_mask[0, 2:6] = 1
++    token_mask[1, 2:8] = 1
++    shaped = _shape_rewards(
++        torch.tensor([1.0, 1.0]),
++        token_mask,
++        torch.zeros(2, dtype=torch.bool),
++        RewardShapingConfig(
++            enabled=True,
++            overlong_buffer_length=4,
++            overlong_buffer_penalty=1.0,
++            max_response_length=8,
++        ),
++    )
++    assert shaped.tolist() == [1.0, 0.5]
++
++
++def _shaping_controller(data):
++    ctrl = _controller(data)
++    ctrl._algo_cfg = GRPOConfig(
++        skip_zero_advantage_groups=True, reward_shaping=TRUNCATION_ZERO
++    )
++    return ctrl
++
++
++def test_the_advantage_stage_uses_and_logs_the_shaped_rewards() -> None:
++    data = _data()
++    data["truncated"] = torch.tensor([True, False, False, False])
++    ctrl = _shaping_controller(data)
++
++    asyncio.run(ctrl._advantage_stage(_meta()))
++
++    assert ctrl._step_log_dict["rewards"][0].tolist() == [0.0, 0.0, 1.0, 1.0]
++
++
++def test_skip_judges_groups_on_the_shaped_rewards() -> None:
++    # Prompt 1's rows have equal raw rewards, but row 3 is truncated and shaped to 0,
++    # so the group has a signal; prompt 0 keeps its own.
++    data = _data()
++    data["truncated"] = torch.tensor([False, False, False, True])
++
++    unshaped = asyncio.run(
++        _controller(data)._rows_to_train(_meta(), keep_one_group=False)
++    )
++    shaped = asyncio.run(
++        _shaping_controller(data)._rows_to_train(_meta(), keep_one_group=False)
++    )
++
++    assert unshaped == [0, 1]
++    assert shaped == [0, 1, 2, 3]
+diff --git a/tests/unit/single_controller/test_single_controller_actor.py b/tests/unit/single_controller/test_single_controller_actor.py
+index 81c714b96..9516ddb7f 100644
+--- a/tests/unit/single_controller/test_single_controller_actor.py
++++ b/tests/unit/single_controller/test_single_controller_actor.py
+@@ -37,6 +37,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import BaseSampler
+ from nemo_rl.algorithms.grpo import GRPOConfig, _initial_grpo_save_state
+ from nemo_rl.algorithms.loss import ClippedPGLossConfig
+ from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
++from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+ from nemo_rl.algorithms.ppo import PPOConfig
+ from nemo_rl.algorithms.single_controller import (
+     SingleControllerActor,
+@@ -2558,7 +2559,11 @@ def test_advantage_stage_writes_gae_returns_alongside_advantages() -> None:
+     ctrl._teacher_logprobs_required = False
+     ctrl._is_ppo = True
+     ctrl._master_config = SimpleNamespace(
+-        ppo=SimpleNamespace(seq_logprob_error_threshold=None, overlong_filtering=False)
++        ppo=SimpleNamespace(
++            seq_logprob_error_threshold=None,
++            overlong_filtering=False,
++            reward_shaping=RewardShapingConfig(),
++        )
+     )
+     ctrl._algo_cfg = ctrl._master_config.ppo
+     ctrl._message_level_advantage_penalties_enabled = False
+-- 
+2.39.3 (Apple Git-146)
+

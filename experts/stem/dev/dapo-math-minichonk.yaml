@@ -1,7 +1,7 @@
 # STEM: DAPO-Math on MiniChonk after SFT with NeMo-RL's usual GRPO loop (recipes/minichonk.yaml), the baseline of
-# dapo-math-single-controller.yaml: the same data, batch, length, staleness and steps, and the settings the Single
-# Controller refuses turned off here too (validation, reward shaping, skipping zero-advantage groups), so that the two
-# runs differ only in the controller. 128 prompts x 16 answers per step (global batch 2,048), context 16K, 30 steps.
+# dapo-math-single-controller.yaml: the same data, batch, length, staleness and steps, and validation, reward shaping
+# and skipping zero-advantage groups off in both (the Single Controller refuses validation), so that the two runs
+# differ only in the controller. 128 prompts x 16 answers per step (global batch 2,048), context 16K, 30 steps.
 #   DRY_RUN=1 bash run.sh experts/stem/dev/dapo-math-minichonk.yaml   nodes, overrides, preflight; no job
 #   DEBUG=1 bash run.sh experts/stem/dev/dapo-math-minichonk.yaml     3 steps, no checkpoints
 #   bash run.sh experts/stem/dev/dapo-math-minichonk.yaml             cheap: 1 trainer + 1 vLLM node

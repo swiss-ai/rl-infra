@@ -21,6 +21,10 @@ grpo:
   val_at_start: false
   val_at_end: false
   val_period: 0
+  # Off, as in the baseline (dapo-math-minichonk.yaml) the 30-step runs were compared with; SC applies the recipe's
+  # shaping since NeMo-RL patch 0075, so both tasks can turn it on together.
+  reward_shaping:
+    enabled: false
 
 # Weights go to vLLM shard to shard (nccl_reshard) instead of the default full-tensor broadcast: the broadcast
 # took 12.5-13.4 s per step in the debug run (job 5604287); SC handles a failed reshard refit and retries it.

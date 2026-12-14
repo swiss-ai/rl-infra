@@ -193,7 +193,8 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
   a=$(r grpo.async_grpo); [[ -z "${a}" || "${a}" == null ]] || err "single controller reads async_rl; set grpo.async_grpo: null"
   [[ "$(r grpo.val_period)" == 0 ]] && ! on grpo.val_at_start && ! on grpo.val_at_end \
     || err "single controller has no validation: set grpo.val_period=0, grpo.val_at_start=false, grpo.val_at_end=false"
-  for k in grpo.reward_shaping.enabled grpo.reward_scaling.enabled grpo.use_dynamic_sampling; do
+  # reward_shaping runs on SC since patch 0075.
+  for k in grpo.reward_scaling.enabled grpo.use_dynamic_sampling; do
     on "${k}" && err "single controller does not support ${k} at the pin; set it to false"
   done
   if [[ "${backend}" == vllm ]]; then
