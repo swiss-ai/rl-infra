@@ -44,6 +44,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API = os.environ.get("OPENSANDBOX_DOMAIN", "https://opensandbox-gvisor.breithorn.svc.cscs.ch").rstrip("/") + "/v1"
@@ -272,24 +273,37 @@ def main():
     key = read_key()
 
     if a.list:
-        log("listing the active sandboxes (GET /sandboxes)...")
-        code, text = api("GET", "/sandboxes", key, timeout=60)
-        log(f"list -> {code}")
-        if not code or code >= 300:
-            print(text[:400])
-            return 1
-        try:
-            doc = json.loads(text)
-        except ValueError:
-            print(text[:400])
-            return 1
-        items = doc.get("items") or doc.get("sandboxes") or (doc if isinstance(doc, list) else [])
-        if not items:
+        log("listing the active sandboxes (GET /sandboxes, paginated)...")
+        all_items = []
+        page = 1
+        while True:
+            q = urllib.parse.urlencode({"page": page, "pageSize": 200})
+            code, text = api("GET", f"/sandboxes?{q}", key, timeout=60)
+            if not code or code >= 300:
+                log(f"list page {page} -> {code}")
+                print(text[:400])
+                return 1
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                print(text[:400])
+                return 1
+            items = doc.get("items") or doc.get("sandboxes") or (doc if isinstance(doc, list) else [])
+            if not items:
+                break
+            all_items.extend(items)
+            total = doc.get("total") or doc.get("totalCount")
+            if total and len(all_items) >= int(total):
+                break
+            if len(items) < 200:
+                break
+            page += 1
+        if not all_items:
             print("(no active sandboxes)")
             return 0
         print(f"{'ID':<38} {'STATE':<12} {'IMAGE':<44} {'USER/RUN'}")
         print("-" * 130)
-        for it in items:
+        for it in all_items:
             sid = it.get("id", "?")
             state = ((it.get("status") or {}).get("state")) or it.get("state") or "?"
             image = (it.get("image") or {}).get("uri") or "?"
@@ -297,7 +311,7 @@ def main():
             user = md.get("user") or "?"
             run = md.get("run") or "?"
             print(f"{sid:<38} {str(state):<12} {image[:44]:<44} {user}/{run}")
-        print(f"\n{len(items)} active sandbox(es)")
+        print(f"\n{len(all_items)} active sandbox(es) (across {page} page(s))")
         return 0
 
     log(f"mount point: {a.mount}")
