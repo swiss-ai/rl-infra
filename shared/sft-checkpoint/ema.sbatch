@@ -17,13 +17,15 @@ done
 if [ -e "$EMA_OUT/latest_checkpointed_iteration.txt" ]; then
     echo "ERROR: $EMA_OUT already holds a merge; set EMA_OUT to a new folder"; exit 1
 fi
-echo "START $(date): EMA alpha $EMA_ALPHA (bias-corrected, fp32) of ${#SEL[@]} checkpoints: ${SEL[*]}"
+# bf16 like the training weights, as the HF export and RL expect; EMA_FP32=1 keeps fp32 (to merge the merge again).
+SAVE_DTYPE=--no-save-fp32; if [ "${EMA_FP32:-0}" = 1 ]; then SAVE_DTYPE=""; fi
+echo "START $(date): EMA alpha $EMA_ALPHA (bias-corrected, ${SAVE_DTYPE:-fp32}) of ${#SEL[@]} checkpoints: ${SEL[*]}"
 echo "  $CKPT -> $EMA_OUT; merge.py $(git -C "$MERGE_DIR" rev-parse --short HEAD)"
 export MASTER_ADDR=$(hostname) MASTER_PORT=$(( 20000 + SLURM_JOB_ID % 20000 ))   # scontrol is not in the container
 srun -lu --network=disable_rdzv_get --environment="$SFT_EDF" bash -c "
     export PYTHONPATH=${MERGE_DIR@Q} TMPDIR=/tmp/\$USER-\$SLURM_JOB_ID; mkdir -p \$TMPDIR; cd ${MERGE_DIR@Q}
     python3 tools/checkpoint/merge.py --checkpoints ${CKPT@Q} --iterations ${SEL[*]} --method ema \
-        --ema-alpha $EMA_ALPHA --ema-bias-correction --output ${EMA_OUT@Q}"
+        --ema-alpha $EMA_ALPHA --ema-bias-correction $SAVE_DTYPE --output ${EMA_OUT@Q}"
 # merge.py writes a release checkpoint; it becomes iter_<last merged iteration> with its tracker, like a training
 # checkpoint (merge.py keeps the last source's iteration in common.pt), which the HF exporter's provenance check needs.
 if [ -d "$EMA_OUT/release" ]; then
