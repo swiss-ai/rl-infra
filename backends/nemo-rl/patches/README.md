@@ -10,7 +10,6 @@ Our changes to the repositories a run uses, applied by `../setup/setup.sh` on to
 | `megatron/` | Megatron-LM-MoE; 0007 is KCP context parallelism | `git apply` on the working tree |
 | `gym/` | NeMo Gym, for Gym tasks (`../setup/setup-gym.sh`) | `git apply` on the working tree |
 | `automodel/` | Automodel | `git apply` on the working tree |
-| `vllm/` | the vLLM Apertus 2 model file | `patch` on a copy of the file |
 
 A new NeMo-RL change: commit it in a clone of your own, then export it with the next free number and a subject no
 other patch has (`setup.sh` matches patches by subject):

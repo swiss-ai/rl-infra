@@ -2,13 +2,12 @@
 # One-time setup of the Apertus 2 NeMo-RL stack on the login node (safe to re-run):
 #   1. clone NeMo-RL at the pin, merge the pinned PRs, apply the fork PRs ported to it and our patches
 #      (Alps ray.sub, refit fixes) and check out the Automodel submodule the DTensor (HF) trainer imports (+ our loader patch)
-#      and the Megatron-LM-MoE / Megatron-Bridge sources the Megatron trainer imports, and
-#      fetch the vLLM runner with the NaN fix the image predates (see the pin)
+#      and the Megatron-LM-MoE / Megatron-Bridge sources the Megatron trainer imports
 #   2. on EDF sites (Alps), render the EDF into ~/.edf/<EDF_NAME>.toml (the old one is backed up
 #      if it differs); pyxis sites (HANGANG) get their flags from the same spec at launch
 #   3. images: stage the scratch working copy jobs read from its persistent master (a site may run
-#      the master in place); when that master is missing, import the base image from the site's
-#      registry (JFrog on Alps: enroot, needs your JFrog login) for the UCCL image build
+#      the master in place); when that master is missing, import the image from the site's
+#      registry into it (JFrog on Alps: enroot, needs your JFrog login)
 # Settings come from sites/load.sh (cluster profile, optional site.env, then ./env).
 # SKIP_VLLM_IMAGE=1 skips the standalone vLLM image (not needed for NeMo-RL runs).
 set -euo pipefail
@@ -114,44 +113,6 @@ for p in "${BACKEND_DIR}"/patches/megatron/*.patch; do
     fi
     echo "${h}" >> "${ledger}"
 done
-# vLLM runner with swiss-ai/vllm#24, mounted over the image's copy (see the pin).
-if [[ "$(git hash-object "${VLLM_RUNNER}" 2>/dev/null)" != "${VLLM_RUNNER_BLOB}" ]]; then
-    echo "== vLLM runner with swiss-ai/vllm#24: ${VLLM_RUNNER}"
-    mkdir -p "$(dirname "${VLLM_RUNNER}")"
-    curl -fsSL -o "${VLLM_RUNNER}.tmp.$$" "${VLLM_RUNNER_URL}"
-    if [[ "$(git hash-object "${VLLM_RUNNER}.tmp.$$")" != "${VLLM_RUNNER_BLOB}" ]]; then
-        rm -f "${VLLM_RUNNER}.tmp.$$"
-        echo "ERROR: ${VLLM_RUNNER_URL} is not blob ${VLLM_RUNNER_BLOB}" >&2
-        exit 1
-    fi
-    mv "${VLLM_RUNNER}.tmp.$$" "${VLLM_RUNNER}"
-fi
-# The image's Apertus 2 model with patches/vllm applied, mounted over the image's copy (see the pin).
-# The upstream file is kept next to it; the patched one is rebuilt from it on every run and
-# replaced only when that changes it. Running jobs mount the file itself, and a rename leaves
-# their mount on the old file, which Lustre deletes: model imports in a driver retry then fail
-# (vLLM "Model architectures ['Apertus2KDAForCausalLM'] failed to be inspected").
-if [[ "$(git hash-object "${VLLM_APERTUS2}.orig" 2>/dev/null)" != "${VLLM_APERTUS2_BLOB}" ]]; then
-    echo "== vLLM Apertus 2 model: ${VLLM_APERTUS2}"
-    mkdir -p "$(dirname "${VLLM_APERTUS2}")"
-    curl -fsSL -o "${VLLM_APERTUS2}.tmp.$$" "${VLLM_APERTUS2_URL}"
-    if [[ "$(git hash-object "${VLLM_APERTUS2}.tmp.$$")" != "${VLLM_APERTUS2_BLOB}" ]]; then
-        rm -f "${VLLM_APERTUS2}.tmp.$$"
-        echo "ERROR: ${VLLM_APERTUS2_URL} is not blob ${VLLM_APERTUS2_BLOB}" >&2
-        exit 1
-    fi
-    mv "${VLLM_APERTUS2}.tmp.$$" "${VLLM_APERTUS2}.orig"
-fi
-cp "${VLLM_APERTUS2}.orig" "${VLLM_APERTUS2}.tmp.$$"
-for p in "${BACKEND_DIR}"/patches/vllm/*.patch; do
-    patch -s --fuzz=0 --no-backup-if-mismatch "${VLLM_APERTUS2}.tmp.$$" < "${p}" \
-        || { rm -f "${VLLM_APERTUS2}.tmp.$$"*; echo "ERROR: $(basename "${p}") does not apply" >&2; exit 1; }
-done
-if cmp -s "${VLLM_APERTUS2}.tmp.$$" "${VLLM_APERTUS2}"; then
-    rm -f "${VLLM_APERTUS2}.tmp.$$"
-else
-    mv "${VLLM_APERTUS2}.tmp.$$" "${VLLM_APERTUS2}"
-fi
 
 # 2. Container: the EDF on Alps; pyxis flags are built from the same spec at launch.
 if [[ "${CONTAINER_RUNTIME}" == edf ]]; then
@@ -190,12 +151,5 @@ stage_image() {   # <ref> <master> <work>
 }
 # Striped for many-node opens; not where the image is a shared master used in place.
 [[ "${IMAGE_WORK}" == "${IMAGE_MASTER}" ]] || lfs setstripe -c 16 -S 4M "$(dirname "${IMAGE_WORK}")" 2>/dev/null || true
-if [[ -s "${IMAGE_MASTER}" ]]; then
-    stage_image "" "${IMAGE_MASTER}" "${IMAGE_WORK}"
-else
-    # The image jobs run is built from the JFrog one, not imported.
-    stage_image "${IMAGE_REF}" "${BASE_IMAGE_MASTER}" "${BASE_IMAGE_WORK}"
-    echo "ERROR: ${IMAGE_MASTER} missing; build it with build_image.sh of ~/projects/uccl-image-build on a compute node" >&2
-    exit 1
-fi
+stage_image "${IMAGE_REF}" "${IMAGE_MASTER}" "${IMAGE_WORK}"
 [[ "${SKIP_VLLM_IMAGE:-0}" == 1 ]] || stage_image "${VLLM_IMAGE_REF}" "${VLLM_IMAGE_MASTER}" "${VLLM_IMAGE_WORK}"

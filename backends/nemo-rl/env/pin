@@ -32,17 +32,9 @@ MEGATRON_REF=pull/88/head
 BRIDGE_URL=https://github.com/swiss-ai/Megatron-Bridge.git
 BRIDGE_COMMIT=6ccdb3c369491374f1fef4320886e8bb1394bb3e
 BRIDGE_REF=pull/5/head
-# The image for this pin will carry vLLM swiss-ai/vllm apertus2/main (04e15628e, v0.31.0 + Apertus 2, with #24 below);
-# until it does, the two overlays below stay as they are.
-# The image's vLLM (swiss-ai/vllm d4d41485) predates swiss-ai/vllm#24: DP dummy steps during an
-# in-flight weight update wrote KDA state into live requests' KV blocks, which gave NaN logprobs.
-# The runner at the merge commit is the image's one plus that fix; the EDF mounts it over it.
-VLLM_RUNNER_URL=https://raw.githubusercontent.com/swiss-ai/vllm/b5161a48e6946d96f499c8b019d0d8020223a02b/vllm/v1/worker/gpu_model_runner.py
-VLLM_RUNNER_BLOB=4ec55eef55352090b50a255ee021cbe41daae06f
-# The image's Apertus 2 model, which refuses any quantization; setup.sh applies patches/vllm to it
-# (block FP8 for precision: fp8) and the EDF mounts the result over the image's copy.
-VLLM_APERTUS2_URL=https://raw.githubusercontent.com/swiss-ai/vllm/d4d41485a1cc1aee0d906d19f41523d2fdc67463/vllm/model_executor/models/apertus2.py
-VLLM_APERTUS2_BLOB=722fd25e74a8cc1af56c1501cbb3eaa614a1615b
+# vLLM is the image's (swiss-ai/vllm apertus2/main 04e15628e): it has swiss-ai/vllm#24 (DP dummy steps during an
+# in-flight weight update no longer write KDA state into live requests' KV blocks) and takes block FP8 for Apertus 2,
+# so nothing is mounted over it; the old pin's runner and patched apertus2.py overlays are gone.
 # NeMo Gym for tasks that run on it (setup-gym.sh): the commit the NeMo-RL fork pins, plus patches/gym.
 GYM_URL=https://github.com/swiss-ai/nemo-gym.git
 GYM_COMMIT=267305e2a7bf88153e8ebbca1029ecc1e0f67b25

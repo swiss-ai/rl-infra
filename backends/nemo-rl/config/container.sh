@@ -30,9 +30,7 @@ container_render() {
         -e "s|@@PYDEPS_PKGS@@|$(_sed_escape "${PYDEPS_PKGS:-}")|g" \
         -e "s|@@PYDEPS_PKGS_PY313@@|$(_sed_escape "${PYDEPS_PKGS_PY313:-}")|g" \
         -e "s|@@MEGATRON_DIR@@|${MEGATRON_DIR:-}|g" \
-        -e "s|@@BRIDGE_DIR@@|${BRIDGE_DIR:-}|g" \
-        -e "s|@@VLLM_RUNNER@@|${VLLM_RUNNER:-}|g" \
-        -e "s|@@VLLM_APERTUS2@@|${VLLM_APERTUS2:-}|g"
+        -e "s|@@BRIDGE_DIR@@|${BRIDGE_DIR:-}|g"
 }
 
 # edf: installs the rendered spec as ~/.edf/<EDF_NAME>.toml (the old one is backed up if it differs).

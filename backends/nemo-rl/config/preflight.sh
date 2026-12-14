@@ -234,7 +234,7 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
   # NeMo-RL patches that change grpo.py's loop, which the single controller does not run.
   [[ -n "$(r env.judge_pool)$(r env.extra_judge_pools)" ]] && warn "judge pools (patches 0019, 0027) are set up by grpo.py only; the single controller starts none"
 fi
-# vLLM block FP8 rollouts (precision: fp8). With Apertus 2 (backends/nemo-rl/patches/vllm) the refit can
+# vLLM block FP8 rollouts (precision: fp8). With Apertus 2 (the image's vLLM takes block FP8) the refit can
 # map neither KDA's in_proj_qkvgfab (b_proj and f_a_proj share a 128-row scale block) nor full
 # attention's q/k/v_proj onto FP8 parameters, and would load them wrong without an error.
 vc() { r "policy.generation.vllm_cfg.$1"; }
