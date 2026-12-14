@@ -104,7 +104,7 @@ index cfaf3511a..01b03a64e 100644
  from pathlib import Path
  from typing import Any, Iterable, Mapping
  
-@@ -144,3 +145,21 @@ async def install_from_template(
+@@ -144,3 +145,32 @@ async def install_from_template(
          (setup_dir / "stderr.txt").write_text(result.stderr)
      if result.return_code != 0:
          raise RuntimeError(f"Agent setup failed with exit code {result.return_code}. See logs in {setup_dir}")
@@ -122,7 +122,18 @@ index cfaf3511a..01b03a64e 100644
 +    script, so a read-only mount works.
 +    """
 +    variables = {"name": shlex.quote(name), "bin": shlex.quote(path)}
-+    await install_from_template(agent, environment, MOUNTED_CHECK_TEMPLATE, variables)
++    try:
++        await install_from_template(agent, environment, MOUNTED_CHECK_TEMPLATE, variables)
++    except Exception as exc:
++        # the binary was not found (or not executable): run find on the mount
++        # root and log the listing so the diagnosis shows what is actually
++        # mounted (the real image vs the placeholder, the actual layout).
++        try:
++            listing = await environment.exec(command=f"find /opt/rl-tools -maxdepth 3 2>&1", user="root")
++            agent.logger.error("mount listing for %s (find /opt/rl-tools):\n%s", name, listing)
++        except Exception:
++            pass  # the find itself failed (the sandbox unreachable?); the original error stands
++        raise
 +    stdout = agent.logs_dir / "setup" / "stdout.txt"
 +    line = stdout.read_text(errors="replace").strip().splitlines()[-1:] if stdout.exists() else []
 +    agent.logger.info("%s", line[0] if line else f"using the mounted {name} at {path} (no --version output)")
