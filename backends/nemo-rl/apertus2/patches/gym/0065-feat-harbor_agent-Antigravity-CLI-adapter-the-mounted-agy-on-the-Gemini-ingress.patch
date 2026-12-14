@@ -1,0 +1,899 @@
+diff --git a/responses_api_agents/harbor_agent/README.md b/responses_api_agents/harbor_agent/README.md
+index 294c7a5e..50ceda78 100644
+--- a/responses_api_agents/harbor_agent/README.md
++++ b/responses_api_agents/harbor_agent/README.md
+@@ -14,7 +14,7 @@ It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and re
+ - [NeMo RL Training](#nemo-rl-training)
+   - [Required patches to Gym](#required-patches-to-gym)
+   - [Recommended settings](#recommended-settings)
+-  - [Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)](#agents-inside-the-sandbox-opencode-pi-hermes-mini-swe-agent)
++  - [Agents inside the sandbox (OpenCode, pi, Hermes, Antigravity CLI, mini-swe-agent)](#agents-inside-the-sandbox-opencode-pi-hermes-antigravity-cli-mini-swe-agent)
+   - [Finding failed rollouts](#finding-failed-rollouts)
+   - [Known failure cases during RL training](#known-failure-cases-during-rl-training)
+   - [Failure classes](#failure-classes)
+@@ -474,7 +474,7 @@ policy:
+       enable_chunked_prefill: false     # Disable chunked prefill for stability
+ ```
+ 
+-### Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)
++### Agents inside the sandbox (OpenCode, pi, Hermes, Antigravity CLI, mini-swe-agent)
+ 
+ Terminus-2 runs in the Harbor process and returns its tokens itself (`collect_rollout_details`). An agent that
+ runs *inside* the task sandbox, such as OpenCode, pi or mini-swe-agent, needs three things instead:
+@@ -632,6 +632,60 @@ harbor_agent_kwargs:
+ | `max_turns` | none | Model calls per episode (the summary call included). |
+ | `model_info` | `{}` | `max_input_tokens` / `max_output_tokens`: Hermes's context window and `max_tokens`, and the context limit for failure classes. |
+ 
++**Antigravity CLI** (`AntigravityNemoGym`, Harbor's `AntigravityCli` with Google's `agy`): without a Google
++sign-in the CLI reaches a model only through the Gemini API (`"modelProvider": "gemini"`, `GEMINI_API_KEY`,
++`GOOGLE_GEMINI_BASE_URL`). Every Gym model server serves `POST /v1beta/models/{model}:generateContent` and
++`:streamGenerateContent` (also under `/v1`), mapped onto its own `responses()` like `/v1/messages`
++(`nemo_gym/gemini_converter.py`); the capture middleware observes them as the `gemini` dialect. The adapter sets
++`GOOGLE_GEMINI_BASE_URL` to `api_base` without `/v1`, so the CLI's calls carry the rollout's capture prefix. The
++CLI keeps the function-call ids the server serves and echoes text byte for byte, and in print mode it makes one
++model call per turn and no other, so its calls form one chain. The run uses a custom agent with only the local
++tools (`antigravity_tools`: no subagents, swarm, web search, schedules or questions, each of which is another
++conversation or needs a human), auto-compaction above the model's window (`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%`),
++no self-update, `--print-timeout 24h` (print mode otherwise stops after 5 minutes), `--add-dir "$PWD"` and
++`allowNonWorkspaceAccess`. The CLI's home (settings, the custom agent, its conversation store) is
++`/installed-agent/antigravity-home`, which the agent's commands see as `$HOME`.
++
++The model server needs two switches for this client: `gemini_end_turn_on_cut_or_empty: true` (the CLI discards a
++`MAX_TOKENS` reply and samples it again up to four times, and answers a reply with neither text nor a function
++call with a "try again" user turn without bound; with the switch a cut reply reports `STOP` and an empty one
++carries one space of text, so either ends the episode as it would for OpenCode) and
++`propagate_context_overflow_errors: true` (a prompt over the limit becomes an HTTP 400 that the CLI reports and
++exits on with status 3; HTTP errors are not retried). Without them such a reply or prompt costs extra calls that
++fork the episode's chain, and capture masks the rollout. Under token capture, sampling comes from `sampling_overrides`: the CLI
++sends `maxOutputTokens` 65535 and a thinking budget that Gym ignores.
++
++```yaml
++harbor_agent_name: null
++harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.antigravity_nemo_gym:AntigravityNemoGym"
++harbor_model_base_url: http://127.0.0.1:8000        # the tunnel's sandbox end
++harbor_agent_kwargs:
++  version: 1.5.30
++  antigravity_install: mounted
++  antigravity_bin: /opt/rl-tools/antigravity/1.5.30/agy
++  antigravity_timeout_sec: 1740                     # below harbor_agent_max_timeout, so the verifier still runs
++  model_info:
++    max_input_tokens: ${policy.max_total_sequence_length}
++    max_output_tokens: ${policy.generation.max_new_tokens}
++# and on the policy model server (vllm_model):
++#   gemini_end_turn_on_cut_or_empty: true
++#   propagate_context_overflow_errors: true
++```
++
++| Option | Default | Meaning |
++|---|---|---|
++| `version` | `1.5.30` | agy release. Flags, settings, environment variables and the Gemini requests were checked against this release (`linux-x64-musl`, static); another one needs a re-check. |
++| `antigravity_install` | `mounted` | The only mode: the sandbox already has the binary at `antigravity_bin` (e.g. a read-only image volume); setup checks it and logs its `--version`. |
++| `antigravity_bin` | required | Absolute path of `agy` in the sandbox. |
++| `antigravity_timeout_sec` | none | The CLI is ended with exit 124 after this, so its logs and exit status are recorded before Harbor's agent timeout. |
++| `antigravity_workdir` | none | Absolute path the CLI runs in and uses as its workspace (created if missing); else the image's working directory. |
++| `antigravity_tools` | `read_file, write_file, edit_file, run_command, manage_task` | The custom agent's tools. |
++| `antigravity_settings` | `{}` | Deep-merged last into `~/.gemini/antigravity-cli/settings.json`; `null` deletes a key. |
++| `model_info` | `{}` | `max_input_tokens`: the context limit for failure classes. |
++
++Logs: the CLI's `--output-format stream-json` events in `agent/antigravity.txt`, its stderr (the `AGY_ERROR: {...}`
++line of a failed run) in `agent/antigravity-stderr.txt`, its own log and transcripts in `agent/antigravity/`.
++
+ **Per-sandbox model tunnel** (`harbor_environment_kwargs.model_tunnel`, `NemoGymSandboxEnvironment`): for clusters
+ where sandboxes cannot reach the training nodes but the node reaches the sandbox through the provider's endpoint
+ (e.g. OpenSandbox's proxy or gateway, WebSockets included). At every start the environment uploads
+@@ -743,7 +797,11 @@ reply hit `length` within max(256, 1%) tokens of `harbor_agent_kwargs.model_info
+ reply with room left stays `ok`. For pi the same rules read its `--mode json` events `agent/pi.txt`
+ (`pi_end_flags`: the `stopReason` and `usage` of each assistant `message_end`; a propagated 400 is a `stopReason`
+ of `error` with a context-length `errorMessage`). For Hermes they read its `agent/hermes/agent.log` (`hermes_end_flags`: the `API call #N` lines; Hermes's
+-re-sends of a placeholder count as one call; a propagated 400 is an ERROR line with a context-length message).
++re-sends of a placeholder count as one call; a propagated 400 is an ERROR line with a context-length message). For
++the Antigravity CLI they read its stream-json events `agent/antigravity.txt` (`antigravity_end_flags`: the `usage`
++of each `agent_response` step and the `result` event's `error`, where a propagated 400 carries vLLM's message;
++the events carry no finish reason, so a last reply whose prompt + completion reach the ceiling counts as cut by
++it).
+ 
+ `Terminus2NemoGym` option `context_limit_truncation` (`overflow` by default, or `resample`): a reply with
+ `finish_reason: length` whose prompt + reply (from the model server's `usage`) come within max(256, 1%) tokens of
+diff --git a/responses_api_agents/harbor_agent/app.py b/responses_api_agents/harbor_agent/app.py
+index c270a6fd..5e331d2d 100644
+--- a/responses_api_agents/harbor_agent/app.py
++++ b/responses_api_agents/harbor_agent/app.py
+@@ -47,6 +47,7 @@ from nemo_gym.openai_utils import (
+     NeMoGymResponseCreateParamsNonStreaming,
+ )
+ from responses_api_agents.harbor_agent.failure_classes import (
++    antigravity_end_flags,
+     classify_rollout,
+     hermes_end_flags,
+     opencode_end_flags,
+@@ -164,6 +165,8 @@ _OPENCODE_LOG = "opencode.txt"
+ _PI_LOG = "pi.txt"
+ # Hermes's own agent.log (one line per model call), copied out of its home by HermesNemoGym.
+ _HERMES_AGENT_LOG = "hermes/agent.log"
++# The Antigravity CLI's --output-format stream-json events (AntigravityNemoGym)
++_ANTIGRAVITY_LOG = "antigravity.txt"
+ 
+ 
+ def _exception_type(trial_result: Optional[dict]) -> Optional[str]:
+@@ -369,6 +372,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
+                     opencode_log = trial_dir / "agent" / _OPENCODE_LOG
+                     pi_log = trial_dir / "agent" / _PI_LOG
+                     hermes_log = trial_dir / "agent" / _HERMES_AGENT_LOG
++                    antigravity_log = trial_dir / "agent" / _ANTIGRAVITY_LOG
+                     if flags_path.exists():
+                         flags = json.loads(flags_path.read_text())
+                     elif opencode_log.exists():
+@@ -382,6 +386,11 @@ class HarborAgent(SimpleResponsesAPIAgent):
+                     elif hermes_log.exists():
+                         # nor does Hermes (its exit status 1 does not say why)
+                         flags = hermes_end_flags(hermes_log.read_text(errors="replace"), self._agent_context_limit())
++                    elif antigravity_log.exists():
++                        # nor does the Antigravity CLI (its exit status 3 does not say why)
++                        flags = antigravity_end_flags(
++                            antigravity_log.read_text(errors="replace"), self._agent_context_limit()
++                        )
+                     else:
+                         flags = {}
+                     return (
+diff --git a/responses_api_agents/harbor_agent/custom_agents/antigravity_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/antigravity_nemo_gym.py
+new file mode 100644
+index 00000000..0b679149
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/antigravity_nemo_gym.py
+@@ -0,0 +1,286 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Harbor's Antigravity CLI agent (Google's ``agy``), pointed at a NeMo Gym model server.
++
++Without a Google sign-in, the Antigravity CLI reaches a model only through the Gemini API:
++``"modelProvider": "gemini"`` in its settings, ``GEMINI_API_KEY``, and ``GOOGLE_GEMINI_BASE_URL``
++for a custom endpoint, to which it appends ``/v1beta/models/<model>:streamGenerateContent``. Every
++Gym model server serves those routes (``nemo_gym.gemini_converter``), so this subclass sets
++``GOOGLE_GEMINI_BASE_URL`` to the ``api_base`` that harbor_agent passes without its ``/v1`` (the
++model server, with the rollout's capture prefix when token capture is on) and every call of the
++in-sandbox CLI reaches the Gym model server and can be attributed to its rollout. The model name
++in the URL is the CLI's default; Gym's model server serves its own model whatever the request names.
++
++Under token capture a rollout is usable only when its calls form one chain. Checked against agy
++1.5.30 with a logging Gemini endpoint: one model call per turn and no other (no title, summary or
++web-search call in print mode); the history grows append-only; the CLI keeps the server's
++function-call ids and echoes text byte for byte. What the adapter switches off:
++
++- tools: the run uses a custom agent (``~/.gemini/config/agents/nemogym.md``, ``--agent``) with
++  only the local tools (``antigravity_tools``: read/write/edit files, run commands, manage
++  background tasks). The default agent also has subagents (``invoke_subagent``, ``swarm``, ...),
++  each a separate conversation of model calls, plus web search, schedules, workflows and
++  questions to the user. Its prompt keeps the default sections except the subagent, skills,
++  slash-command and transcript ones; the custom agent's body restores the default identity text.
++- auto-compaction (a summarisation call that rewrites history): ``AGY_CLI_AUTO_COMPACT_OVERRIDE``
++  at 100% of the model's context window, far above the policy's own context limit.
++- the background self-update (``AGY_CLI_DISABLE_AUTO_UPDATE``); the mounted binary is read-only.
++- client re-samples: the CLI discards a ``MAX_TOKENS`` reply and samples it again (up to four
++  times) and answers an empty reply with a "try again" turn without bound; set the model server's
++  ``gemini_end_turn_on_cut_or_empty`` so such a reply ends the episode, and its
++  ``propagate_context_overflow_errors`` so a prompt over the context limit is an HTTP 400 that the
++  CLI reports (``AGY_ERROR``, exit 3) instead of an empty reply. HTTP 4xx/5xx are not retried.
++
++Other CLI behaviour the run relies on: print mode stops after 5 minutes unless
++``--print-timeout`` says otherwise (Harbor's AntigravityCli sets 24h; ``antigravity_timeout_sec``
++bounds the run); ``--add-dir "$PWD"`` makes the task's working directory the workspace and
++``allowNonWorkspaceAccess`` lets the agent use paths outside it. Its Google telemetry and
++experiment fetches fail fast without internet and do not hold up a run.
++
++``antigravity_install: mounted`` (the only mode) runs the binary the sandbox platform mounts
++read-only into every sandbox (an image volume at /opt/rl-tools/antigravity/<version>/agy, the
++static musl x86_64 build of the release); nothing is uploaded and the sandbox needs no internet.
++The CLI's home (settings, the custom agent, its conversation store, ~5 MB) is ``HOME_DIR``, a
++fresh directory outside the task's files; commands the agent runs see it as ``$HOME``.
++
++Logs: the ``--output-format stream-json`` events go to ``/logs/agent/antigravity.txt``
++(``failure_classes.antigravity_end_flags`` reads it), stderr (with the ``AGY_ERROR`` line) to
++``/logs/agent/antigravity-stderr.txt``, the CLI's own log and transcripts to
++``/logs/agent/antigravity/``. No ATIF trajectory: under token capture the model server rebuilds
++the rollout from the captured calls.
++"""
++
++import json
++import shlex
++from pathlib import Path
++from typing import Any, Mapping
++
++from harbor.agents.installed.antigravity_cli import AntigravityCli
++from harbor.agents.installed.base import with_prompt_template
++from harbor.environments.base import BaseEnvironment
++from harbor.models.agent.context import AgentContext
++
++from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    PIPEFAIL_IF_SUPPORTED,
++    TIMEOUT_KILL_AFTER_SEC,
++    ExecInput,
++    check_mounted_binary,
++    deep_merge,
++    drop_shared_kwargs,
++    kwargs_for_harbor_options,
++    run_commands,
++)
++
++
++# The release the flags, settings, environment variables and Gemini requests below were checked against.
++DEFAULT_VERSION = "1.5.30"
++INSTALL_METHODS = ("mounted",)
++
++# The CLI's home: settings.json, the custom agent, its conversation store. Fresh per sandbox, writable by
++# any task user (created 1777 at install), outside /logs/agent so Harbor does not download the ~5 MB.
++HOME_DIR = "/installed-agent/antigravity-home"
++LOG_FILE = "/logs/agent/antigravity.txt"
++STDERR_FILE = "/logs/agent/antigravity-stderr.txt"
++LOG_COPY_DIR = "/logs/agent/antigravity"
++
++AGENT_NAME = "nemogym"
++# The tools that run inside the sandbox and make no model call of their own.
++DEFAULT_TOOLS = ("read_file", "write_file", "edit_file", "run_command", "manage_task")
++# The default agent's identity section; a custom agent's prompt has none of its own.
++AGENT_IDENTITY = (
++    "You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\n"
++    "You are working with a USER to solve their task.\n"
++    "The USER will send you requests, which you must always prioritize addressing. "
++    "User requests are enclosed within <USER_REQUEST> tags."
++)
++
++# Print mode stops after 5 minutes by default; antigravity_timeout_sec is the real bound.
++PRINT_TIMEOUT = "24h"
++# Auto-compaction threshold: the whole window of the CLI's model, far above the policy's context limit.
++AUTO_COMPACT_OVERRIDE = "100%"
++# Under gVisor the Go runtime sees every host CPU; two keep its thread pools small.
++GO_MAX_PROCS = "2"
++CPU_AFFINITY_PREFIX = "(command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 $$ >/dev/null 2>&1 || true); "
++
++HARBOR_AGENT_IMPORT_PATH = "responses_api_agents.harbor_agent.custom_agents.antigravity_nemo_gym:AntigravityNemoGym"
++
++
++def gemini_base_url(api_base: str) -> str:
++    """``api_base`` (".../v1", as harbor_agent passes it) without "/v1": the CLI appends /v1beta/models/..."""
++    return api_base.rstrip("/").removesuffix("/v1")
++
++
++class AntigravityNemoGym(AntigravityCli):
++    @classmethod
++    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
++        # Harbor 0.25 checks the config's kwargs before any trial (Job.create); ours are taken by __init__
++        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
++
++    @classmethod
++    def check_model_credentials(cls, connection, *, kwargs, env, explicit_env=None) -> None:
++        """No-op: the model endpoint is the Gym server (through the sandbox tunnel), which needs no
++        Gemini API key; the CLI gets a placeholder key (``api_key``)."""
++        return None
++
++    def __init__(
++        self,
++        *args: Any,
++        api_base: str | None = None,
++        api_key: str = "EMPTY",
++        responses_create_params: dict[str, Any] | None = None,
++        max_turns: int | None = None,
++        model_info: dict[str, Any] | None = None,
++        antigravity_install: str = "mounted",
++        antigravity_bin: str | None = None,
++        antigravity_timeout_sec: int | None = None,
++        antigravity_workdir: str | None = None,
++        antigravity_tools: list[str] | None = None,
++        antigravity_settings: dict[str, Any] | None = None,
++        **kwargs: Any,
++    ) -> None:
++        super().__init__(*args, **drop_shared_kwargs(kwargs))
++        if not api_base:
++            raise ValueError("AntigravityNemoGym needs api_base (harbor_agent passes the model server URL)")
++        if antigravity_install not in INSTALL_METHODS:
++            raise ValueError(f"antigravity_install must be one of {INSTALL_METHODS}, got {antigravity_install!r}")
++        if not str(antigravity_bin or "").startswith("/"):
++            raise ValueError(
++                f"antigravity_install 'mounted' needs antigravity_bin as an absolute path, got {antigravity_bin!r}"
++            )
++        if antigravity_timeout_sec is not None and int(antigravity_timeout_sec) <= 0:
++            raise ValueError(f"antigravity_timeout_sec must be positive, got {antigravity_timeout_sec!r}")
++        if antigravity_workdir is not None and not str(antigravity_workdir).startswith("/"):
++            raise ValueError(f"antigravity_workdir must be an absolute path, got {antigravity_workdir!r}")
++        tools = list(DEFAULT_TOOLS if antigravity_tools is None else antigravity_tools)
++        if not tools or not all(isinstance(t, str) and t and t.replace("_", "").isalnum() for t in tools):
++            raise ValueError(f"antigravity_tools must be a non-empty list of tool names, got {antigravity_tools!r}")
++        if self._version is None:
++            self._version = DEFAULT_VERSION
++        self._api_base = api_base
++        self._api_key = api_key
++        # Kept for reference; sampling values reach vLLM through vllm_model.sampling_overrides.
++        self._responses_create_params = responses_create_params or {}
++        self._max_turns = max_turns
++        self._model_info = model_info or {}
++        self._install_method = antigravity_install
++        self._antigravity_bin = str(antigravity_bin)
++        self._timeout_sec = int(antigravity_timeout_sec) if antigravity_timeout_sec is not None else None
++        self._workdir = antigravity_workdir
++        self._tools = tools
++        self._settings_overlay = antigravity_settings or {}
++
++    @staticmethod
++    def name() -> str:
++        return "antigravity-nemo-gym"
++
++    # --- install -------------------------------------------------------------------------------
++
++    async def install(self, environment: BaseEnvironment) -> None:
++        """Check the binary the sandbox platform mounts at antigravity_bin; create the CLI's home."""
++        await check_mounted_binary(self, environment, "antigravity", self._antigravity_bin)
++        # as root: the run may be another user's, and the home must be writable for it
++        await environment.exec(
++            command=f"mkdir -p {shlex.quote(HOME_DIR)} && chmod 1777 {shlex.quote(HOME_DIR)}",
++            user="root",
++        )
++
++    # --- configuration -------------------------------------------------------------------------
++
++    def antigravity_settings(self) -> dict[str, Any]:
++        """``~/.gemini/antigravity-cli/settings.json``: the Gemini API provider, paths outside the workspace
++        allowed; ``antigravity_settings`` deep-merged last (a None value deletes a key)."""
++        settings: dict[str, Any] = {
++            "modelProvider": "gemini",
++            "allowNonWorkspaceAccess": True,
++        }
++        return deep_merge(settings, self._settings_overlay)
++
++    def agent_definition(self) -> str:
++        """The custom agent (Markdown with YAML frontmatter): only ``antigravity_tools``, no subagents."""
++        tools = "".join(f"  - {tool}\n" for tool in self._tools)
++        return (
++            "---\n"
++            f"name: {AGENT_NAME}\n"
++            "description: The default coding agent with only tools that run in the sandbox.\n"
++            "mainAgent: true\n"
++            "subagent: false\n"
++            "hidden: true\n"
++            "tools:\n"
++            f"{tools}"
++            "---\n"
++            "# Identity\n\n"
++            f"{AGENT_IDENTITY}\n"
++        )
++
++    def antigravity_env(self) -> dict[str, str]:
++        return {
++            "HOME": HOME_DIR,
++            "GEMINI_API_KEY": self._api_key,
++            "GOOGLE_GEMINI_BASE_URL": gemini_base_url(self._api_base),
++            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
++            "AGY_CLI_AUTO_COMPACT_OVERRIDE": AUTO_COMPACT_OVERRIDE,
++            "GOMAXPROCS": GO_MAX_PROCS,
++        }
++
++    # --- run -----------------------------------------------------------------------------------
++
++    def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
++        cli_dir = f"{HOME_DIR}/.gemini/antigravity-cli"
++        agents_dir = f"{HOME_DIR}/.gemini/config/agents"
++        setup_cmd = (
++            f"mkdir -p {shlex.quote(cli_dir)} {shlex.quote(agents_dir)} {shlex.quote(LOG_COPY_DIR)} && "
++            f"printf '%s' {shlex.quote(json.dumps(self.antigravity_settings(), indent=2))} "
++            f"> {shlex.quote(cli_dir + '/settings.json')} && "
++            f"printf '%s' {shlex.quote(self.agent_definition())} > {shlex.quote(f'{agents_dir}/{AGENT_NAME}.md')}"
++        )
++        argv: list[str] = []
++        if self._timeout_sec is not None:
++            argv += ["timeout", "-k", str(TIMEOUT_KILL_AFTER_SEC), str(self._timeout_sec)]
++        argv += [
++            self._antigravity_bin,
++            "--dangerously-skip-permissions",
++            "--print-timeout",
++            PRINT_TIMEOUT,
++            "--output-format",
++            "stream-json",
++            "--agent",
++            AGENT_NAME,
++            "--log-file",
++            f"{LOG_COPY_DIR}/cli.log",
++        ]
++        # "$PWD" stays unquoted for the shell: the task's working directory is the workspace
++        cli = f'{shlex.join(argv)} --add-dir "$PWD" --prompt={shlex.quote(instruction)}'
++        run_cmd = (
++            f"{PIPEFAIL_IF_SUPPORTED}{CPU_AFFINITY_PREFIX}"
++            f"{cli} 2>{shlex.quote(STDERR_FILE)} </dev/null | tee {shlex.quote(LOG_FILE)}"
++        )
++        if self._workdir:
++            workdir = shlex.quote(self._workdir)
++            run_cmd = f"mkdir -p {workdir} && cd {workdir}; {run_cmd}"
++        # the transcripts of the conversation (the brain dir), for debugging; never fails the run
++        collect_cmd = (
++            f"cp -r {shlex.quote(cli_dir)}/brain/*/.system_generated/logs/. {shlex.quote(LOG_COPY_DIR)}/ "
++            "2>/dev/null || true"
++        )
++        command = f"{setup_cmd} && ({run_cmd}); rc=$?; {collect_cmd}; exit $rc"
++        return [ExecInput(command=command, env=self.antigravity_env())]
++
++    @with_prompt_template
++    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
++        await run_commands(self, environment, self.create_run_agent_commands(instruction))
++
++    def populate_context_post_run(self, context: AgentContext) -> None:
++        # Tokens come from Gym model-server capture, not from ATIF trajectory conversion.
++        pass
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_antigravity_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_antigravity_nemo_gym.py
+new file mode 100644
+index 00000000..e32db597
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/test_antigravity_nemo_gym.py
+@@ -0,0 +1,231 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++import asyncio
++import json
++import shlex
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++
++pytest.importorskip("harbor")
++
++from harbor.agents.installed.antigravity_cli import AntigravityCli  # noqa: E402
++
++from responses_api_agents.harbor_agent.custom_agents import antigravity_nemo_gym as mod  # noqa: E402
++from responses_api_agents.harbor_agent.custom_agents.antigravity_nemo_gym import (  # noqa: E402
++    AGENT_NAME,
++    DEFAULT_TOOLS,
++    DEFAULT_VERSION,
++    HOME_DIR,
++    LOG_FILE,
++    STDERR_FILE,
++    AntigravityNemoGym,
++    gemini_base_url,
++)
++
++
++API_BASE = "http://127.0.0.1:8000/ng-rollout/3-1/training-token-capture/v1"
++BIN = f"/opt/rl-tools/antigravity/{DEFAULT_VERSION}/agy"
++
++
++def _make_agent(tmp_path: Path, **kwargs) -> AntigravityNemoGym:
++    kwargs.setdefault("api_base", API_BASE)
++    kwargs.setdefault("antigravity_bin", BIN)
++    return AntigravityNemoGym(logs_dir=tmp_path, model_name="/scratch/models/chonk-sft-v0.2", **kwargs)
++
++
++class _Env:
++    """Minimal Harbor environment stand-in; records calls; every command exits return_code."""
++
++    def __init__(self, return_code: int = 0) -> None:
++        self.calls: list[dict] = []
++        self.uploads: list[tuple[bytes, str]] = []
++        self.return_code = return_code
++
++    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
++        from harbor.environments.base import ExecResult
++
++        self.calls.append({"command": command, "cwd": cwd, "env": env, "timeout_sec": timeout_sec, "user": user})
++        return ExecResult(stdout="using the mounted antigravity", stderr=None, return_code=self.return_code)
++
++    async def upload_file(self, source_path, target_path):
++        self.uploads.append((Path(source_path).read_bytes(), target_path))
++
++
++def test_is_harbors_antigravity_cli_agent() -> None:
++    assert issubclass(AntigravityNemoGym, AntigravityCli)
++    assert AntigravityNemoGym.name() == "antigravity-nemo-gym"
++    assert mod.HARBOR_AGENT_IMPORT_PATH.endswith("antigravity_nemo_gym:AntigravityNemoGym")
++
++
++def test_needs_api_base_and_an_absolute_binary(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="api_base"):
++        _make_agent(tmp_path, api_base=None)
++    with pytest.raises(ValueError, match="antigravity_bin"):
++        _make_agent(tmp_path, antigravity_bin="agy")
++    with pytest.raises(ValueError, match="antigravity_install"):
++        _make_agent(tmp_path, antigravity_install="installer")
++    with pytest.raises(ValueError, match="antigravity_timeout_sec"):
++        _make_agent(tmp_path, antigravity_timeout_sec=0)
++    with pytest.raises(ValueError, match="antigravity_workdir"):
++        _make_agent(tmp_path, antigravity_workdir="app")
++    with pytest.raises(ValueError, match="antigravity_tools"):
++        _make_agent(tmp_path, antigravity_tools=[])
++    with pytest.raises(ValueError, match="antigravity_tools"):
++        _make_agent(tmp_path, antigravity_tools=["run_command; rm"])
++
++
++def test_version_defaults_to_the_checked_release(tmp_path: Path) -> None:
++    assert _make_agent(tmp_path)._version == DEFAULT_VERSION
++    assert _make_agent(tmp_path, version="1.6.0")._version == "1.6.0"
++
++
++def test_preflight_accepts_own_and_shared_kwargs() -> None:
++    kwargs = {
++        "api_base": API_BASE,
++        "antigravity_bin": BIN,
++        "antigravity_timeout_sec": 1740,
++        "antigravity_workdir": "/app",
++        "antigravity_tools": ["run_command"],
++        "antigravity_settings": {},
++        "version": DEFAULT_VERSION,
++        # shared kwargs harbor_agent / Terminus-2 give every agent (dropped)
++        "responses_create_params": {"temperature": 1.0},
++        "temperature": 1.0,
++        "max_turns": 50,
++        "interleaved_thinking": False,
++        "model_info": {"max_input_tokens": 65536},
++        "enable_summarize": True,
++        "collect_rollout_details": False,
++        "trajectory_config": None,
++        "nemo_model_server_timeout_sec": 120.0,
++        "max_consecutive_truncations": 8,
++        "truncation_retry": "resample",
++        "context_limit_truncation": "overflow",
++    }
++    AntigravityNemoGym.preflight(kwargs=kwargs, env={})
++
++
++def test_needs_no_gemini_api_key() -> None:
++    # the Gym endpoint needs no key; Harbor's AntigravityCli requires GEMINI_API_KEY otherwise
++    assert AntigravityNemoGym.check_model_credentials(object(), kwargs={}, env={}) is None
++
++
++def test_gemini_base_url_drops_the_openai_version_segment() -> None:
++    assert gemini_base_url(API_BASE) == "http://127.0.0.1:8000/ng-rollout/3-1/training-token-capture"
++    assert gemini_base_url("http://127.0.0.1:8000/v1/") == "http://127.0.0.1:8000"
++    assert gemini_base_url("http://127.0.0.1:8000") == "http://127.0.0.1:8000"
++
++
++def test_env_points_the_cli_at_the_model_server(tmp_path: Path) -> None:
++    env = _make_agent(tmp_path, api_key="secret").antigravity_env()
++    assert env == {
++        "HOME": HOME_DIR,
++        "GEMINI_API_KEY": "secret",
++        "GOOGLE_GEMINI_BASE_URL": "http://127.0.0.1:8000/ng-rollout/3-1/training-token-capture",
++        "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
++        "AGY_CLI_AUTO_COMPACT_OVERRIDE": "100%",
++        "GOMAXPROCS": "2",
++    }
++
++
++def test_settings_and_overlay(tmp_path: Path) -> None:
++    assert _make_agent(tmp_path).antigravity_settings() == {"modelProvider": "gemini", "allowNonWorkspaceAccess": True}
++    agent = _make_agent(tmp_path, antigravity_settings={"allowNonWorkspaceAccess": None, "verbosity": "low"})
++    assert agent.antigravity_settings() == {"modelProvider": "gemini", "verbosity": "low"}
++
++
++def test_agent_definition_lists_only_the_local_tools(tmp_path: Path) -> None:
++    definition = _make_agent(tmp_path).agent_definition()
++    frontmatter, body = definition.split("---\n")[1:3]
++    assert f"name: {AGENT_NAME}\n" in frontmatter
++    assert "mainAgent: true\nsubagent: false\n" in frontmatter
++    assert frontmatter.split("tools:\n")[1] == "".join(f"  - {tool}\n" for tool in DEFAULT_TOOLS)
++    assert "invoke_subagent" not in definition and "search_web" not in definition
++    assert body.startswith("# Identity\n\nYou are Antigravity")
++
++    custom = _make_agent(tmp_path, antigravity_tools=["run_command", "read_file"]).agent_definition()
++    assert "tools:\n  - run_command\n  - read_file\n---\n" in custom
++
++
++def test_run_command(tmp_path: Path) -> None:
++    agent = _make_agent(tmp_path, antigravity_timeout_sec=1740, antigravity_workdir="/workspace")
++    [exec_input] = agent.create_run_agent_commands("Fix 'the' bug.\n-Then test.")
++    cmd = exec_input.command
++    assert exec_input.env == agent.antigravity_env()
++    assert f"mkdir -p {HOME_DIR}/.gemini/antigravity-cli {HOME_DIR}/.gemini/config/agents" in cmd
++    assert shlex.quote(json.dumps(agent.antigravity_settings(), indent=2)) in cmd
++    assert f"> {HOME_DIR}/.gemini/antigravity-cli/settings.json" in cmd
++    assert shlex.quote(agent.agent_definition()) in cmd
++    assert f"> {HOME_DIR}/.gemini/config/agents/{AGENT_NAME}.md" in cmd
++    assert "mkdir -p /workspace && cd /workspace;" in cmd
++    assert (
++        f"timeout -k 10 1740 {BIN} --dangerously-skip-permissions --print-timeout 24h --output-format stream-json "
++        f"--agent {AGENT_NAME} --log-file /logs/agent/antigravity/cli.log --add-dir \"$PWD\" "
++        f"--prompt={shlex.quote(chr(10).join(['Fix ' + chr(39) + 'the' + chr(39) + ' bug.', '-Then test.']))} "
++        f"2>{STDERR_FILE} </dev/null | tee {LOG_FILE}"
++    ) in cmd
++    # the transcripts are collected whatever the exit status, which the command keeps
++    assert cmd.endswith("2>/dev/null || true; exit $rc")
++
++
++def test_run_command_without_timeout_or_workdir(tmp_path: Path) -> None:
++    [exec_input] = _make_agent(tmp_path).create_run_agent_commands("go")
++    assert "timeout -k" not in exec_input.command
++    assert " cd " not in exec_input.command
++    assert f"; {BIN} --dangerously-skip-permissions" in exec_input.command
++
++
++def test_run_command_is_valid_shell(tmp_path: Path) -> None:
++    import subprocess
++
++    [exec_input] = _make_agent(tmp_path, antigravity_workdir="/w").create_run_agent_commands("a 'b' \"c\" $HOME `x`")
++    subprocess.run(["bash", "-n", "-c", exec_input.command], check=True)
++
++
++def test_install_checks_the_mounted_binary_and_creates_the_home(tmp_path: Path) -> None:
++    agent = _make_agent(tmp_path)
++    env = _Env()
++    asyncio.run(agent.install(env))
++    assert env.uploads[0][1] == "/installed-agent/install.sh"
++    assert BIN in env.uploads[0][0].decode()
++    assert env.calls[-1] == {
++        "command": f"mkdir -p {HOME_DIR} && chmod 1777 {HOME_DIR}",
++        "cwd": None,
++        "env": None,
++        "timeout_sec": None,
++        "user": "root",
++    }
++
++
++def test_install_fails_without_the_binary(tmp_path: Path) -> None:
++    with pytest.raises(RuntimeError, match="Agent setup failed"):
++        asyncio.run(_make_agent(tmp_path).install(_Env(return_code=1)))
++
++
++def test_run_records_the_command_and_its_exit_status(tmp_path: Path) -> None:
++    agent = _make_agent(tmp_path)
++    env = _Env(return_code=3)
++    asyncio.run(agent.run("go", env, SimpleNamespace()))
++    assert (tmp_path / "command-0" / "return-code.txt").read_text() == "3"
++    assert env.calls[0]["env"]["GOOGLE_GEMINI_BASE_URL"].endswith("/training-token-capture")
++
++
++def test_populate_context_is_a_noop(tmp_path: Path) -> None:
++    ctx = SimpleNamespace()
++    _make_agent(tmp_path).populate_context_post_run(ctx)
++    assert vars(ctx) == {}
+diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
+index 6213b454..02618706 100644
+--- a/responses_api_agents/harbor_agent/failure_classes.py
++++ b/responses_api_agents/harbor_agent/failure_classes.py
+@@ -19,7 +19,8 @@ timing, ``verifier_result``), the agent's ``agent_error_flags.json`` (Terminus2N
+ ended its episode there, since it catches it so the verifier still runs) and an error raised by the Harbor job
+ itself. OpenCode writes no such file; ``opencode_end_flags`` derives the same fields from its
+ ``run --format=json`` log (``agent/opencode.txt``), ``pi_end_flags`` from pi's ``--mode json`` events
+-(``agent/pi.txt``). Classes, first matching rule wins:
++(``agent/pi.txt``), ``antigravity_end_flags`` from the Antigravity CLI's ``--output-format stream-json`` events
++(``agent/antigravity.txt``). Classes, first matching rule wins:
+ 
+ - ``infra``: the sandbox, the model server or Harbor failed, not the policy (the exception types Harbor's own
+   error_policy.py files under SANDBOX_FAILED, plus the Gym/OpenSandbox ones): sandbox start/setup timeouts, an agent
+@@ -389,6 +390,53 @@ def hermes_end_flags(agent_log_text: str, context_limit: Optional[int] = None) -
+     return _context_end_flags("Hermes", steps, overflow_error, context_limit)
+ 
+ 
++def antigravity_end_flags(log_text: str, context_limit: Optional[int] = None) -> dict[str, Any]:
++    """``agent_error_flags.json`` fields for an Antigravity CLI episode that ended at the context limit, else ``{}``.
++
++    ``log_text`` is the CLI's ``--output-format stream-json`` output (one JSON event per line): every model call
++    ends in a ``step_update`` of ``step_type`` ``agent_response`` with that call's ``usage`` (input_tokens,
++    cache_read_tokens, output_tokens with the thinking tokens), the run in a ``result`` event whose ``error``
++    carries the failure (agy 1.5.30). A model-server error ends the run with exit status 3, a context-length
++    400 among them (``propagate_context_overflow_errors``: vLLM's message is in the error text). The finish
++    reason of a call is not in the events; with ``gemini_end_turn_on_cut_or_empty`` a reply cut by the
++    output limit ends the episode, and the endpoint clamps max_tokens to the room left, so a last reply
++    whose prompt + completion come within ``opencode_context_cut_margin`` of ``context_limit`` was cut by
++    the ceiling. Then the rules of ``opencode_end_flags`` apply.
++    """
++    usage_by_step: dict[int, tuple[int, int]] = {}
++    overflow_error: Optional[str] = None
++    for line in str(log_text or "").splitlines():
++        line = line.strip()
++        if not line.startswith("{"):
++            continue
++        try:
++            event = json.loads(line)
++        except ValueError:
++            continue
++        if not isinstance(event, dict):
++            continue
++        if event.get("event") == "step_update" and isinstance(event.get("step_update"), dict):
++            update = event["step_update"]
++            usage = update.get("usage")
++            index = update.get("step_index")
++            if update.get("step_type") != "agent_response" or not isinstance(usage, dict):
++                continue
++            if isinstance(index, bool) or not isinstance(index, int):
++                continue
++            prompt = _int(usage.get("input_tokens")) + _int(usage.get("cache_read_tokens"))
++            usage_by_step[index] = (prompt, _int(usage.get("output_tokens")))
++        elif event.get("event") == "result" and isinstance(event.get("result"), dict) and overflow_error is None:
++            error = str(event["result"].get("error") or "")
++            if _CONTEXT_TEXT.search(error):
++                overflow_error = error
++    steps = [("", prompt, completion) for _, (prompt, completion) in sorted(usage_by_step.items())]
++    if steps and context_limit:
++        _, prompt, completion = steps[-1]
++        if prompt + completion >= context_limit - opencode_context_cut_margin(context_limit):
++            steps[-1] = ("length", prompt, completion)
++    return _context_end_flags("Antigravity", steps, overflow_error, context_limit)
++
++
+ def classify_rollout(
+     trial_result: Optional[dict],
+     agent_error_flags: Optional[dict] = None,
+diff --git a/responses_api_agents/harbor_agent/tests/test_app.py b/responses_api_agents/harbor_agent/tests/test_app.py
+index 7f4e5ee7..87c9ca8d 100644
+--- a/responses_api_agents/harbor_agent/tests/test_app.py
++++ b/responses_api_agents/harbor_agent/tests/test_app.py
+@@ -672,6 +672,36 @@ class TestApp:
+         assert dumped["failure_detail"].startswith("ContextLengthExceededError: Hermes: model call 2 ")
+         assert response.instance_config == {"mask_sample": True}
+ 
++    async def test_run_classifies_an_antigravity_context_overflow_from_its_stream_log(self):
++        # the Antigravity CLI writes no ATIF (AntigravityNemoGym) and no agent_error_flags.json; its stream-json
++        # events are agent/antigravity.txt, a propagated context-length 400 ends the run in a result error
++        error = (
++            "agent executor error: generating and executing: Error 400, Message: {\"message\":\"This model's "
++            "maximum context length is 65536 tokens.\"}, Status: 400 Bad Request, Details: []"
++        )
++        usage = {"input_tokens": 5406, "output_tokens": 80, "cache_read_tokens": 0}
++        log = "\n".join(
++            [
++                json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "usage": usage}}),
++                json.dumps({"event": "result", "result": {"status": "ERROR", "error": error}}),
++            ]
++        )
++        server = self._capture_server(
++            harbor_agent_name=None,
++            harbor_agent_import_path=(
++                "responses_api_agents.harbor_agent.custom_agents.antigravity_nemo_gym:AntigravityNemoGym"
++            ),
++            harbor_mask_context_overflow=True,
++        )
++        trial_result = {**DEFAULT_TRIAL_RESULT, "verifier_result": {"rewards": {"reward": 0.0}}}
++        with _harbor_run_mocks(trial_result=trial_result, agent_files={"antigravity.txt": log}):
++            response = await server.run(self._capture_request())
++
++        dumped = response.model_dump()
++        assert (dumped["failure_class"], dumped["failure_context_overflow"]) == ("context_overflow", 1)
++        assert dumped["failure_detail"].startswith("ContextLengthExceededError: Antigravity: agent executor error")
++        assert response.instance_config == {"mask_sample": True}
++
+     async def test_run_opencode_log_without_overflow_stays_ok(self):
+         log = json.dumps({"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": 5600, "output": 40}}})
+         server = self._capture_server(harbor_mask_context_overflow=True)
+diff --git a/responses_api_agents/harbor_agent/tests/test_failure_classes.py b/responses_api_agents/harbor_agent/tests/test_failure_classes.py
+index 8d3ffeb2..23bbb232 100644
+--- a/responses_api_agents/harbor_agent/tests/test_failure_classes.py
++++ b/responses_api_agents/harbor_agent/tests/test_failure_classes.py
+@@ -21,6 +21,7 @@ import pytest
+ from responses_api_agents.harbor_agent.custom_agents.llms.nemo_gym_llm import context_cut_margin
+ from responses_api_agents.harbor_agent.failure_classes import (
+     FAILURE_CLASSES,
++    antigravity_end_flags,
+     classify_rollout,
+     hermes_end_flags,
+     mask_secrets,
+@@ -705,3 +706,111 @@ def test_hermes_reply_cut_by_the_context_ceiling() -> None:
+ )
+ def test_hermes_logs_without_a_context_overflow_give_no_flags(log, context_limit) -> None:
+     assert hermes_end_flags(log, context_limit=context_limit) == {}
++
++
++# The Antigravity CLI's --output-format stream-json events (agy 1.5.30): one agent_response step_update with that
++# call's usage per model call, a result event at the end (with the error of a failed run).
++_AGY_CONVERSATION = "245d67a1-c9c5-4228-b4b5-c4e783f00f2e"
++
++
++def _agy_event(event: str, **payload) -> str:
++    return json.dumps({"event": event, event: {"conversation_id": _AGY_CONVERSATION, **payload}})
++
++
++def _agy_response(step: int, prompt: int, completion: int, cached: int = 0) -> str:
++    usage = {
++        "input_tokens": prompt - cached,
++        "output_tokens": completion,
++        "thinking_tokens": 10,
++        "cache_read_tokens": cached,
++        "total_tokens": prompt + completion,
++    }
++    return _agy_event("step_update", step_index=step, state="DONE", step_type="agent_response", usage=usage)
++
++
++def _agy_tool(step: int) -> str:
++    return _agy_event("step_update", step_index=step, state="DONE", step_type="tool", tool_name="run_command")
++
++
++def _agy_result(status: str = "SUCCESS", error: str = "") -> str:
++    result = {"status": status, "response": "", "num_turns": 1}
++    if error:
++        result["error"] = error
++    return _agy_event("result", **result)
++
++
++def _agy_log(*lines: str) -> str:
++    init = json.dumps({"event": "init", "conversation_id": _AGY_CONVERSATION, "init": {"agent": "nemogym"}})
++    user = _agy_event("step_update", step_index=0, state="DONE", step_type="user_input")
++    return "\n".join([init, user, *lines]) + "\n"
++
++
++_AGY_400 = (
++    "agent executor error: generating and executing: Error 400, Message: {\"object\":\"error\",\"message\":"
++    "\"This model's maximum context length is 65536 tokens. However, you requested 65600 tokens in the messages, "
++    "Please reduce the length of the messages. None\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}, "
++    "Status: 400 Bad Request, Details: []"
++)
++
++
++def test_antigravity_context_length_error_on_the_first_call_is_a_prompt_that_does_not_fit() -> None:
++    # propagate_context_overflow_errors: vLLM's 400 reaches the CLI, which ends the run (exit 3, no retry)
++    log = _agy_log(_agy_event("step_update", step_index=1, state="DONE", step_type="error_message"), _agy_result("ERROR", _AGY_400))
++    flags = antigravity_end_flags(log, context_limit=65536)
++
++    assert (flags["answered_model_calls"], flags["prompt_over_context_limit"]) == (0, True)
++    failure = classify_rollout(_trial(), flags)
++    assert failure.failure_class == "context_overflow"
++    assert failure.detail.startswith("prompt does not fit: ContextLengthExceededError: Antigravity: agent executor")
++
++
++def test_antigravity_context_length_error_mid_episode_is_a_context_overflow() -> None:
++    log = _agy_log(_agy_response(1, 5406, 80), _agy_tool(2), _agy_result("ERROR", _AGY_400))
++    flags = antigravity_end_flags(log, context_limit=None)
++
++    assert flags["answered_model_calls"] == 1
++    assert classify_rollout(_trial(), flags).failure_class == "context_overflow"
++
++
++def test_antigravity_reply_cut_by_the_context_ceiling() -> None:
++    # gemini_end_turn_on_cut_or_empty: a cut reply ends the episode; prompt + completion reach the ceiling
++    log = _agy_log(_agy_response(1, 5406, 80), _agy_tool(2), _agy_response(3, 60000, 5536, cached=4096), _agy_result())
++    flags = antigravity_end_flags(log, context_limit=65536)
++
++    assert (flags["prompt_over_context_limit"], flags["last_truncation_at_context_limit"]) == (False, True)
++    failure = classify_rollout(_trial(), flags)
++    assert failure.failure_class == "context_overflow"
++    assert "(prompt 60000 + completion 5536 of 65536); Antigravity ended the episode" in failure.detail
++
++
++def test_antigravity_repeated_usage_of_one_step_counts_once() -> None:
++    log = _agy_log(_agy_response(1, 5406, 80), _agy_response(1, 5406, 80), _agy_response(3, 60000, 5536))
++    assert antigravity_end_flags(log, context_limit=65536)["answered_model_calls"] == 2
++
++
++@pytest.mark.parametrize(
++    "log, context_limit",
++    [
++        pytest.param(_agy_log(_agy_response(1, 5406, 80), _agy_tool(2), _agy_response(3, 5600, 40), _agy_result()), 65536, id="stopped"),
++        pytest.param(_agy_log(_agy_response(1, 60000, 5536), _agy_result()), None, id="no-limit-known"),
++        pytest.param(_agy_log(_agy_response(1, 60000, 5536), _agy_tool(2), _agy_response(3, 61000, 40)), 65536, id="ceiling-not-last"),
++        pytest.param(
++            _agy_log(_agy_response(1, 5406, 80), _agy_result("ERROR", "Error 500, Message: internal error")),
++            65536,
++            id="other-error",
++        ),
++        # a context-length phrase in a tool's output does not count
++        pytest.param(
++            _agy_log(
++                _agy_event("step_update", step_index=2, state="DONE", step_type="tool", tool_info={"output": "maximum context length"}),
++                _agy_result(),
++            ),
++            65536,
++            id="tool-output",
++        ),
++        pytest.param("", 65536, id="empty-log"),
++        pytest.param("error: interrupted\n{not json\n[1, 2]\n", 65536, id="junk"),
++    ],
++)
++def test_antigravity_logs_without_a_context_overflow_give_no_flags(log, context_limit) -> None:
++    assert antigravity_end_flags(log, context_limit=context_limit) == {}

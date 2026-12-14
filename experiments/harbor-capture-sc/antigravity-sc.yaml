@@ -1,0 +1,73 @@
+# Task overlay: Google's Antigravity CLI (agy 1.5.30; PROPRIETARY, the Google Antigravity Additional Terms of
+# Service; the static musl x86_64 build of the release that antigravity.google/cli/install.sh installs) instead of
+# Terminus-2, inside the task sandbox (run-agent-v.sh AGENT=antigravity, always together with tunnel-sc.yaml). The
+# CLI calls the model through the per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model (Gym patches
+# 0016+0017), like codex-sc.yaml.
+#
+# Gym patch 0064 (the model server's Gemini ingress, nemo_gym/gemini_converter.py): without a Google sign-in the
+#   CLI reaches a model only through the Gemini API ("modelProvider": "gemini", GEMINI_API_KEY,
+#   GOOGLE_GEMINI_BASE_URL + /v1beta/models/<model>:streamGenerateContent). Every Gym model server now serves
+#   generateContent / streamGenerateContent, mapped onto its own responses() like /v1/messages, so token capture
+#   applies unchanged (the capture middleware observes the routes as the 'gemini' dialect). The served function-call
+#   ids reach the CLI, which echoes them and the text byte for byte: one chain per episode (checked with the real
+#   CLI against the ingress: every follow-up request resolves to the call that served it).
+#
+# Gym patch 0065 (AntigravityNemoGym, custom_agents/antigravity_nemo_gym.py, Harbor's AntigravityCli):
+#   - install: the agent-image-volumes OCI image (rl-registry rl-tools/antigravity, built from the release asset
+#     by images/agent-bin/build.sh on the agent-image-volumes branch) is mounted into every sandbox at
+#     /opt/rl-tools/antigravity/<version>/agy (Gym patch 0049's mounted mode); the adapter only checks the binary.
+#     Nothing is uploaded: the sandbox needs no internet (the CLI's Google telemetry and experiment fetches fail
+#     fast without it), no staging dir on the login node.
+#   - BYOK: GOOGLE_GEMINI_BASE_URL = api_base without /v1 (the tunnelled policy_model with the rollout's capture
+#     prefix), GEMINI_API_KEY "EMPTY", Harbor's API-key requirement bypassed (check_model_credentials no-op).
+#   - capture: a custom agent with only the local tools (read/write/edit file, run_command, manage_task: no
+#     subagents, swarm, web search, schedules or questions); auto-compaction at 100% of the model's window
+#     (AGY_CLI_AUTO_COMPACT_OVERRIDE); no self-update (AGY_CLI_DISABLE_AUTO_UPDATE); --print-timeout 24h (print
+#     mode otherwise stops after 5 minutes); the CLI's home at /installed-agent/antigravity-home.
+#   - failure classes from the CLI's stream-json events (agent/antigravity.txt, antigravity_end_flags).
+#
+# The two model-server switches below are REQUIRED for this client: the CLI discards a MAX_TOKENS reply and samples
+# it again (up to four times) and answers a reply with neither text nor a tool call with a "try again" turn
+# without bound (both checked against 1.5.30); an empty context-overflow placeholder would do the latter.
+#
+# Env (run-agent-v.sh exports them when set):
+#   ANTIGRAVITY_VERSION      default 1.5.30; another version needs a new image in rl-tools/antigravity and a re-check
+#   ANTIGRAVITY_TIMEOUT_SEC  default 1740 (run-ag.yaml): the CLI is ended with exit 124 before Harbor's agent timeout
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_name: null
+          harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.antigravity_nemo_gym:AntigravityNemoGym"
+          # the tunnel's sandbox end (tunnel-sc.yaml pod_port); harbor_agent appends /ng-rollout/<id>/...
+          harbor_model_base_url: http://127.0.0.1:8000
+          harbor_agent_kwargs:
+            version: ${oc.env:ANTIGRAVITY_VERSION,1.5.30}
+            # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's mounted mode,
+            # /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
+            antigravity_install: mounted
+            antigravity_bin: /opt/rl-tools/antigravity/${oc.env:ANTIGRAVITY_VERSION,1.5.30}/agy
+            # oc.decode: oc.env returns strings
+            antigravity_timeout_sec: ${oc.decode:${oc.env:ANTIGRAVITY_TIMEOUT_SEC,1740}}
+            model_info:
+              max_input_tokens: ${policy.max_total_sequence_length}
+              max_output_tokens: ${policy.generation.max_new_tokens}
+            # deep-merged last into ~/.gemini/antigravity-cli/settings.json
+            antigravity_settings: {}
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          # REQUIRED: the CLI sends maxOutputTokens 65535 and a thinking budget, no temperature or top_p;
+          # NeMo-RL's HTTP server asserts the train profile (vllm_worker_async.py). Gym applies these last to
+          # every engine request.
+          sampling_overrides:
+            temperature: ${policy.generation.temperature}
+            top_p: ${policy.generation.top_p}
+            max_tokens: ${policy.generation.max_new_tokens}
+          # Gym 0064: a reply cut by the output limit reports STOP, one with neither text nor a tool call carries
+          # one space of text, so either ends the episode instead of a re-sample / "try again" loop
+          gemini_end_turn_on_cut_or_empty: true
+          # a prompt over the context limit is vLLM's HTTP 400 (the CLI reports it in AGY_ERROR and exits 3, no
+          # retry), not the empty placeholder
+          propagate_context_overflow_errors: true

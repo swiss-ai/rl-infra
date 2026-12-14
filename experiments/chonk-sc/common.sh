@@ -213,11 +213,12 @@ agent_v_tag() {
         copilot) echo cv ;;
         codex) echo cx ;;
         openhands) echo oh ;;
-        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV), hermes (run HV), copilot (run CV), codex (run CX) or openhands (run OH), not '$1'" >&2; return 1 ;;
+        antigravity) echo ag ;;
+        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV), hermes (run HV), copilot (run CV), codex (run CX), openhands (run OH) or antigravity (run AG), not '$1'" >&2; return 1 ;;
     esac
 }
 
-# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv / RUNS=hv / RUNS=cv / RUNS=cx).
+# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv / RUNS=hv / RUNS=cv / RUNS=cx / RUNS=oh / RUNS=ag).
 agent_v_agent() {
     case "$1" in
         ov) echo opencode ;;
@@ -226,6 +227,7 @@ agent_v_agent() {
         cv) echo copilot ;;
         cx) echo codex ;;
         oh) echo openhands ;;
+        ag) echo antigravity ;;
         *) echo "agent_v_agent: no in-pod agent run '$1'" >&2; return 1 ;;
     esac
 }
@@ -267,8 +269,9 @@ agent_v_defaults() {
     if [[ -n "${AGENT_CAP}" ]]; then
         : "${OPENCODE_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${PI_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
         : "${HERMES_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${COPILOT_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${OPENHANDS_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
-        : "${CODEX_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
+        : "${CODEX_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${ANTIGRAVITY_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
         export OPENCODE_TIMEOUT_SEC PI_TIMEOUT_SEC HERMES_TIMEOUT_SEC COPILOT_TIMEOUT_SEC OPENHANDS_TIMEOUT_SEC CODEX_TIMEOUT_SEC
+        export ANTIGRAVITY_TIMEOUT_SEC
     fi
     export CTX STEPS PROMPTS SANDBOXES GATEWAY_PROXY MODEL_CALLS HARBOR_ROOT AGENT_V_RECIPE AGENT_V_DP
 }
@@ -293,7 +296,9 @@ agent_v_overlays() {
                    "${HERE}/run-agent-v.yaml" "${HERE}/run-cx.yaml" ;;
         openhands) printf '%s\n' "${CAPTURE_SC}/openhands-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
                     "${HERE}/run-agent-v.yaml" "${HERE}/run-oh.yaml" ;;
-        *) echo "agent_v_overlays: AGENT must be opencode, pi, hermes, copilot, codex or openhands, not $1" >&2; return 1 ;;
+        antigravity) printf '%s\n' "${CAPTURE_SC}/antigravity-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
+                    "${HERE}/run-agent-v.yaml" "${HERE}/run-ag.yaml" ;;
+        *) echo "agent_v_overlays: AGENT must be opencode, pi, hermes, copilot, codex, openhands or antigravity, not $1" >&2; return 1 ;;
     esac
 }
 
@@ -357,14 +362,14 @@ compose_cfg() {
         # W: run O on SWE-Lego (run-s.sh AGENT=opencode TASKS=swe-lego): + run-s-swe-lego.yaml
         w) compose_cfg o "$2" || return 1
            printf '  - %s\n' "$(realpath "${HERE}/run-s-swe-lego.yaml")" >> "$2" ;;
-        # OV / PV / HV / CV / CX: run-agent-v.sh AGENT=opencode / pi / hermes / copilot / codex
-        # (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs agent_v_defaults first (the recipe follows CTX)
-        ov|pv|hv|cv|cx|oh) local o agent
+        # OV / PV / HV / CV / CX / OH / AG: run-agent-v.sh AGENT=opencode / pi / hermes / copilot / codex / openhands /
+        # antigravity (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs agent_v_defaults first (the recipe follows CTX)
+        ov|pv|hv|cv|cx|oh|ag) local o agent
            agent="$(agent_v_agent "$1")" || return 1
            verified_task_copy "${2%.yaml}-task.yaml" || return 1
            printf 'defaults:\n  - %s\n  - %s\n' "${AGENT_V_RECIPE}" "$(realpath "${2%.yaml}-task.yaml")" > "$2"
            while read -r o; do printf '  - %s\n' "$(realpath "${o}")" >> "$2"; done < <(agent_v_overlays "${agent}") ;;
-        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv, hv, cv, cx or oh" >&2; return 1 ;;
+        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv, hv, cv, cx, oh or ag" >&2; return 1 ;;
     esac
 }
 
@@ -615,8 +620,8 @@ check_gym_capture() {
 }
 
 # check_gym_agents <agent>: the in-pod agent (opencode: runs O/OV; pi: run PV; hermes: run HV; copilot: run CV;
-# codex: run CX) and the per-pod model tunnel are in the Gym checkout (after check_gym_capture). Returns the
-# number of failures.
+# codex: run CX; openhands: run OH; antigravity: run AG) and the per-pod model tunnel are in the Gym checkout (after
+# check_gym_capture). Returns the number of failures.
 check_gym_agents() {
     local g="${NEMO_RL_DIR}/3rdparty/Gym-workspace/Gym" fails=0
     local ca="${g}/responses_api_agents/harbor_agent/custom_agents"
@@ -703,6 +708,23 @@ check_gym_agents() {
             grep -q "optional.*name" "${g}/nemo_gym/openai_utils.py" 2>/dev/null \
                 && ok "Gym patch 0060: an optional name on ChatCompletion tool messages allowed and excluded" \
                 || bad "Gym patch 0060 missing (the optional-name handling in nemo_gym/openai_utils.py)" ;;
+        antigravity)
+            # the CLI speaks only the Gemini API: every model server serves generateContent, mapped onto responses()
+            grep -q "class GeminiConverter" "${g}/nemo_gym/gemini_converter.py" 2>/dev/null \
+                && grep -q "streamGenerateContent" "${g}/nemo_gym/base_responses_api_model.py" 2>/dev/null \
+                && ok "Gym patch 0064: the model server's Gemini generateContent routes (observed by capture as 'gemini')" \
+                || bad "Gym patch 0064 missing (nemo_gym/gemini_converter.py, the Gemini routes in base_responses_api_model.py)"
+            # the CLI re-samples a MAX_TOKENS reply and answers an empty one with "try again" without bound
+            grep -q "gemini_end_turn_on_cut_or_empty" "${g}/nemo_gym/base_responses_api_model.py" 2>/dev/null \
+                && ok "Gym patch 0064: gemini_end_turn_on_cut_or_empty (a cut or empty reply ends the episode)" \
+                || bad "Gym patch 0064 missing (gemini_end_turn_on_cut_or_empty in nemo_gym/base_responses_api_model.py)"
+            grep -q "class AntigravityNemoGym" "${ca}/antigravity_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0065: AntigravityNemoGym (the agent-image-volumes mount at /opt/rl-tools/antigravity/<version>/agy, local tools only)" \
+                || bad "Gym patch 0065 missing (AntigravityNemoGym, custom_agents/antigravity_nemo_gym.py)"
+            # without it an Antigravity rollout that ran into the context limit reads as a plain agent failure
+            grep -q "def antigravity_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
+                && ok "Gym patch 0065: failure classes from the CLI's stream-json events (agent/antigravity.txt)" \
+                || bad "Gym patch 0065 missing (antigravity_end_flags in harbor_agent/failure_classes.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"

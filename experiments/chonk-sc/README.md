@@ -20,6 +20,7 @@ i.e. vLLM DP4 per node through NVIDIA-NeMo/RL#2517) trained through
 | `run-agent-v.sh`, `run-agent-v.yaml`, `run-ov.yaml` | run OV: OpenCode in the pod on run V's verified tasks, SC + token capture, 24k on 20 nodes; `CTX=65536`: long context |
 | `run-pv.yaml` | run PV (`run-agent-v.sh AGENT=pi`): the pi coding agent instead of OpenCode; not run on the cluster yet |
 | `run-hv.yaml` | run HV (`run-agent-v.sh AGENT=hermes`): Hermes Agent instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox |
+| `run-ag.yaml` | run AG (`run-agent-v.sh AGENT=antigravity`): Google's Antigravity CLI instead of OpenCode, on Gym's Gemini API routes; not run on the cluster yet |
 | `common.sh` | config composition, the long-context profile of runs V and OV, and the clone / Gym checks, shared by the scripts |
 
 Runs A and B: 3 steps, `async_rl` sampler `in_order` with lookahead 0 (synchronous), one chunk per
@@ -346,6 +347,45 @@ What to look at in the smoke: `agent/setup/` (install: "installed Hermes 0.23.6"
 `agent/command-0/` (return code), `agent/hermes.txt` (stream-json events; the last `result`), `agent/hermes/agent.log`
 (`API call #N` lines), the capture's rejected rows, and in `model-calls/` that the requests carry no `reasoning_effort`,
 the assistant echoes no `reasoning` after the model server, and that the GET probes of `/models` are answered.
+
+## Run AG: the Antigravity CLI on the verified tasks (`run-agent-v.sh AGENT=antigravity`)
+
+Run OV with Google's [Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy` 1.5.30, the binary
+`https://antigravity.google/cli/install.sh` installs; **proprietary**, the Google Antigravity Additional Terms of
+Service) instead of OpenCode: same tasks, layout, tunnel, token capture and long-context profile; config
+`../harbor-capture-sc/antigravity-sc.yaml` and `run-ag.yaml`. Without a Google sign-in the CLI talks to a model only
+through the Gemini API (`modelProvider: "gemini"`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`), so Gym patch 0064 gives
+every model server `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`, mapped onto its own
+`responses()` (token capture unchanged; the capture middleware observes them as the `gemini` dialect), and Gym patch
+0065 adds `AntigravityNemoGym` (Harbor's `AntigravityCli`) and the failure classes from the CLI's stream-json events
+(`agent/antigravity.txt`). The agent-image-volumes OCI image (rl-registry `rl-tools/antigravity`, the release's static
+`linux-x64-musl` build; `images/agent-bin/build.sh antigravity` on the agent-image-volumes branch) is mounted into
+every sandbox at `/opt/rl-tools/antigravity/<version>/agy`; nothing is uploaded.
+
+The CLI runs a custom agent with only the local tools (read/write/edit file, run_command, manage_task: no
+subagents, swarm, web search, schedules or questions to the user), auto-compaction at 100% of its model's window,
+no self-update, `--print-timeout 24h` (print mode stops after 5 minutes otherwise), its home at
+`/installed-agent/antigravity-home`. Two model-server switches in `antigravity-sc.yaml` are required: the CLI
+discards a `MAX_TOKENS` reply and samples it again (4 times) and answers a reply with neither text nor a tool call
+with a "try again" turn without bound, so `gemini_end_turn_on_cut_or_empty` ends the episode on either, and
+`propagate_context_overflow_errors` turns a prompt over the limit into an HTTP 400 the CLI exits on (status 3). The
+CLI is ended at `ANTIGRAVITY_TIMEOUT_SEC` (1740 s; at long context `AGENT_CAP - 60`). **Untested on the cluster**:
+tested offline with the real CLI (arm64 build of the same release) against Gym's ingress through the rollout
+prefix, every follow-up request resolving to the call that served it; a smoke run first, after the image is pushed.
+
+```bash
+bash backends/nemo-rl/apertus2/setup-gym.sh          # Gym patches 0064/0065
+CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
+SMOKE=1 CTX=65536 AGENT=antigravity DRY_RUN=1 bash experiments/chonk-sc/run-agent-v.sh
+SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh      # 1 step, 4 x 8
+```
+
+What to look at in the smoke: `agent/setup/` ("using the mounted antigravity at ... --version: 1.5.30"; a missing
+image lists `/opt/rl-tools`), `agent/command-0/` (return code: 0, 3 after a model-server error, 124 at the timeout),
+`agent/antigravity.txt` (stream-json events; the last `result`), `agent/antigravity-stderr.txt` (the `AGY_ERROR`
+line of a failed run), `agent/antigravity/` (the CLI's log and transcripts), the capture's rejected rows, and in
+`model-calls/` that every call is `/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent` with the five
+tools, and that no call follows a cut or empty reply.
 
 ## Long context: runs V and OV at 64K (`CTX=65536`)
 

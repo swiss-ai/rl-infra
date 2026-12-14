@@ -96,6 +96,10 @@ SMOKE=1 CTX=65536 AGENT=pi bash experiments/chonk-sc/run-agent-v.sh
 CTX=65536 RUNS=hv bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=hermes bash experiments/chonk-sc/run-agent-v.sh
 
+# run AG (the Antigravity CLI on Gym's Gemini API routes; not run on the cluster yet, README.md "Run AG")
+CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
+SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh
+
 # run V (Terminus-2)
 SMOKE=1 CTX=65536 DRY_RUN=1 bash experiments/chonk-sc/run-v-24k.sh
 SMOKE=1 CTX=65536 bash experiments/chonk-sc/run-v-24k.sh
