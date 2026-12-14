@@ -18,7 +18,8 @@ read -r -a dumps <<< "${DUMP}"
 [[ -n "${AFTER:-}" ]] || for d in "${dumps[@]}"; do [[ -d "${d}" ]] || { echo "ERROR: DUMP folder ${d} not found" >&2; exit 1; }; done
 opts=""; [[ $# -eq 0 ]] || printf -v opts '%q ' "$@"
 echo "traces ${NAME}: ${DUMP} -> ${OUT}/${NAME} ${*}"
-sbatch ${AFTER:+--dependency=afterany:${AFTER}} --nodes=1 --time="${TRACE_TIME:-01:00:00}" --account="${ACCOUNT}" --partition="${TRACE_PARTITION:-debug}" \
+read -r -a extra <<< "${TRACE_SBATCH_EXTRA:-}"   # e.g. TRACE_PARTITION=highprio TRACE_SBATCH_EXTRA=--qos=highprio2
+sbatch ${extra[@]+"${extra[@]}"} ${AFTER:+--dependency=afterany:${AFTER}} --nodes=1 --time="${TRACE_TIME:-01:00:00}" --account="${ACCOUNT}" --partition="${TRACE_PARTITION:-debug}" \
     --job-name="ntp-traces-${NAME}" --output="${SFT_OUT}/logs/%x-%j.out" --chdir="${SFT_OUT}/logs" <<SBATCH
 #!/bin/bash
 set -euo pipefail

@@ -15,7 +15,8 @@ NAME="$(yq r "${SPEC}" name)"
 OUT="${SFT_OUT}/data"; mkdir -p "${OUT}" "${SFT_OUT}/logs"
 DRY="${DRY_RUN:+--dry-run}"
 echo "mix ${NAME}: ${SPEC} -> ${OUT}/${NAME} ${DRY}"
-sbatch ${AFTER:+--dependency=afterok:${AFTER}} --nodes=1 --time="${MIX_TIME:-01:30:00}" --account="${ACCOUNT}" \
+read -r -a extra <<< "${MIX_SBATCH_EXTRA:-}"   # e.g. MIX_PARTITION=highprio MIX_SBATCH_EXTRA=--qos=highprio2
+sbatch ${extra[@]+"${extra[@]}"} ${AFTER:+--dependency=afterok:${AFTER}} --nodes=1 --time="${MIX_TIME:-01:30:00}" --account="${ACCOUNT}" \
     --partition="${MIX_PARTITION:-debug}" --job-name="sft-mix-${NAME}" --output="${SFT_OUT}/logs/%x-%j.out" \
     --chdir="${SFT_OUT}/logs" <<SBATCH
 #!/bin/bash

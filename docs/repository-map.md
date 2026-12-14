@@ -87,6 +87,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `chat/scripts/prepare_ultrafeedback.py`, `prepare_alpaca_eval.py`, `ultrafeedback-few-shot.txt` | setup | Rows and few-shot prompt of the rubric tasks |
 | `chat/scripts/check_rubric_judge.sh`, `.py` | check | The rubric judge model on one GPU, scored with Gym's rubric_judge prompts, before a run |
 | `tool-use/archive/workplace-assistant-sft.yaml` | history | Tool calls on Gym's workplace assistant (27 simulated tools) |
+| `tool-use/dev/minichonk-workplace-traces.yaml` | run | The workplace assistant on MiniChonk (async GRPO, 1 + 1 nodes) as the tool-use RL phase of an interleaved RL/NTP round, with the per-step rollout dump |
 | `lean/archive/lean-sft.yaml` | history | Lean 4 proving with Gym math_formal_lean |
 | `medical/`, `safety/`, `knowledge/`, `translation/` `base.yaml` | template | Placeholders: medical multiple choice; safety, knowledge and translation graded by the shared judge |
 

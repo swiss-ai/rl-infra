@@ -17,7 +17,8 @@ OUT="${NTP_DATA}/documents"; mkdir -p "${OUT}" "${SFT_OUT}/logs"
 [[ -d "${SOURCE}" ]] || { echo "ERROR: SOURCE ${SOURCE} not found" >&2; exit 1; }
 [[ -f "${TOKENIZER_MODEL}/tokenizer.json" ]] || { echo "ERROR: no tokenizer under ${TOKENIZER_MODEL}; run backends/megatron-sft/setup/setup.sh" >&2; exit 1; }
 echo "documents ${NAME}: ${TOKENS} tokens from ${SOURCE} -> ${OUT}/${NAME}"
-sbatch --nodes=1 --time="${DOC_TIME:-01:30:00}" --account="${ACCOUNT}" --partition="${DOC_PARTITION:-debug}" \
+read -r -a extra <<< "${DOC_SBATCH_EXTRA:-}"   # e.g. DOC_PARTITION=highprio DOC_SBATCH_EXTRA=--qos=highprio2
+sbatch ${extra[@]+"${extra[@]}"} --nodes=1 --time="${DOC_TIME:-01:30:00}" --account="${ACCOUNT}" --partition="${DOC_PARTITION:-debug}" \
     --job-name="ntp-documents-${NAME}" --output="${SFT_OUT}/logs/%x-%j.out" --chdir="${SFT_OUT}/logs" <<SBATCH
 #!/bin/bash
 set -euo pipefail
