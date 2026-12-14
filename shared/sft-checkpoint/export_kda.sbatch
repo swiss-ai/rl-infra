@@ -10,8 +10,9 @@ if [ -f "$SRC/common.pt" ]; then
     ITER_DIR=$SRC
 else
     [ -f "$SRC/latest_checkpointed_iteration.txt" ] || { echo "ERROR: $SRC has neither common.pt nor a tracker file"; exit 1; }
-    it=$(tr -dc '0-9' < "$SRC/latest_checkpointed_iteration.txt")
-    ITER_DIR=$SRC/iter_$(printf %07d "$it")
+    it=$(tr -d '[:space:]' < "$SRC/latest_checkpointed_iteration.txt")
+    # An EMA (merge.py) is a release checkpoint: its tracker says `release`.
+    if [ "$it" = release ]; then ITER_DIR=$SRC/release; else ITER_DIR=$SRC/iter_$(printf %07d "$it"); fi
 fi
 [ -f "$ITER_DIR/common.pt" ] || { echo "ERROR: $ITER_DIR has no common.pt"; exit 1; }
 echo "START $(date): export $ITER_DIR -> $OUT (hfconverter $(git -C "$REPO" rev-parse --short HEAD))"
