@@ -199,9 +199,10 @@ SEQUENCE_ARGS=(
 SFT_ARGS=(
     --ap-sft
     --calculate-per-token-loss          # required by --ap-sft: loss = sum(w * CE) / count(w > 0)
-    --ap-sft-epochs $EPOCHS
     --ap-sft-report-assistant-loss      # unweighted CE over Apertus output targets, reported next to lm loss
 )
+# --ap-sft-epochs N derives the run's length from the data; it refuses --skip-train, so EVAL_ONLY gives one iteration.
+if [ "$EVAL_ONLY" = 1 ]; then SFT_ARGS+=(--train-iters 1); else SFT_ARGS+=(--ap-sft-epochs "$EPOCHS"); fi
 if [ "$PACK" = 1 ]; then
     SFT_ARGS+=(
         --ap-sft-pack-samples
