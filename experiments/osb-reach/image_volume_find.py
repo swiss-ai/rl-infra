@@ -266,8 +266,39 @@ def main():
     p.add_argument("--sandbox-id", default=None,
                    help="run the find in this EXISTING sandbox instead of creating one "
                         "(no create, no delete; any Running sandbox does)")
+    p.add_argument("--list", action="store_true",
+                   help="list all currently active sandboxes (GET /sandboxes) and exit")
     a = p.parse_args()
     key = read_key()
+
+    if a.list:
+        log("listing the active sandboxes (GET /sandboxes)...")
+        code, text = api("GET", "/sandboxes", key, timeout=60)
+        log(f"list -> {code}")
+        if not code or code >= 300:
+            print(text[:400])
+            return 1
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            print(text[:400])
+            return 1
+        items = doc.get("items") or doc.get("sandboxes") or (doc if isinstance(doc, list) else [])
+        if not items:
+            print("(no active sandboxes)")
+            return 0
+        print(f"{'ID':<38} {'STATE':<12} {'IMAGE':<44} {'USER/RUN'}")
+        print("-" * 130)
+        for it in items:
+            sid = it.get("id", "?")
+            state = ((it.get("status") or {}).get("state")) or it.get("state") or "?"
+            image = (it.get("image") or {}).get("uri") or "?"
+            md = it.get("metadata") or {}
+            user = md.get("user") or "?"
+            run = md.get("run") or "?"
+            print(f"{sid:<38} {str(state):<12} {image[:44]:<44} {user}/{run}")
+        print(f"\n{len(items)} active sandbox(es)")
+        return 0
 
     log(f"mount point: {a.mount}")
     log(f"task image:  {TASK_IMAGE}")
