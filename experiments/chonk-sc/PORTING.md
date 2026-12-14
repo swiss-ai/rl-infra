@@ -91,9 +91,9 @@ Chonk, to change for another model:
 |---|---|---|
 | `policy.generation.output_format: apertus2`, `stop_token_ids: [12]`, `system_prompt_file` | `envs/harbor-verified-sft.yaml` | Apertus 2 chat format and stop token |
 | `uses_interleaved_reasoning: false` | `run-agent-v.yaml` | workaround: Apertus 2's encoder refuses OpenCode's echoed thinking |
-| `THINKING` (high/medium), `SFT_CKPT` (v0.1/v0.2) | `common.sh long_ctx_defaults` | Apertus 2 system prompts and Chonk checkpoints |
-| `CP`, `KCP`, `CAP`, `NCCL_MIN` | `common.sh long_ctx_defaults` | Chonk's memory at 64K; `KCP` is needed for CP above 4 (Chonk's KDA layers) |
-| Megatron conversion at CP 4 | `README.md` "Long context" | Chonk-specific failure at CP 8 |
+| `THINKING` (high/medium), `SFT_CKPT` (v0.1/v0.2/v0.3) | `common.sh long_ctx_defaults` | Apertus 2 system prompts and Chonk checkpoints |
+| `CP`, `KCP`, `CAP`, `NCCL_MIN` | `common.sh long_ctx_defaults` | Chonk's memory at 64K and 128K; `KCP` is needed for CP above 4 (Chonk's KDA layers) |
+| Megatron conversion at CP 4 | `README.md` "Long context" | Chonk-specific failure at CP 8 and above (128K runs CP 16) |
 
 What follows the recipe on its own: `model_info.max_input_tokens` / `max_output_tokens` come from
 `policy.max_total_sequence_length` and `policy.generation.max_new_tokens`, and so do the context-limit failure
