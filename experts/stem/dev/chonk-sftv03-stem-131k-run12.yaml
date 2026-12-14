@@ -5,9 +5,9 @@
 #     end at 131K");
 #   - no latest start (length_decay_start 131,071): run 8 decayed correct answers past 52,429 tokens also in prompts
 #     with fewer than 4 correct answers, the hard ones; here those prompts are not decayed (user: "prepare that way");
-#   - 16 trainer + 24 vLLM nodes (40) in place of 16 + 32, to fit next to an SFT job of 64 nodes and run 10 (48) in
-#     highprio2's 152 nodes. Run 9 (131K, 32 vLLM nodes) took about 24 minutes per step on average and 37 to 59
-#     minutes per validation; with 24 vLLM nodes generation is about a third slower: 135 steps take more than the
+#   - 16 trainer + 32 vLLM nodes (48), as run 9 (user, 2026-12-14: "Yes 48 nodes, resubmit"; prepared at 16 + 24 to
+#     fit next to an SFT job of 64 nodes and run 10). Run 9 (131K, 32 vLLM nodes) took about 24 minutes per step on
+#     average and 37 to 59 minutes per validation: 135 steps take more than the
 #     3-day job time, and a second submission continues from the last checkpoint.
 # What follows from the context (as run 9): run.sh sets context parallelism 16 with KCP (8,192 tokens per GPU) and
 # packs 131,072 tokens per micro-batch; an answer of 131K tokens takes about two hours to generate; validation numbers
@@ -17,11 +17,11 @@
 # Checkpoints: weights every 20 steps (experts/main.yaml).
 #   APERTUS2_IMAGE_MASTER=/capstor/store/cscs/swissai/infra01/users/dmelikidze/containers/nemo-rl-apertus2-cfcfede4-ucclfix2.aarch64.sqsh \
 #   APERTUS2_IMAGE_WORK=/iopsstor/scratch/cscs/dmelikidze/container-images/nemo-rl-apertus2-cfcfede4-ucclfix2.sqsh \
-#   RUN=sftv03-stem-131k-run12-40n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
+#   RUN=sftv03-stem-131k-run12-48n PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 \
 #   HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=10800 HANG_VAL_KILL_AFTER_S=21600 \
 #   bash run.sh experts/stem/dev/chonk-sftv03-stem-131k-run12.yaml
 recipe: recipes/chonk-sftv03.yaml
-size: "16+24"
+size: "16+32"
 job_time: "3-00:00:00"
 context: 131072
 # Extra Python packages for the job (run.sh installs them in an overlay of their own): reasoning-gym, which scores
