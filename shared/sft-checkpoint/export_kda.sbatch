@@ -12,7 +12,16 @@ else
     [ -f "$SRC/latest_checkpointed_iteration.txt" ] || { echo "ERROR: $SRC has neither common.pt nor a tracker file"; exit 1; }
     it=$(tr -d '[:space:]' < "$SRC/latest_checkpointed_iteration.txt")
     # An EMA (merge.py) is a release checkpoint: its tracker says `release`.
-    if [ "$it" = release ]; then ITER_DIR=$SRC/release; else ITER_DIR=$SRC/iter_$(printf %07d "$it"); fi
+    if [ "$it" = release ]; then
+        # hfconverter's provenance check takes only an iter_<N> folder: link the release folder under the last merged
+        # iteration (ema_sources.json of ema.sbatch; 0 without it).
+        last=$(sed -n 's/.*"iterations": \[\([0-9, ]*\)\].*/\1/p' "$SRC/ema_sources.json" 2>/dev/null | tr ',' '\n' | tail -1 | tr -dc '0-9')
+        mkdir -p "$SRC/export-link"
+        ln -sfn "$SRC/release" "$SRC/export-link/iter_$(printf %07d "${last:-0}")"
+        ITER_DIR=$SRC/export-link/iter_$(printf %07d "${last:-0}")
+    else
+        ITER_DIR=$SRC/iter_$(printf %07d "$it")
+    fi
 fi
 [ -f "$ITER_DIR/common.pt" ] || { echo "ERROR: $ITER_DIR has no common.pt"; exit 1; }
 echo "START $(date): export $ITER_DIR -> $OUT (hfconverter $(git -C "$REPO" rev-parse --short HEAD))"
