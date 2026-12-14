@@ -279,7 +279,7 @@ index 000000000..111111111
 +        pass
 +
 +    async def install(self, environment: BaseEnvironment) -> None:
-+        await check_mounted_binary(environment, self._python_bin)
++        await check_mounted_binary(self, environment, "openhands", self._python_bin)
 +        await environment.exec(
 +            command=f"mkdir -p {shlex.quote(OPENHANDS_HOME)} && chmod 1777 {shlex.quote(OPENHANDS_HOME)}",
 +            user="root",
