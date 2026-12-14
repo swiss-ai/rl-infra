@@ -83,7 +83,7 @@ for run in ${RUNS}; do
                 # the release archive run-agent-v.sh fetches (a WARN: the launcher fetches it before setup)
                 aa_="${ANTIGRAVITY_DIR:-${SCRATCH}/antigravity}/${ANTIGRAVITY_VERSION:-1.5.30}/cli_linux_x64_musl.tar.gz"
                 as_="$(sed -n "s/^    \[1.5.30\]=\([0-9a-f]\{64\}\)$/\1/p" "${APERTUS2_DIR}/fetch-antigravity.sh")"
-                if [[ -n "${as_}" ]] && echo "${as_}  ${aa_}" | sha256sum -c --quiet - 2>/dev/null; then
+                if [[ -n "${as_}" ]] && echo "${as_}  ${aa_}" | sha256sum -c --quiet - >/dev/null 2>&1; then
                     echo "  ok    Antigravity CLI release archive ${aa_} (pinned sha256)"
                 else
                     echo "  WARN  no Antigravity CLI release archive with the pinned sha256 at ${aa_}: run-agent-v.sh fetches it (fetch-antigravity.sh, needs internet)"
