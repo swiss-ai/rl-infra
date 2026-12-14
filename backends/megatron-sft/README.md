@@ -22,8 +22,8 @@ The folders by when they run, as in `backends/nemo-rl/`:
 |---|---|---|
 | `launch.sh` | every launch, last | Recipe and task keys to the job's environment (layout, learning rates, data, base checkpoint, trainer commit), debug settings, `sbatch job/train.sbatch` |
 | `env/` | read by every script | `stack.env` (trainer and tokenizer commits: Megatron-LM-MoE 8983149, `Apertus_2_instruct` b801ff1; the PyTorch 25.12 EDF, FLA 0.5.2 and its KDA gate kernel; `SFT_OUT`), `edf.toml` (the container) |
-| `setup/` | every launch, login node; `mix.sh` by hand | `setup.sh` (blobless clones of the trainer and the tokenizer at those commits); `mix.sh` with `mix.py` (an SFT data mix from a specification in `shared/sft/mixes/`, built in a one-node job) |
-| `config/` | by hand | `preflight.py` (iteration total of a data folder without a job, for `AUTO_REQUEUE=1 TOTAL_ITERS=<N>`) |
+| `setup/` | every launch, login node; the rest by hand | `setup.sh` (blobless clones of the trainer and the tokenizer at those commits); `mix.sh` with `mix.py` (an SFT data mix from a specification in `shared/sft/mixes/`, built in a one-node job); `documents.sh`/`documents.py` and `traces.sh`/`traces.py` (the document and trace datasets of NTP mixes) |
+| `config/` | by hand | `preflight.py` (iteration total of a data folder without a job, for `AUTO_REQUEUE=1 TOTAL_ITERS=<N>`); `check.sh` and `check_mix.py` (setup check of a task and its data) |
 | `job/` | inside the job | `train.sbatch` (the SFT job: checks of layout and base checkpoint, Megatron arguments, resume, auto-requeue) |
 
 A run also reads two files outside this folder:
@@ -64,3 +64,13 @@ layers, it loads them from the base checkpoint and tests the checkpoint's keys a
 4 nodes, 22 minutes, as on Clariden). A recipe larger than the debug partition is checked with them set, for Chonk
 (16 nodes) on Clariden:
 `DEBUG=1 DEBUG_PARTITION=highprio DEBUG_MAX_NODES=16 DEBUG_JOB_TIME=00:45:00 SBATCH_EXTRA=--qos=highprio2`.
+
+## Continued training: interleaved RL and NTP rounds
+
+The NTP phase of interleaved rounds ([docs/interleaved-ntp.md](../../docs/interleaved-ntp.md)) is an ordinary run of
+this backend on a `parts` mix (on-policy traces, pretraining documents, off-policy SFT), with three more task keys:
+`validation.root` (named validation sets, one loss each; `mix` takes the mix's `validation/` folder; needs a trainer
+with full validation, `megatron_commit`), `lr.schedule` (`cosine` or `constant`) and `ema.alpha` (an EMA of the run's
+checkpoints after training, `shared/sft-checkpoint/ema.sh`). `EVAL_ONLY=1` scores the validation sets once and exits;
+`DEBUG_SAVE=1` keeps the checkpoints of a debug run. Before submitting:
+`bash backends/megatron-sft/config/check.sh <task>` (`DEEP=1` also checks the data in a job).

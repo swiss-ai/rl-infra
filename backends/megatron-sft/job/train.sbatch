@@ -12,6 +12,9 @@
 # architecture flags come from the recipe (MODEL_ARGS_FILE, one flag and its value per line), the training,
 # optimizer, learning-rate schedule and SFT arguments are his. First launch starts from the base checkpoint;
 # the same run name again resumes its SFT checkpoint. AUTO_REQUEUE=1 with TOTAL_ITERS chains successor jobs.
+# Continued training (interleaved NTP rounds) adds LR_SCHEDULE (cosine, or constant for an EMA of the checkpoints
+# instead of a decay), VALID_DATA_ROOT (named validation sets, one loss each) and EVAL_ONLY (score them and exit);
+# see the variables below and docs/interleaved-ntp.md.
 
 set -euo pipefail
 
@@ -80,10 +83,19 @@ case "$NO_SAVE" in 0|1) ;; *) echo "ERROR: NO_SAVE must be 0 or 1 (got '$NO_SAVE
 [ "$NO_SAVE" = 0 ] || [ "${AUTO_REQUEUE:-0}" = 0 ] || { echo "ERROR: NO_SAVE=1 leaves nothing to resume; do not combine it with AUTO_REQUEUE=1"; exit 1; }
 EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-705}    # exit cleanly before the job's time limit
 DIST_TIMEOUT_MIN=${DIST_TIMEOUT_MIN:-60}         # survives the first-run dataset index build
-# Validation: hold out VALID_PCT % of every data source (e.g. 1); 0 = none, the data stays as before.
+# Validation, one of three: VALID_DATA_ROOT, a folder of held-out prefixes (<name>.bin/.idx and <name>.loss_weights,
+# e.g. the validation/ folder of an NTP mix), each scored whole every EVAL_INTERVAL steps with its own named loss
+# (`lm loss validation-<name>`; full validation, Megatron-LM-MoE with swiss-ai/Megatron-LM-MoE#146); VALID_PCT % of
+# every data source held out (e.g. 1) and EVAL_ITERS batches per check; or none (VALID_PCT=0, the default).
+VALID_DATA_ROOT=${VALID_DATA_ROOT:-}
 VALID_PCT=${VALID_PCT:-0}
 [[ "$VALID_PCT" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: VALID_PCT must be a number (got '$VALID_PCT')"; exit 1; }
-if [ "$VALID_PCT" = 0 ]; then
+if [ -n "$VALID_DATA_ROOT" ]; then
+    [ "$VALID_PCT" = 0 ] || { echo "ERROR: VALID_DATA_ROOT and VALID_PCT exclude each other"; exit 1; }
+    [ -d "$VALID_DATA_ROOT" ] || { echo "ERROR: VALID_DATA_ROOT not found: $VALID_DATA_ROOT"; exit 1; }
+    EVAL_ITERS=${EVAL_ITERS:-1}                  # full validation scores every set once; this only has to be > 0
+    EVAL_INTERVAL=${EVAL_INTERVAL:-200}
+elif [ "$VALID_PCT" = 0 ]; then
     EVAL_ITERS=0
     EVAL_INTERVAL=${EVAL_INTERVAL:-100000}       # larger than any run: evaluation never fires, but it must be a number
 else
@@ -91,6 +103,13 @@ else
     EVAL_INTERVAL=${EVAL_INTERVAL:-500}
 fi
 SPLIT=$(awk -v v="$VALID_PCT" 'BEGIN { printf "%g,%g,0", 100 - v, v }')
+# EVAL_ONLY=1: load, score the validation sets once and exit, no training and no checkpoint (e.g. the base's losses).
+EVAL_ONLY=${EVAL_ONLY:-0}
+case "$EVAL_ONLY" in 0|1) ;; *) echo "ERROR: EVAL_ONLY must be 0 or 1 (got '$EVAL_ONLY')"; exit 1 ;; esac
+if [ "$EVAL_ONLY" = 1 ]; then
+    [ -n "$VALID_DATA_ROOT" ] || [ "$VALID_PCT" != 0 ] || { echo "ERROR: EVAL_ONLY=1 needs VALID_DATA_ROOT or VALID_PCT"; exit 1; }
+    NO_SAVE=1
+fi
 # Screening budget: stop and save at iteration EXIT_ITERS; the LR schedule still spans EPOCHS.
 EXIT_ITERS=${EXIT_ITERS:-}
 [[ -z "$EXIT_ITERS" || "$EXIT_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: EXIT_ITERS must be a positive integer (got '$EXIT_ITERS')"; exit 1; }
@@ -107,6 +126,12 @@ LR_DECAY_ITERS=${LR_DECAY_ITERS:-}               # LR schedule length (warm-up =
 [[ -z "$LR_DECAY_ITERS" || "$LR_DECAY_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: LR_DECAY_ITERS must be a positive integer (got '$LR_DECAY_ITERS')"; exit 1; }
 # Fractional warm-up adapts to the derived training length.
 LR_WARMUP_FRACTION=${LR_WARMUP_FRACTION:-0.03}
+# LR_SCHEDULE: cosine (the SFT default: warm-up, then cosine decay to MIN_LR) or constant (warm-up, then LR for the
+# whole run: continued training whose decay an EMA of its checkpoints replaces, shared/sft-checkpoint/ema.sh); linear
+# and inverse-square-root as Megatron has them.
+LR_SCHEDULE=${LR_SCHEDULE:-cosine}
+case "$LR_SCHEDULE" in cosine|constant|linear|inverse-square-root) ;;
+    *) echo "ERROR: LR_SCHEDULE must be cosine, constant, linear or inverse-square-root (got '$LR_SCHEDULE')"; exit 1 ;; esac
 
 HYPERSPHERE_PRESERVE_INIT=${HYPERSPHERE_PRESERVE_INIT:-1}
 MUON_LOG=${MUON_LOG:-0}                          # 1 adds Muon diagnostics, which currently hit a TorchDynamo recompile limit
@@ -209,6 +234,7 @@ TRAINING_ARGS=(
     --recompute-granularity selective
     --recompute-modules qkv_fine        # selective recompute of the KDA preparation after in_proj
 )
+[ "$EVAL_ONLY" = 0 ] || TRAINING_ARGS+=(--skip-train)
 
 REGULARIZATION_ARGS=(
     --attention-dropout 0.0
@@ -262,7 +288,7 @@ if [ -n "$QB_EMA" ]; then MODEL_ARGS+=(--moe-router-quantile-balancing-ema "$QB_
 LEARNING_RATE_ARGS=(
     --lr $LR
     --min-lr $MIN_LR
-    --lr-decay-style cosine
+    --lr-decay-style "$LR_SCHEDULE"
     --lr-warmup-fraction $LR_WARMUP_FRACTION
     # Unset decay length follows the derived train_iters.
 )
@@ -314,12 +340,26 @@ case "$LOSS_MASK" in
     auto|on|off) SFT_ARGS+=(--ap-sft-loss-mask "$LOSS_MASK") ;;
     *) echo "ERROR: LOSS_MASK must be auto, on or off (got '$LOSS_MASK')"; exit 1 ;;
 esac
+# Named validation sets: every <name>.bin under VALID_DATA_ROOT except the weight files, in name order.
+VALID_PATH_LIST=(); VALID_NAMES=()
+if [ -n "$VALID_DATA_ROOT" ]; then
+    mapfile -t VALID_PATH_LIST < <(find -L "$VALID_DATA_ROOT" -maxdepth 1 -type f -name '*.bin' ! -name '*.loss_weights.bin' | sed -E 's/\.bin$//' | LC_ALL=C sort -u)
+    [ ${#VALID_PATH_LIST[@]} -gt 0 ] || { echo "ERROR: no <name>.bin under VALID_DATA_ROOT=$VALID_DATA_ROOT"; exit 1; }
+    for p in "${VALID_PATH_LIST[@]}"; do
+        [ -f "$p.idx" ] || { echo "ERROR: $p.bin has no matching $p.idx"; exit 1; }
+        VALID_NAMES+=("$(basename "$p")")
+    done
+    [ ${#DATA_PATH_LIST[@]} -le 256 ] || { echo "ERROR: VALID_DATA_ROOT takes at most 256 training prefixes (--train-data-path)"; exit 1; }
+fi
 if [ ${#DATA_PATH_LIST[@]} -gt 256 ]; then
     DATA_ARGS_FILE=$DATASET_CACHE_DIR/sft_data_paths-${SLURM_JOB_ID:-local}.txt
     [ -n "${DRY_RUN:-}" ] && DATA_ARGS_FILE=$TMPDIR/sft_data_paths-dry.txt
     mkdir -p "$(dirname "$DATA_ARGS_FILE")"
     printf '%s\n' "${DATA_PATH_LIST[@]}" > "$DATA_ARGS_FILE"
     DATA_ARGS=(--data-args-path "$DATA_ARGS_FILE" --split "$SPLIT")
+elif [ -n "$VALID_DATA_ROOT" ]; then
+    DATA_ARGS=(--train-data-path "${DATA_PATH_LIST[@]}" --valid-data-path "${VALID_PATH_LIST[@]}"
+               --full-validation --multiple-validation-sets --validation-set-names "${VALID_NAMES[@]}")
 elif [ "$VALID_PCT" != 0 ]; then
     DATA_ARGS=(--data-path "${DATA_PATH_LIST[@]}" --split "$SPLIT")
 else
@@ -445,6 +485,9 @@ install_python_deps ${PACKAGE_DIR@Q} && python3 pretrain_gpt.py ${MEGATRON_ARGS[
 if [ -n "${DRY_RUN:-}" ]; then
     echo "DATA:      ${#DATA_PATH_LIST[@]} prefix(es) under $SFT_DATA_ROOT (glob ${SFT_DATA_GLOB})"
     echo "LOSSMASK:  $LOSS_MASK"
+    echo "VALID:     ${VALID_DATA_ROOT:+${#VALID_PATH_LIST[@]} named set(s) (${VALID_NAMES[*]}) every $EVAL_INTERVAL steps, }VALID_PCT $VALID_PCT"
+    echo "LR:        $LR_SCHEDULE: LR $LR, matrices $MLR, gains $GAINS_LR, min $MIN_LR, warm-up $LR_WARMUP_FRACTION"
+    [ "$EVAL_ONLY" = 0 ] || echo "EVAL_ONLY: validation once, no training"
     echo "LOAD:      $RESUME_FROM"
     [ "$NO_SAVE" = 0 ] || echo "SAVE:      off (NO_SAVE=1)"
     echo "PARALLEL:  ${NODES:-?} nodes ($GPUS GPUs) | TP$TP PP$PP EP$EP CP$CP -> DP=$DP | MBS$MBS GBS$GBS x $EPOCHS epoch(s)"
@@ -506,6 +549,9 @@ echo "CKPT_DIR:  $CKPT_DIR"
 echo "LOAD:      $RESUME_FROM"
 echo "DATA:      ${#DATA_PATH_LIST[@]} prefix(es) under $SFT_DATA_ROOT (glob ${SFT_DATA_GLOB})"
 echo "LOSSMASK:  $LOSS_MASK"
+echo "VALID:     ${VALID_DATA_ROOT:+${#VALID_PATH_LIST[@]} named set(s) (${VALID_NAMES[*]}) every $EVAL_INTERVAL steps, }VALID_PCT $VALID_PCT"
+echo "LR:        $LR_SCHEDULE: LR $LR, matrices $MLR, gains $GAINS_LR, min $MIN_LR, warm-up $LR_WARMUP_FRACTION"
+[ "$EVAL_ONLY" = 0 ] || echo "EVAL_ONLY: validation once, no training"
 [ "$NO_SAVE" = 0 ] || echo "SAVE:      off (NO_SAVE=1)"
 echo "MEGATRON:  $MEGATRON_LM_DIR @ $(git -C "$MEGATRON_LM_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 echo "CONTAINER: $CONTAINER_ENV"

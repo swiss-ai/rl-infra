@@ -35,6 +35,7 @@ bash run.sh stem      (experts/main.yaml + experts/stem/base.yaml)
 | `.gitignore` | — | Keeps `site.env` and generated files out of git |
 | `docs/nemo-rl-architecture.md` | doc | How NeMo-RL works inside (driver, workers, refit) |
 | `docs/repository-map.md` | doc | This file |
+| `docs/interleaved-ntp.md` | doc | Interleaved RL and NTP rounds (RL traces + pretraining documents + SFT replay): the stages, data formats, options (loss weights, ratios, cosine or constant LR with EMA), checks and debug runs |
 | `docs/MIGRATION.md` | doc | What changed with the restructure and how to move a branch from the old layout |
 | `docs/runs.md` | history | Every run with its command, job and result |
 | `docs/megachonk.md` | history | The MegaChonk runs: checkpoint, layouts, results |
@@ -62,6 +63,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `stem/dev/gsm8k.yaml`, `stem/dev/dapo-math.yaml` | run | GSM8K and DAPO-Math on the pretraining checkpoint (the quick start) |
 | `stem/dev/gsm8k-sft.yaml`, `dapo-math-sft.yaml`, `dapo-gsm8k-sft.yaml` | run | The same on an SFT checkpoint; DAPO + GSM8K 70/30 mix |
 | `stem/dev/kl-check.yaml` | check | GRPO with a KL penalty against the reference policy (reference weights on the GPU) on DAPO-Math, Chonk SFT v0.2, tier lite, 32K |
+| `stem/dev/minichonk-traces.yaml` | run | STEM on MiniChonk as the RL phase of an interleaved RL/NTP round: 100 steps, the per-step rollout dump with token ids (`env.train_dump_text_only: false`); `SFT_EXPORT` picks the round's model |
 | `stem/dev/chem-rdkit-sft.yaml`, `stem/dev/reasoning-gym-sft.yaml` | run | Single-environment tasks: chemistry alone, Reasoning Gym alone (older layout) |
 | `stem/archive/run5-32k-job1299180.yaml` | history | Run 5 at 32K (job 1299180) in the expert layout; its merged config equals the run's |
 | `stem/archive/stem-mix-run1.yaml` … `run5.yaml`, `-run3-base`, `-run3-sciworld`, `-enigmata`, `-openqa-judge` | history | Task files of the STEM runs 1-5 and their trials, as they ran |
@@ -106,11 +108,16 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `scripts/analysis/` (5) | tool | Rollout index and statistics, per-step timings and rewards, vLLM load, rank start stagger |
 | `scripts/network/` (3) | check | Network interfaces and Ray transfer speed between two nodes |
 | `scripts/sandbox/` (4) | check | OpenSandbox pod health and capacity |
+| `scripts/ntp/round.sh` | run | One interleaved RL/NTP round as a chain of jobs: RL per expert, traces, mix, NTP (EMA), export |
 | `sft-checkpoint/` (8) | check | Serving and chatting with SFT checkpoints, AIME check, SFT data audit, conversion; README: the Apertus 2 message format |
+| `sft-checkpoint/ema.sh`, `ema.sbatch` | setup | EMA of a run's checkpoints (Megatron-LM-MoE merge.py, PR #49: fp32, bias-corrected, alpha 0.1), the decay of a constant-LR run |
+| `sft-checkpoint/export_kda.sh`, `export_kda.sbatch` | setup | Megatron checkpoint of a KDA model (MiniChonk) to the HF export the RL recipes take (`sft_export`), with hfconverter c28ed66 |
 | `debug/score-text.yaml` | check | Teacher-forced log-probabilities of plain text (not a training task) |
 | `sft/minichonk-v02mix.yaml`, `minichonk-v02mix-v03hp.yaml` | run | General SFT of MiniChonk on the chonk-v0.2-minichonk mix; `-v03hp`: the chonk-sft-v0.3 hyperparameters, 4,440 steps (the MiniChonk SFT checkpoint of the RL recipes) |
 | `sft/megachonk-v1-16k.yaml` | run | The MegaChonk SFT v1 run: one epoch of the chonk-sft-v0.3 mix at 16K (capstor copy), 1,890 steps on 64 nodes |
 | `sft/mixes/chonk-v0.2-minichonk.yaml` | setup | Data-mix specification of MiniChonk's mix, built by `backends/megatron-sft/setup/mix.sh` |
+| `sft/minichonk-ntp-r0.yaml`, `minichonk-ntp-debug.yaml` | run | NTP phase of round 0 on MiniChonk (from SFT iteration 4,440; named validation per part; cosine, or constant LR with EMA); its debug run |
+| `sft/mixes/minichonk-ntp-r0.yaml`, `minichonk-ntp-debug.yaml` | setup | NTP mixes (parts layout): on-policy traces, pretraining documents (MegaChonk tranche_01), off-policy SFT replay, 1 : 1 : 1; the small debug mix |
 
 ## `recipes/` (how to train: model and algorithm)
 
@@ -136,7 +143,11 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `setup/setup.sh` | run | Blobless clones of the trainer (Megatron-LM-MoE at the backend's or the recipe's commit) and the tokenizer |
 | `config/preflight.py` | check | Iteration total of a data folder without a job (`TOTAL_ITERS` for auto-requeue) |
 | `env/stack.env`, `env/edf.toml` | run | The stack: commits, clone paths, image, outputs; the container |
-| `setup/mix.sh`, `setup/mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job |
+| `setup/mix.sh`, `setup/mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job; NTP mixes (`parts`): token ratio and loss weight per part, named validation sets |
+| `setup/documents.sh`, `setup/documents.py` | setup | Pretraining documents (Megatron shards) as Apertus 2 document messages with loss on the payload, for NTP mixes |
+| `setup/traces.sh`, `setup/traces.py` | setup | An RL run's rollouts (NeMo-RL per-step dump) as SFT data with the run's token ids and weights on the generated tokens, for NTP mixes |
+| `config/check.sh` | check | Setup check of a task: recipe, base checkpoint, data, mix report, validation and trainer commit, LR schedule, EMA, then the DRY_RUN; `DEEP=1`: check_mix.py in a job |
+| `config/check_mix.py` | check | A mix folder as the trainer reads it: index and sizes, weights, sequence lengths, Apertus 2 framing of documents and conversations |
 
 ## `backends/nemo-rl/` (launching NeMo-RL)
 

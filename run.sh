@@ -379,7 +379,8 @@ export PYDEPS PYDEPS_PKGS PYDEPS_PKGS_PY313
 # is staged as $SCRATCH/models/<name>: its shards are linked, not copied; only the small files are copied
 # when the modeling code has to be added to them. policy.model_name is set to that path here, so a recipe
 # names the model once.
-SFT_EXPORT="$(cfg sft_export)"
+# SFT_EXPORT in the environment replaces the task's (the model of an interleaved RL/NTP round, docs/interleaved-ntp.md).
+SFT_EXPORT="${SFT_EXPORT:-$(cfg sft_export)}"
 if [[ -n "${SFT_EXPORT}" ]]; then
     source "${PIN_FILE}"
     if [[ "${SFT_EXPORT}" == /* ]]; then SRC="${SFT_EXPORT}"; else SRC="${SCRATCH}/${SFT_EXPORT}"; fi

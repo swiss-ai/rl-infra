@@ -1,0 +1,29 @@
+# Small NTP mix for the debug run of the interleaved RL/NTP pipeline (shared/sft/minichonk-ntp-debug.yaml): the
+# traces of a short STEM RL debug run (setup/traces.sh, NAME=debug-stem), 50M tokens of documents (setup/documents.sh,
+# NAME=debug-50m), and SFT replay, 1 : 1 : 1 in tokens, loss weights 1 : 0.5 : 1 to exercise the scaled weights.
+name: minichonk-ntp-debug
+seed: 42
+split: train
+seq_len: 16384
+validation: {split: validation, max_tokens: 500000}
+reference: traces
+parts:
+  traces:
+    loss_weight: 1.0
+    source: ${SCRATCH}/megatron-sft/ntp/traces
+    datasets:
+      debug-stem: {}
+  documents:
+    ratio: 1.0
+    loss_weight: 0.5
+    source: ${SCRATCH}/megatron-sft/ntp/documents
+    datasets:
+      debug-50m: {}
+  sft:
+    ratio: 1.0
+    loss_weight: 1.0
+    source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.2/tokenized
+    datasets:
+      stem__cold_start_sft_v2: {share: 4478394872}
+      tool_use__cold_start_sft_v1: {share: 4478394482}
+      chat__personafactory_sft_v1: {share: 2691513912}

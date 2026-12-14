@@ -2,11 +2,19 @@
 # Submit a Megatron SFT run: called by run.sh when the task's recipe says `backend: megatron-sft`.
 #   bash run.sh <task.yaml>              full run (W&B required)
 #   DEBUG=1 bash run.sh <task.yaml>      the site's debug partition (Clariden: at most 4 nodes, 22 minutes), 10 steps, no checkpoints
+#                                        (DEBUG_SAVE=1 keeps them, every SAVE_INTERVAL steps)
 #   DRY_RUN=1 bash run.sh <task.yaml>    prints the job settings and the Megatron arguments; no setup, no job
+#   EVAL_ONLY=1 bash run.sh <task.yaml>  scores the validation sets once with the base (or the run's last) checkpoint
 # The task names the recipe (`recipe:`) and the data (`data.root`, a folder of rendered Apertus 2 conversations,
 # <glob>.bin/.idx as sft-data-apertus2 writes them, or a relative name: a mix built by mix.sh under ${SFT_OUT}/data;
 # `data.glob`, default tokens). The recipe holds the model (base
 # checkpoint and its architecture flags) and the training settings; a key in the task replaces the recipe's.
+# Continued training (interleaved NTP rounds, docs/interleaved-ntp.md) adds three task keys:
+#   validation.root      folder of named validation prefixes (`mix`: data.root's validation/ folder), one loss each,
+#                        every validation.interval steps (needs a trainer with full validation, megatron_commit)
+#   lr.schedule          cosine (default) or constant (warm-up, then the peak LR throughout)
+#   ema.alpha            after training, an EMA of the run's checkpoints (shared/sft-checkpoint/ema.sh), from
+#                        iteration ema.start on, every ema.stride-th saved checkpoint
 # Every setting can be replaced for one launch by its variable in the environment (table at the end), e.g.
 # GBS=32 LR=3e-4 bash run.sh <task>. RUN names the run; the same RUN again resumes it from its checkpoint.
 # W&B: WANDB_PROJECT (launch environment, else the task's wandb_project, else site.env), WANDB_ENTITY.
@@ -54,6 +62,7 @@ GAINS_LR lr.gains
 MIN_LR lr.min
 ROUTER_LR lr.router
 LR_WARMUP_FRACTION lr.warmup_fraction
+LR_SCHEDULE lr.schedule
 QB_EMA qb_ema
 KDA_LEVERS kda_env
 SAVE_INTERVAL save_interval
@@ -61,18 +70,30 @@ MAX_DOCS_PER_BIN max_docs_per_bin
 SFT_DATA_ROOT data.root
 SFT_DATA_GLOB data.glob
 LOSS_MASK data.loss_mask
+VALID_DATA_ROOT validation.root
+EVAL_INTERVAL validation.interval
+EMA_ALPHA ema.alpha
+EMA_START ema.start
+EMA_STRIDE ema.stride
 EOF
 [[ -n "${SFT_DATA_ROOT}" && "${SFT_DATA_ROOT}" != "???" ]] || { echo "ERROR: the task gives no data.root (a folder of <glob>.bin/.idx)" >&2; exit 1; }
 [[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"   # a relative data.root is a mix under SFT_OUT/data (setup/mix.sh)
 export SFT_DATA_ROOT
+# validation.root `mix`: the validation/ folder mix.py writes next to a parts mix; a relative name is under SFT_OUT/data.
+if [[ -n "${VALID_DATA_ROOT}" ]]; then
+    [[ "${VALID_DATA_ROOT}" == mix ]] && VALID_DATA_ROOT="${SFT_DATA_ROOT}/validation"
+    [[ "${VALID_DATA_ROOT}" == /* ]] || VALID_DATA_ROOT="${SFT_OUT}/data/${VALID_DATA_ROOT}"
+fi
+export VALID_DATA_ROOT
 SITE_WANDB_PROJECT="${WANDB_PROJECT-}"
 WANDB_PROJECT="${LAUNCH_WANDB_PROJECT:-$(key wandb_project)}"; WANDB_PROJECT="${WANDB_PROJECT:-${SITE_WANDB_PROJECT}}"
 export WANDB_PROJECT WANDB_ENTITY="${WANDB_ENTITY:-apertus}" WANDB_KEY_FILE
 
-DEBUG="${DEBUG:-0}"; DRY_RUN="${DRY_RUN:-}"
+DEBUG="${DEBUG:-0}"; DRY_RUN="${DRY_RUN:-}"; EVAL_ONLY="${EVAL_ONLY:-0}"; export EVAL_ONLY
 if [[ -z "${RUN:-}" ]]; then
     if [[ "${TASK}" == "${ROOT}/experts/"* ]]; then name="${TASK#"${ROOT}"/experts/}"; else name="$(basename "${TASK}")"; fi
     name="${name%.yaml}"; RUN="${name//\//-}-$(date +%Y%m%d-%H%M%S)"
+    [[ "${EVAL_ONLY}" == 1 ]] && RUN="${RUN}-EVAL"
 fi
 PARTITION="${PARTITION:-${DEFAULT_PARTITION}}"
 if [[ "${DEBUG}" == 1 ]]; then
@@ -80,10 +101,11 @@ if [[ "${DEBUG}" == 1 ]]; then
     PARTITION="${DEBUG_PARTITION:-debug}"; JOB_TIME="${DEBUG_JOB_TIME:-00:22:00}"
     (( NODES <= ${DEBUG_MAX_NODES:-4} )) || NODES="${DEBUG_MAX_NODES:-4}"
     IFS=: read -r h m _ <<< "${JOB_TIME}"   # stop training 7 minutes before the limit
-    export NO_SAVE=1 EXIT_ITERS="${EXIT_ITERS:-10}" EXIT_DURATION_MINS="${EXIT_DURATION_MINS:-$(( 10#${h} * 60 + 10#${m} - 7 ))}"
+    NO_SAVE=1; [[ "${DEBUG_SAVE:-0}" == 1 ]] && NO_SAVE=0   # DEBUG_SAVE=1 keeps the checkpoints, e.g. to test the EMA
+    export NO_SAVE EXIT_ITERS="${EXIT_ITERS:-10}" EXIT_DURATION_MINS="${EXIT_DURATION_MINS:-$(( 10#${h} * 60 + 10#${m} - 7 ))}"
 else
-    [[ -n "${WANDB_PROJECT}" ]] || { echo "ERROR: a full run must log to W&B: set wandb_project in the task or WANDB_PROJECT (or DEBUG=1)" >&2; exit 1; }
-    [[ -r "${WANDB_KEY_FILE}" ]] || { echo "ERROR: W&B key file ${WANDB_KEY_FILE} not readable (set WANDB_KEY_FILE)" >&2; exit 1; }
+    [[ -n "${WANDB_PROJECT}" || "${EVAL_ONLY}" == 1 ]] || { echo "ERROR: a full run must log to W&B: set wandb_project in the task or WANDB_PROJECT (or DEBUG=1)" >&2; exit 1; }
+    [[ -z "${WANDB_PROJECT}" || -r "${WANDB_KEY_FILE}" ]] || { echo "ERROR: W&B key file ${WANDB_KEY_FILE} not readable (set WANDB_KEY_FILE)" >&2; exit 1; }
     # Exit cleanly 15 minutes before the time limit.
     IFS=: read -r h m _ <<< "${JOB_TIME}"; export EXIT_DURATION_MINS="${EXIT_DURATION_MINS:-$(( 10#${h} * 60 + 10#${m} - 15 ))}"
 fi
@@ -106,13 +128,25 @@ yq r "${RECIPE_FILE}" 'model_args[*]' > "${CONF}/model_args.txt"
 export MODEL_ARGS_FILE="${CONF}/model_args.txt" SFT_LOG_PATTERN="${SFT_OUT}/logs/%x-%j.out"
 
 echo "run ${RUN}: ${NODES} nodes, ${PARTITION}, ${JOB_TIME}; recipe $(realpath --relative-to="${ROOT}" "${RECIPE_FILE}"); data ${SFT_DATA_ROOT}/${SFT_DATA_GLOB:-tokens}"
-echo "W&B ${WANDB_PROJECT:-(off)}; checkpoints ${CKPT_DIR}"
+echo "W&B ${WANDB_PROJECT:-(off)}; checkpoints ${CKPT_DIR}; LR schedule ${LR_SCHEDULE:-cosine}${VALID_DATA_ROOT:+; validation ${VALID_DATA_ROOT} every ${EVAL_INTERVAL:-200} steps}${EMA_ALPHA:+; EMA alpha ${EMA_ALPHA} after training}"
 if [[ -n "${DRY_RUN}" ]]; then
     DRY_RUN=1 bash "${HERE}/job/train.sbatch"
     exit 0
 fi
 bash "${HERE}/setup/setup.sh"
 read -r -a extra <<< "${SBATCH_EXTRA}"
-sbatch --nodes="${NODES}" --time="${JOB_TIME}" --account="${ACCOUNT}" --partition="${PARTITION}" \
+job="$(sbatch --parsable --nodes="${NODES}" --time="${JOB_TIME}" --account="${ACCOUNT}" --partition="${PARTITION}" \
     --job-name="sft-${RUN}" --output="${SFT_LOG_PATTERN}" --chdir="${SFT_OUT}/logs" --export=ALL \
-    ${EXCLUDE_NODES:+--exclude="${EXCLUDE_NODES}"} ${extra[@]+"${extra[@]}"} "${HERE}/job/train.sbatch"
+    ${EXCLUDE_NODES:+--exclude="${EXCLUDE_NODES}"} ${extra[@]+"${extra[@]}"} "${HERE}/job/train.sbatch")"
+echo "Submitted batch job ${job} (log ${SFT_OUT}/logs/sft-${RUN}-${job}.out)"
+# ema.alpha: the EMA job waits for the training job (afterok); with AUTO_REQUEUE the last link is not known here.
+if [[ -n "${EMA_ALPHA}" ]]; then
+    if [[ "${NO_SAVE:-0}" == 1 || "${EVAL_ONLY}" == 1 ]]; then
+        echo "ema: skipped, the run saves no checkpoints"
+    elif [[ "${AUTO_REQUEUE:-0}" == 1 ]]; then
+        echo "ema: after the last job of the chain: CKPT=${CKPT_DIR} EMA_ALPHA=${EMA_ALPHA} bash shared/sft-checkpoint/ema.sh"
+    else
+        AFTER="${job}" CKPT="${CKPT_DIR}" EMA_ALPHA="${EMA_ALPHA}" EMA_START="${EMA_START}" EMA_STRIDE="${EMA_STRIDE}" \
+            bash "${ROOT}/shared/sft-checkpoint/ema.sh"
+    fi
+fi

@@ -1,0 +1,19 @@
+# STEM expert on MiniChonk (experts/stem/dev/minichonk.yaml) as the RL phase of an interleaved RL/NTP round
+# (docs/interleaved-ntp.md): the same environments and layout, longer (100 steps), and the per-step rollout dump with
+# token ids and loss masks that backends/megatron-sft/setup/traces.sh turns into the round's on-policy traces
+# (train_data_step<N>.jsonl in the run's log folder, about 1.5 GB per step at 128 prompts x 16 and 16K).
+#   bash run.sh experts/stem/dev/minichonk-traces.yaml                                round 0: SFT iteration 4,440
+#   SFT_EXPORT=<HF export of M_k> bash run.sh experts/stem/dev/minichonk-traces.yaml  round k (export_kda.sh)
+#   DEBUG=1 bash run.sh experts/stem/dev/minichonk-traces.yaml                        3 steps, dump on
+defaults: minichonk.yaml
+job_time: "12:00:00"
+
+grpo:
+  max_num_steps: 100
+  val_period: 25
+
+checkpointing:
+  save_period: 25
+
+env:
+  train_dump_text_only: false
