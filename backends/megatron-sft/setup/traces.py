@@ -35,7 +35,17 @@ import numpy as np
 HEADER = b"MMIDIDX\x00\x00"
 CODES = {"int32": 4, "float32": 7}
 WAIT_ID, BOS_ID = 12, 1
-REWARD = re.compile(r'"rewards": (-?[0-9.eE+-]+|NaN|Infinity|-Infinity)')
+REWARD = re.compile(r'"rewards": \[?(-?[0-9.eE+-]+|NaN|Infinity|-Infinity)')
+
+
+def one(value):
+    """The dump writes every column of a row as a batch of one: [x]."""
+    return value[0] if isinstance(value, list) and len(value) == 1 else value
+
+
+def flat(value):
+    """A token array of the dump: [[...]] (batch of one) or [...]."""
+    return value[0] if value and isinstance(value[0], list) else value
 
 
 def log(message):
@@ -70,7 +80,7 @@ def _scan_file(path):
     with open(path) as f:
         for line in f:
             counts["rows"] += 1
-            m = REWARD.search(line[:200000])
+            m = REWARD.search(line)
             if m is not None and j["min_reward"] is not None:
                 try:
                     if float(m.group(1)) < j["min_reward"]:
@@ -79,16 +89,16 @@ def _scan_file(path):
                 except ValueError:
                     pass
             row = json.loads(line)
-            reward = float(row["rewards"])
+            reward = float(one(row["rewards"]))
             if j["min_reward"] is not None and not reward >= j["min_reward"]:
                 counts["reward_below"] += 1
                 continue
             if "token_ids" not in row or "token_loss_mask" not in row:
                 raise SystemExit(f"{path}: rows have no token_ids/token_loss_mask; rerun RL with "
                                  "env.train_dump_text_only=false")
-            n = int(row["input_lengths"])
-            tokens = np.asarray(row["token_ids"][:n], dtype=np.int32)
-            mask = np.asarray(row["token_loss_mask"][:n], dtype=np.float32)
+            n = int(one(row["input_lengths"]))
+            tokens = np.asarray(flat(row["token_ids"])[:n], dtype=np.int32)
+            mask = np.asarray(flat(row["token_loss_mask"])[:n], dtype=np.float32)
             if len(tokens) != n or not mask.any():
                 counts["no_generated_tokens"] += 1
                 continue
@@ -99,9 +109,10 @@ def _scan_file(path):
                 counts["no_bos"] += 1
                 continue
             first = int(np.argmax(mask > 0))
-            task = str(row.get("task_name", row.get("agent_ref", "")) or "")
-            if "prompt_idx" in row and row["prompt_idx"] is not None:
-                key = f"{task}:{row['prompt_idx']}"
+            task = str(one(row.get("task_name", row.get("agent_ref", ""))) or "")
+            prompt_idx = one(row.get("prompt_idx"))
+            if prompt_idx is not None and not isinstance(prompt_idx, list):
+                key = f"{task}:{prompt_idx}"
             else:
                 key = task + ":" + hashlib.md5(tokens[:first].tobytes()).hexdigest()
             digest = hashlib.md5(tokens.tobytes() + mask.tobytes()).hexdigest()
