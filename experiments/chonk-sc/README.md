@@ -360,7 +360,10 @@ every model server `POST /v1beta/models/{model}:generateContent` / `:streamGener
 0065 adds `AntigravityNemoGym` (Harbor's `AntigravityCli`) and the failure classes from the CLI's stream-json events
 (`agent/antigravity.txt`). The agent-image-volumes OCI image (rl-registry `rl-tools/antigravity`, the release's static
 `linux-x64-musl` build; `images/agent-bin/build.sh antigravity` on the agent-image-volumes branch) is mounted into
-every sandbox at `/opt/rl-tools/antigravity/<version>/agy`; nothing is uploaded.
+every sandbox at `/opt/rl-tools/antigravity/<version>/agy`; nothing is uploaded. Until that image is pushed,
+`ANTIGRAVITY_INSTALL=upload` makes `run-agent-v.sh` fetch the pinned release archive into `ANTIGRAVITY_DIR`
+(`$SCRATCH/antigravity`, `fetch-antigravity.sh`) and the adapter upload it into every sandbox (~113 MB per
+sandbox, extracted to `/installed-agent/antigravity/agy`, ~310 MB of the pod's memory; the image needs tar and gzip).
 
 The CLI runs a custom agent with only the local tools (read/write/edit file, run_command, manage_task: no
 subagents, swarm, web search, schedules or questions to the user), auto-compaction at 100% of its model's window,
@@ -378,10 +381,14 @@ bash backends/nemo-rl/apertus2/setup-gym.sh          # Gym patches 0064/0065
 CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=antigravity DRY_RUN=1 bash experiments/chonk-sc/run-agent-v.sh
 SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh      # 1 step, 4 x 8
+# before the image is pushed: upload the release archive instead (the same for check.sh)
+ANTIGRAVITY_INSTALL=upload CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
+ANTIGRAVITY_INSTALL=upload SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh
 ```
 
-What to look at in the smoke: `agent/setup/` ("using the mounted antigravity at ... --version: 1.5.30"; a missing
-image lists `/opt/rl-tools`), `agent/command-0/` (return code: 0, 3 after a model-server error, 124 at the timeout),
+What to look at in the smoke: `agent/setup/` ("using the mounted antigravity at ... --version: 1.5.30", or with
+upload "installed the uploaded Antigravity CLI 1.5.30 at /installed-agent/antigravity/agy"; a missing image lists
+`/opt/rl-tools`), `agent/command-0/` (return code: 0, 3 after a model-server error, 124 at the timeout),
 `agent/antigravity.txt` (stream-json events; the last `result`), `agent/antigravity-stderr.txt` (the `AGY_ERROR`
 line of a failed run), `agent/antigravity/` (the CLI's log and transcripts), the capture's rejected rows, and in
 `model-calls/` that every call is `/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent` with the five

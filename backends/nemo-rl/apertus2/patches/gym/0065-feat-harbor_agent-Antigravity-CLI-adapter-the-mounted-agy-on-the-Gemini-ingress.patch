@@ -1,5 +1,5 @@
 diff --git a/responses_api_agents/harbor_agent/README.md b/responses_api_agents/harbor_agent/README.md
-index 294c7a5e..50ceda78 100644
+index 294c7a5e..45e33b09 100644
 --- a/responses_api_agents/harbor_agent/README.md
 +++ b/responses_api_agents/harbor_agent/README.md
 @@ -14,7 +14,7 @@ It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and re
@@ -20,7 +20,7 @@ index 294c7a5e..50ceda78 100644
  
  Terminus-2 runs in the Harbor process and returns its tokens itself (`collect_rollout_details`). An agent that
  runs *inside* the task sandbox, such as OpenCode, pi or mini-swe-agent, needs three things instead:
-@@ -632,6 +632,60 @@ harbor_agent_kwargs:
+@@ -632,6 +632,63 @@ harbor_agent_kwargs:
  | `max_turns` | none | Model calls per episode (the summary call included). |
  | `model_info` | `{}` | `max_input_tokens` / `max_output_tokens`: Hermes's context window and `max_tokens`, and the context limit for failure classes. |
  
@@ -67,8 +67,11 @@ index 294c7a5e..50ceda78 100644
 +| Option | Default | Meaning |
 +|---|---|---|
 +| `version` | `1.5.30` | agy release. Flags, settings, environment variables and the Gemini requests were checked against this release (`linux-x64-musl`, static); another one needs a re-check. |
-+| `antigravity_install` | `mounted` | The only mode: the sandbox already has the binary at `antigravity_bin` (e.g. a read-only image volume); setup checks it and logs its `--version`. |
-+| `antigravity_bin` | required | Absolute path of `agy` in the sandbox. |
++| `antigravity_install` | `mounted` | `mounted`: the sandbox already has the binary at `antigravity_bin` (e.g. a read-only image volume); setup checks it and logs its `--version`. `upload`: the release archive from `antigravity_archive_dir`, checked against its sha256 on the node, uploaded (~110 MB) and extracted to `/installed-agent/antigravity/agy` (~310 MB of sandbox memory; the image needs tar and gzip). |
++| `antigravity_bin` | required for `mounted` | Absolute path of `agy` in the sandbox. |
++| `antigravity_archive_dir` | required for `upload` | Directory with `<version>/<asset>` (rl-infra's fetch-antigravity.sh). |
++| `antigravity_asset` / `antigravity_archive_member` | `cli_linux_x64_musl.tar.gz` / `antigravity` | The release archive (the static musl build the installer's `linux_amd64_musl` manifest names) and the binary in it. |
++| `antigravity_sha256` | pinned for 1.5.30 | sha256 of the archive; required for another version. |
 +| `antigravity_timeout_sec` | none | The CLI is ended with exit 124 after this, so its logs and exit status are recorded before Harbor's agent timeout. |
 +| `antigravity_workdir` | none | Absolute path the CLI runs in and uses as its workspace (created if missing); else the image's working directory. |
 +| `antigravity_tools` | `read_file, write_file, edit_file, run_command, manage_task` | The custom agent's tools. |
@@ -81,7 +84,7 @@ index 294c7a5e..50ceda78 100644
  **Per-sandbox model tunnel** (`harbor_environment_kwargs.model_tunnel`, `NemoGymSandboxEnvironment`): for clusters
  where sandboxes cannot reach the training nodes but the node reaches the sandbox through the provider's endpoint
  (e.g. OpenSandbox's proxy or gateway, WebSockets included). At every start the environment uploads
-@@ -743,7 +797,11 @@ reply hit `length` within max(256, 1%) tokens of `harbor_agent_kwargs.model_info
+@@ -743,7 +800,11 @@ reply hit `length` within max(256, 1%) tokens of `harbor_agent_kwargs.model_info
  reply with room left stays `ok`. For pi the same rules read its `--mode json` events `agent/pi.txt`
  (`pi_end_flags`: the `stopReason` and `usage` of each assistant `message_end`; a propagated 400 is a `stopReason`
  of `error` with a context-length `errorMessage`). For Hermes they read its `agent/hermes/agent.log` (`hermes_end_flags`: the `API call #N` lines; Hermes's
@@ -137,10 +140,10 @@ index c270a6fd..5e331d2d 100644
                      return (
 diff --git a/responses_api_agents/harbor_agent/custom_agents/antigravity_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/antigravity_nemo_gym.py
 new file mode 100644
-index 00000000..0b679149
+index 00000000..14a4b1ae
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/antigravity_nemo_gym.py
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,354 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -192,10 +195,14 @@ index 00000000..0b679149
 +``allowNonWorkspaceAccess`` lets the agent use paths outside it. Its Google telemetry and
 +experiment fetches fail fast without internet and do not hold up a run.
 +
-+``antigravity_install: mounted`` (the only mode) runs the binary the sandbox platform mounts
++``antigravity_install: mounted`` (the default) runs the binary the sandbox platform mounts
 +read-only into every sandbox (an image volume at /opt/rl-tools/antigravity/<version>/agy, the
 +static musl x86_64 build of the release); nothing is uploaded and the sandbox needs no internet.
-+The CLI's home (settings, the custom agent, its conversation store, ~5 MB) is ``HOME_DIR``, a
++``antigravity_install: upload`` is for a sandbox platform without that image: the adapter uploads
++the release archive from ``antigravity_archive_dir/<version>/<asset>`` (~110 MB, checked against the
++pinned sha256 on the node), and the install script extracts the binary to
++``/installed-agent/antigravity/agy`` (~310 MB of the sandbox's memory; needs tar and gzip in the
++image); ``antigravity_bin`` is not used then. The CLI's home (settings, the custom agent, its conversation store, ~5 MB) is ``HOME_DIR``, a
 +fresh directory outside the task's files; commands the agent runs see it as ``$HOME``.
 +
 +Logs: the ``--output-format stream-json`` events go to ``/logs/agent/antigravity.txt``
@@ -206,6 +213,7 @@ index 00000000..0b679149
 +"""
 +
 +import json
++import re
 +import shlex
 +from pathlib import Path
 +from typing import Any, Mapping
@@ -222,14 +230,31 @@ index 00000000..0b679149
 +    check_mounted_binary,
 +    deep_merge,
 +    drop_shared_kwargs,
++    install_from_template,
 +    kwargs_for_harbor_options,
 +    run_commands,
++    verified_archive,
 +)
 +
 +
 +# The release the flags, settings, environment variables and Gemini requests below were checked against.
 +DEFAULT_VERSION = "1.5.30"
-+INSTALL_METHODS = ("mounted",)
++# mounted: the sandbox already has the binary at antigravity_bin (an image volume); nothing is uploaded.
++# upload: the adapter uploads the release archive from antigravity_archive_dir into the sandbox.
++INSTALL_METHODS = ("mounted", "upload")
++# The static musl x86_64 build (runs on any Linux x86_64 image, glibc or musl): the asset that the
++# linux_amd64_musl manifest of antigravity.google/cli/install.sh names; its one member is the binary.
++DEFAULT_ASSET = "cli_linux_x64_musl.tar.gz"
++DEFAULT_ARCHIVE_MEMBER = "antigravity"
++# sha256 of the release archives (the manifest gives sha512; install.sh checks that one).
++KNOWN_ARCHIVE_SHA256 = {
++    ("1.5.30", "cli_linux_x64_musl.tar.gz"): "eca91a9cd264a0749316ae3319b5e3d7f080b34d37a1121346f7e9dcabc67578",
++}
++UPLOAD_TEMPLATE = Path(__file__).parent / "antigravity_pod" / "install-antigravity-upload.sh.j2"
++# antigravity_install: upload: where the archive goes in the sandbox (the install script removes it) and where
++# the binary is installed
++POD_ARCHIVE = "/installed-agent/antigravity.tar.gz"
++UPLOAD_INSTALL_DIR = "/installed-agent/antigravity"
 +
 +# The CLI's home: settings.json, the custom agent, its conversation store. Fresh per sandbox, writable by
 +# any task user (created 1777 at install), outside /logs/agent so Harbor does not download the ~5 MB.
@@ -256,6 +281,9 @@ index 00000000..0b679149
 +# Under gVisor the Go runtime sees every host CPU; two keep its thread pools small.
 +GO_MAX_PROCS = "2"
 +CPU_AFFINITY_PREFIX = "(command -v taskset >/dev/null 2>&1 && taskset -pc 0-1 $$ >/dev/null 2>&1 || true); "
++
++_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
++_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 +
 +HARBOR_AGENT_IMPORT_PATH = "responses_api_agents.harbor_agent.custom_agents.antigravity_nemo_gym:AntigravityNemoGym"
 +
@@ -287,6 +315,10 @@ index 00000000..0b679149
 +        model_info: dict[str, Any] | None = None,
 +        antigravity_install: str = "mounted",
 +        antigravity_bin: str | None = None,
++        antigravity_archive_dir: str | None = None,
++        antigravity_asset: str = DEFAULT_ASSET,
++        antigravity_archive_member: str = DEFAULT_ARCHIVE_MEMBER,
++        antigravity_sha256: str | None = None,
 +        antigravity_timeout_sec: int | None = None,
 +        antigravity_workdir: str | None = None,
 +        antigravity_tools: list[str] | None = None,
@@ -298,7 +330,7 @@ index 00000000..0b679149
 +            raise ValueError("AntigravityNemoGym needs api_base (harbor_agent passes the model server URL)")
 +        if antigravity_install not in INSTALL_METHODS:
 +            raise ValueError(f"antigravity_install must be one of {INSTALL_METHODS}, got {antigravity_install!r}")
-+        if not str(antigravity_bin or "").startswith("/"):
++        if antigravity_install == "mounted" and not str(antigravity_bin or "").startswith("/"):
 +            raise ValueError(
 +                f"antigravity_install 'mounted' needs antigravity_bin as an absolute path, got {antigravity_bin!r}"
 +            )
@@ -311,6 +343,28 @@ index 00000000..0b679149
 +            raise ValueError(f"antigravity_tools must be a non-empty list of tool names, got {antigravity_tools!r}")
 +        if self._version is None:
 +            self._version = DEFAULT_VERSION
++        if not _VERSION_RE.match(self._version):
++            raise ValueError(f"invalid Antigravity CLI version {self._version!r}")
++        if antigravity_sha256 is not None and not _SHA256_RE.match(antigravity_sha256):
++            raise ValueError("antigravity_sha256 must be 64 lowercase hex digits")
++        self._asset = antigravity_asset
++        self._archive_member = antigravity_archive_member
++        self._sha256 = antigravity_sha256 or KNOWN_ARCHIVE_SHA256.get((self._version, antigravity_asset))
++        self._archive: Path | None = None
++        if antigravity_install == "upload":
++            if not antigravity_archive_dir:
++                raise ValueError("antigravity_install 'upload' needs antigravity_archive_dir (with <version>/<asset>)")
++            if not self._sha256:
++                raise ValueError(
++                    f"antigravity_install 'upload' of Antigravity CLI {self._version} needs antigravity_sha256"
++                )
++            # checked here (hashed once per process), so a missing or wrong archive fails before any sandbox
++            self._archive = verified_archive(
++                Path(antigravity_archive_dir) / self._version / antigravity_asset,
++                self._sha256,
++                what="Antigravity CLI",
++                dir_option="antigravity_archive_dir",
++            )
 +        self._api_base = api_base
 +        self._api_key = api_key
 +        # Kept for reference; sampling values reach vLLM through vllm_model.sampling_overrides.
@@ -318,7 +372,9 @@ index 00000000..0b679149
 +        self._max_turns = max_turns
 +        self._model_info = model_info or {}
 +        self._install_method = antigravity_install
-+        self._antigravity_bin = str(antigravity_bin)
++        self._antigravity_bin = (
++            f"{UPLOAD_INSTALL_DIR}/agy" if antigravity_install == "upload" else str(antigravity_bin)
++        )
 +        self._timeout_sec = int(antigravity_timeout_sec) if antigravity_timeout_sec is not None else None
 +        self._workdir = antigravity_workdir
 +        self._tools = tools
@@ -330,9 +386,24 @@ index 00000000..0b679149
 +
 +    # --- install -------------------------------------------------------------------------------
 +
++    def install_variables(self) -> dict[str, str]:
++        """Variables of the upload install script (UPLOAD_TEMPLATE)."""
++        return {
++            "version": shlex.quote(self._version),
++            "archive": shlex.quote(POD_ARCHIVE),
++            "sha256": shlex.quote(self._sha256 or ""),
++            "archive_member": shlex.quote(self._archive_member),
++            "install_dir": shlex.quote(UPLOAD_INSTALL_DIR),
++        }
++
 +    async def install(self, environment: BaseEnvironment) -> None:
-+        """Check the binary the sandbox platform mounts at antigravity_bin; create the CLI's home."""
-+        await check_mounted_binary(self, environment, "antigravity", self._antigravity_bin)
++        """mounted: check the binary at antigravity_bin. upload: upload the release archive and install it
++        (as root). Then create the CLI's home."""
++        if self._install_method == "upload":
++            await environment.upload_file(source_path=self._archive, target_path=POD_ARCHIVE)
++            await install_from_template(self, environment, UPLOAD_TEMPLATE, self.install_variables())
++        else:
++            await check_mounted_binary(self, environment, "antigravity", self._antigravity_bin)
 +        # as root: the run may be another user's, and the home must be writable for it
 +        await environment.exec(
 +            command=f"mkdir -p {shlex.quote(HOME_DIR)} && chmod 1777 {shlex.quote(HOME_DIR)}",
@@ -427,12 +498,71 @@ index 00000000..0b679149
 +    def populate_context_post_run(self, context: AgentContext) -> None:
 +        # Tokens come from Gym model-server capture, not from ATIF trajectory conversion.
 +        pass
+diff --git a/responses_api_agents/harbor_agent/custom_agents/antigravity_pod/install-antigravity-upload.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/antigravity_pod/install-antigravity-upload.sh.j2
+new file mode 100644
+index 00000000..711c616e
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/antigravity_pod/install-antigravity-upload.sh.j2
+@@ -0,0 +1,53 @@
++#!/bin/bash
++# antigravity_install: upload. The adapter uploaded the release archive (the static musl x86_64 build of the
++# Antigravity CLI, checked against sha256 on the node) to `archive`; this extracts its one member into
++# install_dir as agy and checks the version. Needs only tar and gzip; checks the sha256 again when the image has
++# sha256sum. The archive is removed at exit (the sandbox's files live in node memory).
++# Rendered by AntigravityNemoGym; version, archive, sha256, archive_member and install_dir arrive shell-quoted.
++set -euo pipefail
++
++version={{ version }}
++archive={{ archive }}
++sha256={{ sha256 }}
++archive_member={{ archive_member }}
++install_dir={{ install_dir }}
++dest="$install_dir/agy"
++work=""
++
++cleanup() {
++  if [ -n "$work" ]; then rm -rf "$work"; fi
++  rm -f "$archive"
++}
++trap cleanup EXIT
++
++if [ ! -s "$archive" ]; then
++  echo "the uploaded Antigravity CLI archive $archive is missing or empty" >&2
++  exit 1
++fi
++if command -v sha256sum >/dev/null 2>&1; then
++  actual=$(sha256sum "$archive")
++  if [ "${actual%% *}" != "$sha256" ]; then
++    echo "sha256 mismatch for the uploaded $archive: expected $sha256, got ${actual%% *}" >&2
++    exit 1
++  fi
++fi
++for tool in tar gzip; do
++  if ! command -v "$tool" >/dev/null 2>&1; then
++    echo "installing the uploaded Antigravity CLI needs $tool in the task image" >&2
++    exit 1
++  fi
++done
++
++work=$(mktemp -d)
++tar -xzf "$archive" -C "$work" "$archive_member"
++chmod 755 "$work/$archive_member"
++# --version prints the bare version and returns at once (no home, no network, no updater)
++actual=$(HOME="$work" "$work/$archive_member" --version 2>&1 | head -n 1) || true
++if [ "$actual" != "$version" ]; then
++  echo "Antigravity CLI version mismatch: wanted $version, the uploaded binary's --version printed $actual" >&2
++  exit 1
++fi
++mkdir -p "$install_dir"
++chmod 755 "$install_dir"
++install -m 755 "$work/$archive_member" "$dest"
++echo "installed the uploaded Antigravity CLI $actual at $dest"
 diff --git a/responses_api_agents/harbor_agent/custom_agents/test_antigravity_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_antigravity_nemo_gym.py
 new file mode 100644
-index 00000000..e32db597
+index 00000000..7f39f38e
 --- /dev/null
 +++ b/responses_api_agents/harbor_agent/custom_agents/test_antigravity_nemo_gym.py
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,344 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -448,8 +578,12 @@ index 00000000..e32db597
 +# See the License for the specific language governing permissions and
 +# limitations under the License.
 +import asyncio
++import hashlib
++import io
 +import json
 +import shlex
++import subprocess
++import tarfile
 +from pathlib import Path
 +from types import SimpleNamespace
 +
@@ -463,11 +597,16 @@ index 00000000..e32db597
 +from responses_api_agents.harbor_agent.custom_agents import antigravity_nemo_gym as mod  # noqa: E402
 +from responses_api_agents.harbor_agent.custom_agents.antigravity_nemo_gym import (  # noqa: E402
 +    AGENT_NAME,
++    DEFAULT_ASSET,
 +    DEFAULT_TOOLS,
 +    DEFAULT_VERSION,
 +    HOME_DIR,
++    KNOWN_ARCHIVE_SHA256,
 +    LOG_FILE,
++    POD_ARCHIVE,
 +    STDERR_FILE,
++    UPLOAD_INSTALL_DIR,
++    UPLOAD_TEMPLATE,
 +    AntigravityNemoGym,
 +    gemini_base_url,
 +)
@@ -664,6 +803,110 @@ index 00000000..e32db597
 +    ctx = SimpleNamespace()
 +    _make_agent(tmp_path).populate_context_post_run(ctx)
 +    assert vars(ctx) == {}
++
++
++# --- antigravity_install: upload -------------------------------------------------------------------
++
++
++def _make_archive(tmp_path: Path, script: str = "#!/bin/sh\necho 1.5.30\n", version: str = DEFAULT_VERSION):
++    """An archive like the release's: one member named antigravity (here a script that prints the version)."""
++    data = io.BytesIO()
++    with tarfile.open(fileobj=data, mode="w:gz") as tar:
++        member = tarfile.TarInfo("antigravity")
++        member.size = len(script.encode())
++        member.mode = 0o755
++        tar.addfile(member, io.BytesIO(script.encode()))
++    archive_dir = tmp_path / "antigravity"
++    target = archive_dir / version / DEFAULT_ASSET
++    target.parent.mkdir(parents=True, exist_ok=True)
++    target.write_bytes(data.getvalue())
++    return archive_dir, hashlib.sha256(data.getvalue()).hexdigest()
++
++
++def test_the_release_archive_is_pinned() -> None:
++    assert KNOWN_ARCHIVE_SHA256[(DEFAULT_VERSION, DEFAULT_ASSET)] == (
++        "eca91a9cd264a0749316ae3319b5e3d7f080b34d37a1121346f7e9dcabc67578"
++    )
++
++
++def test_upload_needs_the_archive_with_its_sha256(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="antigravity_archive_dir"):
++        _make_agent(tmp_path, antigravity_install="upload")
++    archive_dir, sha = _make_archive(tmp_path)
++    # the pinned sha256 is the real release's, not the fake archive's
++    with pytest.raises(ValueError, match="sha256"):
++        _make_agent(tmp_path, antigravity_install="upload", antigravity_archive_dir=str(archive_dir))
++    with pytest.raises(FileNotFoundError, match="antigravity_archive_dir"):
++        _make_agent(tmp_path, antigravity_install="upload", antigravity_archive_dir=str(tmp_path / "none"), antigravity_sha256=sha)
++    with pytest.raises(ValueError, match="needs antigravity_sha256"):
++        _make_agent(tmp_path, antigravity_install="upload", antigravity_archive_dir=str(archive_dir), version="9.9.9")
++    with pytest.raises(ValueError, match="64 lowercase hex"):
++        _make_agent(tmp_path, antigravity_sha256="ABC")
++
++
++def test_upload_runs_the_installed_binary_whatever_antigravity_bin_says(tmp_path: Path) -> None:
++    archive_dir, sha = _make_archive(tmp_path)
++    agent = _make_agent(
++        tmp_path, antigravity_install="upload", antigravity_archive_dir=str(archive_dir), antigravity_sha256=sha
++    )
++    [exec_input] = agent.create_run_agent_commands("go")
++    assert f"; {UPLOAD_INSTALL_DIR}/agy --dangerously-skip-permissions" in exec_input.command
++    assert BIN not in exec_input.command
++    # antigravity_bin is not needed for upload
++    _make_agent(tmp_path, antigravity_install="upload", antigravity_bin=None, antigravity_archive_dir=str(archive_dir), antigravity_sha256=sha)
++
++
++def test_upload_install_uploads_the_archive_and_runs_the_install_script(tmp_path: Path) -> None:
++    archive_dir, sha = _make_archive(tmp_path)
++    agent = _make_agent(
++        tmp_path / "logs", antigravity_install="upload", antigravity_archive_dir=str(archive_dir), antigravity_sha256=sha
++    )
++    (tmp_path / "logs").mkdir(exist_ok=True)
++    env = _Env()
++    asyncio.run(agent.install(env))
++    archive_upload, script_upload = env.uploads
++    assert archive_upload == ((archive_dir / DEFAULT_VERSION / DEFAULT_ASSET).read_bytes(), POD_ARCHIVE)
++    assert script_upload[1] == "/installed-agent/install.sh"
++    script = script_upload[0].decode()
++    assert f"archive={POD_ARCHIVE}" in script and f"sha256={sha}" in script
++    assert f"install_dir={UPLOAD_INSTALL_DIR}" in script and "archive_member=antigravity" in script
++    assert env.calls[0]["command"] == "bash /installed-agent/install.sh" and env.calls[0]["user"] == "root"
++    assert env.calls[-1]["command"] == f"mkdir -p {HOME_DIR} && chmod 1777 {HOME_DIR}"
++
++
++def _render_install(tmp_path: Path, sha: str, version: str = DEFAULT_VERSION) -> Path:
++    from jinja2 import Environment
++
++    archive = tmp_path / "antigravity.tar.gz"
++    variables = {
++        "version": shlex.quote(version),
++        "archive": shlex.quote(str(archive)),
++        "sha256": shlex.quote(sha),
++        "archive_member": "antigravity",
++        "install_dir": shlex.quote(str(tmp_path / "install")),
++    }
++    script = tmp_path / "install.sh"
++    script.write_text(Environment().from_string(UPLOAD_TEMPLATE.read_text()).render(**variables))
++    return script
++
++
++@pytest.mark.parametrize(
++    "version, sha_ok, ok, message",
++    [
++        (DEFAULT_VERSION, True, True, "installed the uploaded Antigravity CLI 1.5.30"),
++        ("1.6.0", True, False, "version mismatch"),
++        (DEFAULT_VERSION, False, False, "sha256 mismatch"),
++    ],
++)
++def test_upload_install_script(tmp_path: Path, version, sha_ok, ok, message) -> None:
++    archive_dir, sha = _make_archive(tmp_path)
++    script = _render_install(tmp_path, sha if sha_ok else "0" * 64, version)
++    (tmp_path / "antigravity.tar.gz").write_bytes((archive_dir / DEFAULT_VERSION / DEFAULT_ASSET).read_bytes())
++    result = subprocess.run(["bash", str(script)], capture_output=True, text=True)
++    assert (result.returncode == 0) is ok
++    assert message in result.stdout + result.stderr
++    assert not (tmp_path / "antigravity.tar.gz").exists()  # removed whatever happened
++    assert (tmp_path / "install" / "agy").is_file() is ok
 diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
 index 6213b454..02618706 100644
 --- a/responses_api_agents/harbor_agent/failure_classes.py

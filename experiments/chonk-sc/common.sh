@@ -718,9 +718,9 @@ check_gym_agents() {
             grep -q "gemini_end_turn_on_cut_or_empty" "${g}/nemo_gym/base_responses_api_model.py" 2>/dev/null \
                 && ok "Gym patch 0064: gemini_end_turn_on_cut_or_empty (a cut or empty reply ends the episode)" \
                 || bad "Gym patch 0064 missing (gemini_end_turn_on_cut_or_empty in nemo_gym/base_responses_api_model.py)"
-            grep -q "class AntigravityNemoGym" "${ca}/antigravity_nemo_gym.py" 2>/dev/null \
-                && ok "Gym patch 0065: AntigravityNemoGym (the agent-image-volumes mount at /opt/rl-tools/antigravity/<version>/agy, local tools only)" \
-                || bad "Gym patch 0065 missing (AntigravityNemoGym, custom_agents/antigravity_nemo_gym.py)"
+            [[ -f "${ca}/antigravity_pod/install-antigravity-upload.sh.j2" ]] && grep -q "class AntigravityNemoGym" "${ca}/antigravity_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0065: AntigravityNemoGym (the agent-image-volumes mount at /opt/rl-tools/antigravity/<version>/agy or the uploaded release archive, local tools only)" \
+                || bad "Gym patch 0065 missing (AntigravityNemoGym, custom_agents/antigravity_pod/install-antigravity-upload.sh.j2)"
             # without it an Antigravity rollout that ran into the context limit reads as a plain agent failure
             grep -q "def antigravity_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
                 && ok "Gym patch 0065: failure classes from the CLI's stream-json events (agent/antigravity.txt)" \

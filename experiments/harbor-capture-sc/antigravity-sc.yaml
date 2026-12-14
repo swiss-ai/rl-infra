@@ -13,11 +13,14 @@
 #   CLI against the ingress: every follow-up request resolves to the call that served it).
 #
 # Gym patch 0065 (AntigravityNemoGym, custom_agents/antigravity_nemo_gym.py, Harbor's AntigravityCli):
-#   - install: the agent-image-volumes OCI image (rl-registry rl-tools/antigravity, built from the release asset
-#     by images/agent-bin/build.sh on the agent-image-volumes branch) is mounted into every sandbox at
-#     /opt/rl-tools/antigravity/<version>/agy (Gym patch 0049's mounted mode); the adapter only checks the binary.
-#     Nothing is uploaded: the sandbox needs no internet (the CLI's Google telemetry and experiment fetches fail
-#     fast without it), no staging dir on the login node.
+#   - install (ANTIGRAVITY_INSTALL): mounted (the default): the agent-image-volumes OCI image (rl-registry
+#     rl-tools/antigravity, built from the release asset by images/agent-bin/build.sh on the agent-image-volumes
+#     branch) is mounted into every sandbox at /opt/rl-tools/antigravity/<version>/agy (Gym patch 0049's mounted
+#     mode); the adapter only checks the binary. upload (until that image is pushed): run-agent-v.sh fetches the
+#     pinned release archive into ANTIGRAVITY_DIR (fetch-antigravity.sh) and the adapter uploads it into every
+#     sandbox (~113 MB; extracted to /installed-agent/antigravity/agy, ~310 MB of the pod's memory; the image
+#     needs tar and gzip). Either way the sandbox needs no internet (the CLI's Google telemetry and experiment
+#     fetches fail fast without it).
 #   - BYOK: GOOGLE_GEMINI_BASE_URL = api_base without /v1 (the tunnelled policy_model with the rollout's capture
 #     prefix), GEMINI_API_KEY "EMPTY", Harbor's API-key requirement bypassed (check_model_credentials no-op).
 #   - capture: a custom agent with only the local tools (read/write/edit file, run_command, manage_task: no
@@ -32,6 +35,8 @@
 #
 # Env (run-agent-v.sh exports them when set):
 #   ANTIGRAVITY_VERSION      default 1.5.30; another version needs a new image in rl-tools/antigravity and a re-check
+#   ANTIGRAVITY_INSTALL      mounted (default) or upload
+#   ANTIGRAVITY_DIR          default $SCRATCH/antigravity: the release archive for upload (run-agent-v.sh fetches it)
 #   ANTIGRAVITY_TIMEOUT_SEC  default 1740 (run-ag.yaml): the CLI is ended with exit 124 before Harbor's agent timeout
 env:
   nemo_gym:
@@ -46,8 +51,10 @@ env:
             version: ${oc.env:ANTIGRAVITY_VERSION,1.5.30}
             # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's mounted mode,
             # /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
-            antigravity_install: mounted
+            antigravity_install: ${oc.env:ANTIGRAVITY_INSTALL,mounted}
             antigravity_bin: /opt/rl-tools/antigravity/${oc.env:ANTIGRAVITY_VERSION,1.5.30}/agy
+            # upload only: <dir>/<version>/cli_linux_x64_musl.tar.gz (fetch-antigravity.sh); unused when mounted
+            antigravity_archive_dir: ${oc.env:ANTIGRAVITY_DIR,${oc.env:SCRATCH}/antigravity}
             # oc.decode: oc.env returns strings
             antigravity_timeout_sec: ${oc.decode:${oc.env:ANTIGRAVITY_TIMEOUT_SEC,1740}}
             model_info:
