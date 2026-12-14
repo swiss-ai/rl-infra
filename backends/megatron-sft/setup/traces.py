@@ -102,6 +102,12 @@ def _scan_file(path):
             if len(tokens) != n or not mask.any():
                 counts["no_generated_tokens"] += 1
                 continue
+            # NeMo-RL appends the environment's last observation after the final answer (unmasked, outside any
+            # envelope): the trace ends at the last generated token.
+            end = len(mask) - int(np.argmax(mask[::-1] > 0))
+            if end < len(tokens):
+                counts["rollouts_with_trailing_tokens_cut"] += 1
+                tokens, mask = tokens[:end], mask[:end]
             if j["drop_truncated"] and tokens[-1] != WAIT_ID:
                 counts["truncated"] += 1
                 continue
@@ -204,9 +210,12 @@ def main():
         report[name] = {"rollouts": len(items), "tokens": tokens, "supervised_tokens": supervised,
                         "tasks": dict(tasks), "prompts": len({r[0] for r in items})}
         log(f"{name}: {len(items):,} rollouts, {tokens:,} tokens ({supervised:,} supervised), tasks {dict(tasks)}")
+    os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "report.json"), "w") as f:
         json.dump(report, f, indent=1)
     log(f"counts {dict(counts)}; report {out}/report.json")
+    if "train" not in report:
+        raise SystemExit("no rollout passed the filters; see the counts above")
 
 
 if __name__ == "__main__":
