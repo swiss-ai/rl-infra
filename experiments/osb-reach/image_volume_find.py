@@ -116,10 +116,16 @@ def create_sandbox(key):
     body = {
         "image": {"uri": TASK_IMAGE},
         "entrypoint": ["tail", "-f", "/dev/null"],
-        "resourceLimits": {"cpu": "1", "memory": "1024Mi", "ephemeral-storage": "10Gi"},
+        "resourceLimits": {"cpu": "1", "memory": "1024Mi", "ephemeral-storage": "2Gi"},
         "secureAccess": True,
         "timeout": 600,
-        "metadata": {"probe": "image-volume-find", "probe-case": "codex"},
+        "metadata": {
+        "probe": "image-volume-find",
+        "probe-case": "codex",
+        "user": os.environ.get("USER") or os.environ.get("LOGNAME") or "unknown",
+        "workload": "osb-reach",
+        "run": f"image-volume-find-{os.getpid()}",
+    },
     }
     with Heartbeat(f"creating the sandbox (this can take up to {CREATE_TIMEOUT_S // 60} minutes: "
                    f"the image pull + the scheduling)"):
