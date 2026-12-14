@@ -4,7 +4,8 @@
 # trainer ranks hit the NCCL watchdog and which did not (the ones that did not are the ones
 # to look at), the per-rank memory reports and last memory samples written by
 # nemo_rl/utils/failure_forensics.py, the stacks hang_watch.sh dumped, the NCCL flight
-# recorder analysis, NCCL warnings, NVIDIA Xid errors and host memory found on GPUs.
+# recorder analysis, NCCL warnings, NVIDIA Xid errors, host memory found on GPUs and the
+# performance warnings NeMo-RL printed (vLLM preemptions).
 # driver_retry.sh runs it after every failed attempt; it also works by hand on an old job.
 #
 # Usage: failure_report.sh <job log dir> <run log dir (logger.log_dir)> [since-file] [attempt]
@@ -96,6 +97,10 @@ for n in "${JOB_DIR}"/numa-hbm-*.log; do
   awk -v n="$(basename "${n}" .log | sed 's/numa-hbm-//')" '{for (i = 1; i <= NF; i++) if ($i ~ /^anon=/) {v = substr($i, 6) + 0; if (v > m) m = v}} END {if (m >= 1) printf "%s %.1f\n", n, m}' "${n}"
 done
 echo "(only nodes with 1 GB or more are listed)"
+
+echo; echo "=== performance warnings (vLLM preemptions, NeMo-RL patch 0076): count, then the last"
+clean "${LOG}" | grep -c 'PERFORMANCE WARNING' || true
+clean "${LOG}" | grep 'PERFORMANCE WARNING' | tail -1 | cut -c1-400
 
 echo; echo "=== Ray worker startup problems"
 clean "${LOG}" | grep -E 'not registered within the timeout|Failed to startup worker' | grep -oE 'ip=[0-9.]+' | sort | uniq -c

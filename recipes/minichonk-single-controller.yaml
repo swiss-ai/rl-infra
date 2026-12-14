@@ -13,6 +13,7 @@
 # - no skip_zero_advantage_groups, as in the baseline it is compared with (experts/stem/dev/dapo-math-minichonk.yaml).
 #   SC runs it since NeMo-RL patch 0074, with a pure GRPO loss (no KL penalty).
 # - checkpoints keep the unconsumed rollouts (save_data_plane), which SC requires with checkpointing on.
+# - rollout telemetry every 60 s, vLLM preemptions included (rollout_checkpointing.telemetry_interval_s).
 # SC also refuses validation: the task sets grpo.val_at_start/val_at_end false and val_period 0 (experts/main.yaml,
 # which goes on top of this recipe, turns them on). Several dataloaders run since NeMo-RL patch 0073. Patches that change
 # grpo.py's loop (judge pool, rollout dumps, save before validation, non-finite logprob drop) do not act here;
@@ -36,6 +37,12 @@ async_rl:
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: 1536
   max_buffered_rollouts: 1536
+
+# Sample rollout and vLLM telemetry every minute (rollout/throughput/* in W&B): throughput, running and waiting
+# requests, KV cache usage and, with NeMo-RL patch 0076, vLLM preemptions, which also print a PERFORMANCE WARNING line.
+# Without it SC logs none of vLLM's own metrics.
+rollout_checkpointing:
+  telemetry_interval_s: 60
 
 data_plane:
   enabled: true

@@ -24,4 +24,5 @@ The `nemo-rl/` series was rebased from the swiss-ai fork pin onto upstream NeMo-
 patch kept its number, subject and author. Numbers with no patch: 0032 (NVIDIA-NeMo/RL #3882), 0045 (vLLM 0.28 KV-cache
 scales) and 0050 (`megatron_cfg.distributed_timeout_minutes`) are upstream. 0073 and 0074 were rewritten for the pin's
 Single-Controller code (`rollout_checkpointing/`, `advantage_stage.py`); 0074 now also judges groups on the shaped
-rewards. The next free number is 0076: 0075 on the old pin backports NVIDIA-NeMo/RL #4882, which this pin has.
+rewards. 0075 on the old pin backports NVIDIA-NeMo/RL #4882, which this pin has; 0076 is the first patch made at this pin
+(vLLM preemptions). The next free number is 0077.

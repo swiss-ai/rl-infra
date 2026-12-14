@@ -165,7 +165,7 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `setup/download_model.sh` | setup | Downloads an HF repository from a compute node |
 | `patches/nemo-rl-prs/` (4) | run | The swiss-ai fork PRs #5, #1, #8, #9 ported to the pin, one patch each, applied first |
 | `patches/ray-sub/` (2) | run | NeMo-RL's `ray.sub` for the Alps container engine / pyxis, applied second |
-| `patches/nemo-rl/0001-0074` (63) | run | Our NeMo-RL changes on top of the pin, applied in order (0032, 0045, 0050 upstream); on the Single-Controller path, 0072: the Apertus 2 format, 0073: several dataloaders, 0074: grpo.skip_zero_advantage_groups |
+| `patches/nemo-rl/0001-0076` (64) | run | Our NeMo-RL changes on top of the pin, applied in order (0032, 0045, 0050 upstream; no 0075); on the Single-Controller path, 0072: the Apertus 2 format, 0073: several dataloaders, 0074: grpo.skip_zero_advantage_groups; 0076: vLLM preemptions logged and flagged as a PERFORMANCE WARNING |
 | `patches/megatron/` (7) | run | Megatron-LM-MoE: optimizer and checkpoint fixes, 0007 = KCP context parallelism for the KDA layers |
 | `patches/gym/` (15), `automodel/` (2), `vllm/` (1) | run / setup | Changes to Gym, Automodel, the vLLM Apertus 2 model |
 

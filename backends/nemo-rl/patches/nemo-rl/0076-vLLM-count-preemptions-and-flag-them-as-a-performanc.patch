@@ -1,0 +1,428 @@
+From bd9699f7e8ffdccbfcb75a2c52d2d089b21cb985 Mon Sep 17 00:00:00 2001
+From: Elia Palme <elia.palme@cscs.ch>
+Date: Mon, 14 Dec 2026 14:43:43 +0100
+Subject: [PATCH] vLLM: count preemptions and flag them as a performance
+ problem
+
+vLLM preempts a running request when its KV cache is full: it frees the
+request's blocks and recomputes its prefix later, so generation repeats work.
+NeMo-RL did not report it (its vllm/* tee leaves the counter out).
+
+The vLLM metrics logger now also samples vllm:num_preemptions. The legacy loop
+logs performance/vllm_preemptions per step and the single controller's rollout
+telemetry (rollout_checkpointing.telemetry_interval_s) logs vllm_preemptions
+per sample and vllm_preemptions_total; whenever there are any, both print a
+line starting "PERFORMANCE WARNING: vLLM preempted N request(s)" with the KV
+cache usage and the settings that avoid it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ nemo_rl/algorithms/single_controller.py       | 41 ++++++++++++
+ nemo_rl/algorithms/utils.py                   | 61 ++++++++++++++++++
+ .../models/generation/vllm/vllm_generation.py |  4 ++
+ .../generation/vllm/vllm_worker_async.py      |  8 +++
+ tests/unit/algorithms/test_utils.py           | 63 +++++++++++++++++++
+ .../models/generation/test_vllm_generation.py |  3 +
+ .../single_controller/test_checkpointing.py   | 51 +++++++++++++++
+ 7 files changed, 231 insertions(+)
+
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index 951df0b16..6a3e8c56a 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -152,6 +152,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
+     aggregate_step_metrics,
+     reduce_advantage_pump_metrics,
+ )
++from nemo_rl.algorithms.utils import vllm_preemption_warning
+ from nemo_rl.data.interfaces import DatumSpec
+ from nemo_rl.data.multimodal_utils import present_multimodal_fields
+ from nemo_rl.data_plane import (
+@@ -643,6 +644,8 @@ class SingleControllerActor:
+         self._timer = Timer()
+         self._throughput_sample_time: Optional[float] = None
+         self._throughput_generation_tokens_by_worker: Optional[dict[int, int]] = None
++        # vLLM's cumulative preemption counter per generation worker at the last sample.
++        self._throughput_preemptions_by_worker: Optional[dict[int, int]] = None
+         self._throughput_rollout_counters: Optional[dict[str, int]] = None
+         self._rollout_telemetry_lock = asyncio.Lock()
+         self._rollout_completion_durations_s: deque[float] = deque(maxlen=10_000)
+@@ -4465,6 +4468,42 @@ class SingleControllerActor:
+             metrics["vllm_requests_waiting"] = sum(waiting.values())
+         if kv_usage:
+             metrics["vllm_kv_cache_usage_mean"] = sum(kv_usage.values()) / len(kv_usage)
++        preempted_values = _latest_generation_values(
++            generation_metrics, "num_preemptions"
++        )
++        preempted_by_worker = (
++            {worker_id: int(value) for worker_id, value in preempted_values.items()}
++            if preempted_values
++            else None
++        )
++        previous_preempted = self._throughput_preemptions_by_worker
++        if preempted_by_worker is not None:
++            metrics["vllm_preemptions_total"] = float(sum(preempted_by_worker.values()))
++            # Preemptions since the last sample; a counter that went back (engine
++            # restart) counts from zero, a worker seen for the first time from its total.
++            preempted_delta = sum(
++                count - previous_preempted[worker_id]
++                if previous_preempted is not None
++                and worker_id in previous_preempted
++                and count >= previous_preempted[worker_id]
++                else count
++                for worker_id, count in preempted_by_worker.items()
++            )
++            metrics["vllm_preemptions"] = float(preempted_delta)
++            if emit and preempted_delta > 0:
++                window = (
++                    f"in the last {now - self._throughput_sample_time:.0f} s"
++                    if self._throughput_sample_time is not None
++                    else "since the last sample"
++                )
++                print(
++                    vllm_preemption_warning(
++                        preempted_delta,
++                        f"{window} (train step {self._train_steps})",
++                        metrics.get("vllm_kv_cache_usage_mean"),
++                    ),
++                    flush=True,
++                )
+         if generated_tokens is not None:
+             metrics["generation_output_tokens"] = float(generated_tokens)
+ 
+@@ -4526,6 +4565,8 @@ class SingleControllerActor:
+ 
+         self._throughput_sample_time = now
+         self._throughput_generation_tokens_by_worker = generated_by_worker
++        if preempted_by_worker is not None:
++            self._throughput_preemptions_by_worker = preempted_by_worker
+         self._throughput_rollout_counters = counters
+         if emit:
+             self._log_telemetry_metrics(
+diff --git a/nemo_rl/algorithms/utils.py b/nemo_rl/algorithms/utils.py
+index ccb2f1f0a..9778e74fd 100644
+--- a/nemo_rl/algorithms/utils.py
++++ b/nemo_rl/algorithms/utils.py
+@@ -601,6 +601,47 @@ def maybe_pad_last_batch(
+     return batch
+ 
+ 
++def vllm_preemptions_in_window(cumulative_by_worker: dict[int, list[Any]]) -> int:
++    """Requests vLLM preempted within a window of cumulative ``vllm:num_preemptions`` samples.
++
++    Each worker's samples are its engine's running counter, so the window's count is the
++    last sample minus the first (0 for a worker with one sample). A counter that went
++    backwards (engine restart) counts from zero.
++    """
++    total = 0
++    for values in cumulative_by_worker.values():
++        samples = [int(v) for v in values if isinstance(v, (int, float))]
++        if len(samples) < 2:
++            continue
++        delta = samples[-1] - samples[0]
++        total += delta if delta >= 0 else samples[-1]
++    return total
++
++
++def vllm_preemption_warning(
++    preemptions: int, window: str, kv_cache_usage: Optional[float] = None
++) -> str:
++    """The line printed when vLLM preempted requests: a performance problem, not an error.
++
++    vLLM preempts a running request when the KV cache is full: it frees the request's
++    blocks and recomputes its whole prefix later, so generation repeats work and the
++    request's latency grows. Starts with "PERFORMANCE WARNING" so job logs can be
++    searched for it.
++    """
++    usage = (
++        f", KV cache {100 * kv_cache_usage:.0f}% full"
++        if kv_cache_usage is not None
++        else ""
++    )
++    return (
++        f"PERFORMANCE WARNING: vLLM preempted {preemptions} request(s) {window}{usage}. "
++        "The KV cache cannot hold every running request: preempted requests are "
++        "recomputed from their prompt. Fewer concurrent requests "
++        "(vllm_cfg.max_num_seqs, async_rl.max_inflight_prompts), a larger "
++        "vllm_cfg.gpu_memory_utilization or more generation GPUs avoid it."
++    )
++
++
+ def print_performance_metrics(
+     train_results: dict[str, float],
+     metrics: dict[str, Any],
+@@ -796,6 +837,26 @@ def print_performance_metrics(
+                     "Num Pending Samples",
+                     None,
+                 )
++        preemption_samples = vllm_logger_metrics.get("num_preemptions")
++        if isinstance(preemption_samples, dict):
++            preemptions = vllm_preemptions_in_window(preemption_samples)
++            performance_metrics["vllm_preemptions"] = float(preemptions)
++            print(f"  • vLLM preemptions this step: {preemptions}")
++            if preemptions > 0:
++                kv_samples = [
++                    max(v)
++                    for v in vllm_logger_metrics.get("kv_cache_usage_perc", {}).values()
++                    if v
++                ]
++                print(
++                    "  ⚠️ "
++                    + vllm_preemption_warning(
++                        preemptions,
++                        "this step",
++                        max(kv_samples) if kv_samples else None,
++                    ),
++                    flush=True,
++                )
+ 
+     # =====================================================
+     # Throughputs
+diff --git a/nemo_rl/models/generation/vllm/vllm_generation.py b/nemo_rl/models/generation/vllm/vllm_generation.py
+index b2639139b..47116e73d 100644
+--- a/nemo_rl/models/generation/vllm/vllm_generation.py
++++ b/nemo_rl/models/generation/vllm/vllm_generation.py
+@@ -1995,6 +1995,7 @@ class VllmGeneration(GenerationInterface):
+             "num_pending_samples": {},  # dp_idx -> list[int]
+             "kv_cache_usage_perc": {},  # dp_idx -> list[float]
+             "generation_tokens": {},  # dp_idx -> list[int]
++            "num_preemptions": {},  # dp_idx -> list[int], cumulative
+         }
+ 
+         for dp_idx, stats in zip(dp_indices, results):
+@@ -2014,6 +2015,9 @@ class VllmGeneration(GenerationInterface):
+             generation_tokens = stats.get("generation_tokens")
+             if generation_tokens:
+                 vllm_logger_metrics["generation_tokens"][dp_idx] = generation_tokens
++            num_preemptions = stats.get("num_preemptions")
++            if num_preemptions:
++                vllm_logger_metrics["num_preemptions"][dp_idx] = num_preemptions
+ 
+         return vllm_logger_metrics
+ 
+diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+index a5fab0664..c109cceff 100644
+--- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
++++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+@@ -643,6 +643,8 @@ class VllmAsyncGenerationWorkerImpl(
+         self.num_pending_samples: list[int] = []
+         self.kv_cache_usage_perc: list[float] = []
+         self.generation_tokens: list[int] = []
++        # Cumulative count of requests vLLM preempted (evicted to free KV cache).
++        self.num_preemptions: list[int] = []
+ 
+         def _logger_loop():
+             # Delay a little to let engine settle
+@@ -664,6 +666,8 @@ class VllmAsyncGenerationWorkerImpl(
+                             elif isinstance(m, Counter):
+                                 if m.name == "vllm:generation_tokens":
+                                     self.generation_tokens.append(int(m.value))
++                                elif m.name == "vllm:num_preemptions":
++                                    self.num_preemptions.append(int(m.value))
+                 except Exception:
+                     print(
+                         "⚠️[vLLM Metric Logger] Exception in vLLM metrics logger",
+@@ -692,6 +696,7 @@ class VllmAsyncGenerationWorkerImpl(
+                 "num_pending_samples": copy.deepcopy(self.num_pending_samples),
+                 "kv_cache_usage_perc": copy.deepcopy(self.kv_cache_usage_perc),
+                 "generation_tokens": copy.deepcopy(self.generation_tokens),
++                "num_preemptions": copy.deepcopy(self.num_preemptions),
+             }
+         return metric
+ 
+@@ -706,6 +711,7 @@ class VllmAsyncGenerationWorkerImpl(
+                 "num_pending_samples": self.num_pending_samples,
+                 "kv_cache_usage_perc": self.kv_cache_usage_perc,
+                 "generation_tokens": self.generation_tokens,
++                "num_preemptions": self.num_preemptions,
+             }
+             latest = {
+                 name: [values[-1]] if values else []
+@@ -717,6 +723,7 @@ class VllmAsyncGenerationWorkerImpl(
+             self.num_pending_samples = list(latest["num_pending_samples"])
+             self.kv_cache_usage_perc = list(latest["kv_cache_usage_perc"])
+             self.generation_tokens = list(latest["generation_tokens"])
++            self.num_preemptions = list(latest["num_preemptions"])
+             return {name: list(values) for name, values in latest.items()}
+ 
+     def clear_vllm_logger_metrics(self) -> None:
+@@ -728,6 +735,7 @@ class VllmAsyncGenerationWorkerImpl(
+             self.num_pending_samples = []
+             self.kv_cache_usage_perc = []
+             self.generation_tokens = []
++            self.num_preemptions = []
+ 
+     def read_vllm_stats(self, names: tuple[str, ...]) -> dict[str, float]:
+         """Return vLLM's current value of each metric, summed over labels.
+diff --git a/tests/unit/algorithms/test_utils.py b/tests/unit/algorithms/test_utils.py
+index 9ad8e493a..a6ff360da 100755
+--- a/tests/unit/algorithms/test_utils.py
++++ b/tests/unit/algorithms/test_utils.py
+@@ -32,6 +32,8 @@ from nemo_rl.algorithms.utils import (
+     maybe_pad_last_batch,
+     print_efficiency_summary,
+     print_performance_metrics,
++    vllm_preemption_warning,
++    vllm_preemptions_in_window,
+ )
+ from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
+ from nemo_rl.data.deepseek_v4_tokenizer import get_deepseek_v4_tokenizer
+@@ -822,6 +824,67 @@ def test_async_ppo_metrics_use_async_flag_without_grpo_config():
+     assert "training_worker_idle_time_ratio" in perf
+ 
+ 
++def test_vllm_preemptions_in_window_counts_each_workers_counter_delta():
++    assert vllm_preemptions_in_window({0: [2, 2, 5], 1: [0, 4], 2: [9]}) == 7
++    # A counter that went back (engine restart) counts from zero.
++    assert vllm_preemptions_in_window({0: [8, 1, 3]}) == 3
++    assert vllm_preemptions_in_window({}) == 0
++
++
++def test_vllm_preemption_warning_names_the_cause_and_the_fixes():
++    line = vllm_preemption_warning(4, "this step", 0.97)
++    assert line.startswith("PERFORMANCE WARNING: vLLM preempted 4 request(s) this step")
++    assert "KV cache 97% full" in line
++    assert "max_num_seqs" in line and "gpu_memory_utilization" in line
++    assert "% full" not in vllm_preemption_warning(1, "this step")
++
++
++@pytest.mark.parametrize("preempted", [[3, 3], [3, 6]], ids=["none", "three"])
++def test_async_metrics_report_vllm_preemptions(capsys, preempted):
++    master_config = _base_master_config(colocated=False)
++    master_config.policy["generation"]["vllm_cfg"] = {
++        "enable_vllm_metrics_logger": True,
++        "async_engine": True,
++        "vllm_metrics_logger_interval": 0.5,
++    }
++    metrics = {
++        "total_num_tokens": 6050.0,
++        "generation_logger_metrics": {
++            "inflight_batch_sizes": {0: [4, 4]},
++            "num_pending_samples": {0: [0, 0]},
++            "kv_cache_usage_perc": {0: [0.5, 0.99]},
++            "generation_tokens": {0: [10, 20]},
++            "num_preemptions": {0: preempted},
++        },
++    }
++    timing_metrics = {
++        "policy_and_reference_logprobs": 2.0,
++        "policy_training": 4.0,
++        "total_step_time": 10.0,
++        "exposed_generation": 2.0,
++        "weight_sync": 1.0,
++    }
++
++    perf = print_performance_metrics(
++        {},
++        metrics,
++        timing_metrics,
++        master_config,
++        num_prompts_per_step=8,
++        num_generations_per_prompt=10,
++        is_async_rl=True,
++    )
++
++    expected = preempted[-1] - preempted[0]
++    assert perf["vllm_preemptions"] == float(expected)
++    out = capsys.readouterr().out
++    if expected:
++        assert "PERFORMANCE WARNING: vLLM preempted 3 request(s) this step" in out
++        assert "KV cache 99% full" in out
++    else:
++        assert "PERFORMANCE WARNING" not in out
++
++
+ # ============================================================================
+ # Tests for calculate_baseline_and_std_per_prompt function
+ # ============================================================================
+diff --git a/tests/unit/models/generation/test_vllm_generation.py b/tests/unit/models/generation/test_vllm_generation.py
+index 9eeb7ba13..7a2fd0311 100644
+--- a/tests/unit/models/generation/test_vllm_generation.py
++++ b/tests/unit/models/generation/test_vllm_generation.py
+@@ -925,6 +925,7 @@ def test_vllm_latest_metric_drain_prunes_worker_histories():
+     worker.num_pending_samples = [3, 4]
+     worker.kv_cache_usage_perc = [0.2, 0.6]
+     worker.generation_tokens = [10, 30]
++    worker.num_preemptions = [1, 3]
+ 
+     latest = worker.drain_latest_vllm_logger_metrics()
+ 
+@@ -933,11 +934,13 @@ def test_vllm_latest_metric_drain_prunes_worker_histories():
+         "num_pending_samples": [4],
+         "kv_cache_usage_perc": [0.6],
+         "generation_tokens": [30],
++        "num_preemptions": [3],
+     }
+     assert worker.inflight_batch_sizes == [2]
+     assert worker.num_pending_samples == [4]
+     assert worker.kv_cache_usage_perc == [0.6]
+     assert worker.generation_tokens == [30]
++    assert worker.num_preemptions == [3]
+     assert latest["generation_tokens"] is not worker.generation_tokens
+ 
+ 
+diff --git a/tests/unit/single_controller/test_checkpointing.py b/tests/unit/single_controller/test_checkpointing.py
+index 5eccb97fc..4e7db2028 100644
+--- a/tests/unit/single_controller/test_checkpointing.py
++++ b/tests/unit/single_controller/test_checkpointing.py
+@@ -2650,6 +2650,57 @@ class TestPeriodicRolloutCheckpoint:
+         assert logged["generation_counter_discontinuity"] == 1.0
+         assert "generation_output_tokens_per_second" not in logged
+ 
++    def test_logs_vllm_preemptions_and_warns(
++        self,
++        tmp_path: Path,
++        capsys: pytest.CaptureFixture[str],
++    ) -> None:
++        actor = self._actor(tmp_path)
++        actor._logger = MagicMock()
++        actor._rollout_manager.telemetry_snapshot = lambda: {
++            "committed_groups": 0,
++            "committed_output_tokens": 0,
++            "recovery_siblings_reused": 0,
++            "recovery_siblings_rerun": 0,
++        }
++        generation_snapshots = iter(
++            [
++                {"num_preemptions": {0: [5], 1: [0]}},
++                {
++                    "num_preemptions": {0: [7], 1: [3]},
++                    "kv_cache_usage_perc": {0: [1.0], 1: [0.9]},
++                },
++                {"num_preemptions": {0: [7], 1: [3]}},
++            ]
++        )
++        actor._gen = SimpleNamespace(
++            drain_latest_logger_metrics=lambda: next(generation_snapshots)
++        )
++
++        async def sample_three_times() -> list[dict[str, float]]:
++            await actor._log_rollout_throughput_metrics(emit=False)
++            await actor._log_rollout_throughput_metrics()
++            second = dict(actor._logger.log_metrics.call_args.args[0])
++            await actor._log_rollout_throughput_metrics()
++            return [second, actor._logger.log_metrics.call_args.args[0]]
++
++        capsys.readouterr()
++        try:
++            with patch(
++                "nemo_rl.algorithms.single_controller.time.monotonic",
++                new=_SteppingClock(start=10.0, step=10.0),
++            ):
++                second, third = asyncio.run(sample_three_times())
++        finally:
++            actor._checkpointer.shutdown()
++
++        assert second["vllm_preemptions"] == 5.0
++        assert second["vllm_preemptions_total"] == 10.0
++        assert third["vllm_preemptions"] == 0.0
++        out = capsys.readouterr().out
++        assert out.count("PERFORMANCE WARNING: vLLM preempted 5 request(s)") == 1
++        assert "KV cache 95% full" in out
++
+     def _saved_snapshot(self, actor, tmp_path: Path) -> Path:
+         try:
+             assert asyncio.run(actor._rollout_snapshots.save_snapshot(force=True))
+-- 
+2.39.3 (Apple Git-146)
+
