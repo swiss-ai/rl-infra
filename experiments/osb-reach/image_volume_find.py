@@ -112,10 +112,26 @@ class Heartbeat:
         return False
 
 
+def read_registry_auth():
+    """The robot account credentials (name:password) for the private registry — the image auth."""
+    cred_file = os.environ.get("RL_REGISTRY_CRED_FILE", os.path.expanduser("~/.rl_registry_cred"))
+    try:
+        line = open(cred_file).read().strip().splitlines()[0]
+        name, _, password = line.partition(":")
+    except OSError:
+        return None, f"no credentials file at {cred_file}"
+    if not name or not password:
+        return None, f"malformed credentials line in {cred_file}"
+    return {"username": name, "password": password}, None
+
+
 def create_sandbox(key):
     """POST /sandboxes with the proven long-running entrypoint; poll until Running."""
+    auth, auth_err = read_registry_auth()
+    if auth_err:
+        log(f"WARNING: {auth_err} (the private-registry pull may fail without the image auth!)")
     body = {
-        "image": {"uri": TASK_IMAGE},
+        "image": {"uri": TASK_IMAGE, **({"auth": auth} if auth else {})},
         "entrypoint": ["tail", "-f", "/dev/null"],
         "resourceLimits": {"cpu": "1", "memory": "1024Mi", "ephemeral-storage": "2Gi"},
         "secureAccess": True,
