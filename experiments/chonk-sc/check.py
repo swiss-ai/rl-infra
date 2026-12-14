@@ -508,9 +508,15 @@ else:
         if EXPECT == "ag":
             expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "AntigravityNemoGym")
             expect("Antigravity CLI version (Gym 0071: flags and requests checked against 1.5.30)", kw.get("version"), "1.5.30")
-            expect("Antigravity CLI install / binary (Gym 0071: the agent-image-volumes mount)",
-                   (kw.get("antigravity_install"), kw.get("antigravity_bin")),
-                   ("mounted", "/opt/rl-tools/antigravity/1.5.30/agy"))
+            if ENV.get("ANTIGRAVITY_INSTALL", "mounted") == "upload":
+                # until the image is mounted: the release archive fetch-antigravity.sh stages, uploaded into each pod
+                expect("Antigravity CLI install / archive dir (Gym 0071: upload, fetch-antigravity.sh)",
+                       (kw.get("antigravity_install"), kw.get("antigravity_archive_dir")),
+                       ("upload", ENV.get("ANTIGRAVITY_DIR") or f"{ENV.get('SCRATCH')}/antigravity"))
+            else:
+                expect("Antigravity CLI install / binary (Gym 0071: the agent-image-volumes mount)",
+                       (kw.get("antigravity_install"), kw.get("antigravity_bin")),
+                       ("mounted", "/opt/rl-tools/antigravity/1.5.30/agy"))
             expect("antigravity_workdir unset (the task's WORKDIR, run-ag.yaml)", kw.get("antigravity_workdir"), None)
             expect("Antigravity CLI timeout (ANTIGRAVITY_TIMEOUT_SEC, default agent cap - 60)", kw.get("antigravity_timeout_sec"),
                    int(ENV.get("ANTIGRAVITY_TIMEOUT_SEC") or av_cap - 60))

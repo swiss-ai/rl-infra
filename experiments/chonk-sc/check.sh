@@ -17,7 +17,8 @@
 # "hv" with AGENT=hermes (RUNS=hv; the agent-image-volumes OCI image Breithorn mounts at /opt/rl-tools/hermes), with
 # "cv" with AGENT=copilot (RUNS=cv; the image at /opt/rl-tools/copilot), with
 # "cx" with AGENT=codex (RUNS=cx; the image at /opt/rl-tools/codex), "oh" with AGENT=openhands (RUNS=oh), "ag" with
-# AGENT=antigravity (RUNS=ag; the image at /opt/rl-tools/antigravity), with
+# AGENT=antigravity (RUNS=ag; the image at /opt/rl-tools/antigravity, or with ANTIGRAVITY_INSTALL=upload the release
+# archive in ANTIGRAVITY_DIR, default $SCRATCH/antigravity, that run-agent-v.sh fetches), with
 # run-agent-v.sh's env (SMOKE, STEPS, PROMPTS, SANDBOXES, CTX, GATEWAY_PROXY, MODEL_CALLS, HARBOR_ROOT, the long-context
 # knobs of common.sh: CTX=65536 checks the 64K profile, ...) and its command-line overrides; credential files are only
 # tested for presence), CHECK_PYTHON (a Python >= 3.12 with omegaconf, hydra-core, pydantic;
@@ -77,7 +78,17 @@ fi
 for run in ${RUNS}; do
     case "${run}" in
         ov|pv|hv|cv|cx|oh|ag) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
-            check_gym_agents "$(agent_v_agent "${run}")"; total=$((total + $?)) ;;
+            check_gym_agents "$(agent_v_agent "${run}")"; total=$((total + $?))
+            if [[ "${run}" == ag && "${ANTIGRAVITY_INSTALL:-mounted}" == upload ]]; then
+                # the release archive run-agent-v.sh fetches (a WARN: the launcher fetches it before setup)
+                aa_="${ANTIGRAVITY_DIR:-${SCRATCH}/antigravity}/${ANTIGRAVITY_VERSION:-1.5.30}/cli_linux_x64_musl.tar.gz"
+                as_="$(sed -n "s/^    \[1.5.30\]=\([0-9a-f]\{64\}\)$/\1/p" "${APERTUS2_DIR}/fetch-antigravity.sh")"
+                if [[ -n "${as_}" ]] && echo "${as_}  ${aa_}" | sha256sum -c --quiet - 2>/dev/null; then
+                    echo "  ok    Antigravity CLI release archive ${aa_} (pinned sha256)"
+                else
+                    echo "  WARN  no Antigravity CLI release archive with the pinned sha256 at ${aa_}: run-agent-v.sh fetches it (fetch-antigravity.sh, needs internet)"
+                fi
+            fi ;;
     esac
 done
 
