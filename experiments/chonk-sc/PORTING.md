@@ -6,9 +6,9 @@ pieces of this branch you need and which settings are specific to Apertus 2 Chon
 only the combination in `TESTING.md`; everything else here is untested.
 
 The Gym side of in-sandbox agents (adapter options, the per-sandbox model tunnel, token capture) is documented in
-Gym's `harbor_agent` README, sections "Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)" and "Failure
-classes". After `setup-gym.sh` it is at `$NEMO_RL_DIR/3rdparty/Gym-workspace/Gym/responses_api_agents/harbor_agent/README.md`;
-it comes from Gym patches 0039, 0043-0045, 0048, 0049, 0051-0054.
+Gym's `harbor_agent` README, sections "Agents inside the sandbox (OpenCode, pi, Hermes, Antigravity CLI,
+mini-swe-agent)" and "Failure classes". After `setup-gym.sh` it is at `$NEMO_RL_DIR/3rdparty/Gym-workspace/Gym/responses_api_agents/harbor_agent/README.md`;
+it comes from Gym patches 0039, 0043-0045, 0048, 0049, 0051-0054, 0071.
 
 ## The stack
 
@@ -40,6 +40,8 @@ Without our launchers, the Gym tree is: `git checkout <GYM_COMMIT>`, then `git a
 | Hermes adapter (the agent-image-volumes mount at `/opt/rl-tools/hermes/<version>/`, capture-safe config, failure classes from `agent/hermes/agent.log`) | 0053 | `harbor_agent_kwargs.hermes_*` |
 | Model server drops a client's own `reasoning` / `reasoning_content` when reasoning is not interleaved (Hermes echoes them) | 0054 | `vllm_model.uses_interleaved_reasoning: false` |
 | Binaries the sandbox platform mounts (chisel, OpenCode, pi; nothing uploaded, `--version` logged) | 0049, 0052 | `model_tunnel.pod_install` / `pod_binary`, `opencode_install: mounted` / `opencode_bin`, `pi_install: mounted` / `pi_bin` |
+| Gemini API on every model server (`generateContent` / `streamGenerateContent` mapped onto `responses()`, observed by capture as `gemini`; a cut or empty reply can end a client's turn) | 0070 | `vllm_model.gemini_end_turn_on_cut_or_empty` |
+| Antigravity CLI adapter (Harbor's `AntigravityCli` on the Gemini routes, the agent-image-volumes mount at `/opt/rl-tools/antigravity/<version>/agy`, local tools only, failure classes from `agent/antigravity.txt`) | 0071 | `harbor_agent_kwargs.antigravity_*` |
 
 Several are open PRs against swiss-ai/nemo-gym; rl-infra drops a patch once its PR is merged.
 
@@ -129,7 +131,7 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
 - **Network:** Breithorn's pods cannot connect to Daint's nodes, hence the tunnel. Where sandboxes can reach the
   model server directly, leave out `tunnel-sc.yaml` and set `harbor_model_base_url` to the address the sandbox
   can reach (untested).
-- **Binaries:** on Breithorn the sandbox platform mounts chisel, OpenCode, pi, hermes, copilot, codex and openhands
+- **Binaries:** on Breithorn the sandbox platform mounts chisel, OpenCode, pi, hermes, copilot, codex, openhands and antigravity
   read-only into every sandbox (image volumes built from `images/agent-bin/` on branch `agent-image-volumes`, at
   `/opt/rl-tools/<name>/<version>/`); `tunnel-sc.yaml` and the agent overlays use them (Gym 0049, `pod_install` /
   `opencode_install`: `mounted`), nothing is uploaded. The chisel client runs on the training node, so `CHISEL_DIR`
@@ -148,6 +150,9 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
    0053/0054, `hermes-sc.yaml`, `run-hv.yaml`) adds an agent from the mounted image volume
    (`hermes_install: mounted`, `hermes_bin` at the mount path); for a new agent,
   check its source for every model call besides the main loop (titles, summaries, retries) and every rewrite of
-  earlier messages, since each one masks the rollout under capture.
+  earlier messages, since each one masks the rollout under capture. `AGENT=antigravity` (run AG, Gym 0070/0071)
+  adds an agent that speaks neither OpenAI dialect: the model server's Gemini routes; a closed-source agent's extra
+  calls and retries can be found by pointing it at a logging fake of its API (how the switches of
+  `antigravity-sc.yaml` were found).
 - **In the Harbor process** (like Terminus-2): the adapter returns token IDs and logprobs itself (Harbor's
   `rollout_details`), no tunnel or capture needed, and the Gym entrypoint works (run V).

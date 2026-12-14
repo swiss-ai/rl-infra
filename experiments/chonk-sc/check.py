@@ -297,9 +297,9 @@ def expect(name, got, want):
 
 
 print("  --- plan")
-# runs OV / PV / HV / CV / CX (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
-# (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
-AV = EXPECT in ("ov", "pv", "hv", "cv", "cx", "oh")
+# runs OV / PV / HV / CV / CX / OH / AG (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh
+# exports (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
+AV = EXPECT in ("ov", "pv", "hv", "cv", "cx", "oh", "ag")
 ENV = os.environ
 if AV:
     av_ctx, av_steps, av_prompts = int(ENV["CTX"]), int(ENV["STEPS"]), int(ENV["PROMPTS"])
@@ -505,6 +505,25 @@ else:
                 f"OpenHands timeout {kw.get('openhands_timeout_sec')} < agent cap {av_cap}")
             expect("no OpenCode / pi / hermes / copilot / codex kwargs",
                    sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_", "copilot_", "codex_"))), [])
+        if EXPECT == "ag":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "AntigravityNemoGym")
+            expect("Antigravity CLI version (Gym 0071: flags and requests checked against 1.5.30)", kw.get("version"), "1.5.30")
+            expect("Antigravity CLI install / binary (Gym 0071: the agent-image-volumes mount)",
+                   (kw.get("antigravity_install"), kw.get("antigravity_bin")),
+                   ("mounted", "/opt/rl-tools/antigravity/1.5.30/agy"))
+            expect("antigravity_workdir unset (the task's WORKDIR, run-ag.yaml)", kw.get("antigravity_workdir"), None)
+            expect("Antigravity CLI timeout (ANTIGRAVITY_TIMEOUT_SEC, default agent cap - 60)", kw.get("antigravity_timeout_sec"),
+                   int(ENV.get("ANTIGRAVITY_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("antigravity_timeout_sec") < av_cap else fail)(
+                f"Antigravity CLI timeout {kw.get('antigravity_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi / hermes / copilot / codex / openhands kwargs",
+                   sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_", "copilot_", "codex_", "openhands_"))), [])
+            # Gym 0070: the CLI re-samples a MAX_TOKENS reply and answers an empty one with "try again" without bound;
+            # a context-length 400 makes it exit instead of the empty placeholder
+            expect("vllm_model gemini_end_turn_on_cut_or_empty (Gym 0070, a cut or empty reply ends the episode)",
+                   vm.get("gemini_end_turn_on_cut_or_empty"), True)
+            expect("vllm_model propagate_context_overflow_errors (a context-length 400 ends the CLI's run)",
+                   vm.get("propagate_context_overflow_errors"), True)
         expect("sampling_overrides = train profile",
                dict(vm.get("sampling_overrides") or {}),
                {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})

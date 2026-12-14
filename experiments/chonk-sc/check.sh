@@ -16,7 +16,8 @@
 # "ov" = run-agent-v.sh AGENT=opencode on the verified tasks, on its own (RUNS=ov), "pv" the same with AGENT=pi (RUNS=pv),
 # "hv" with AGENT=hermes (RUNS=hv; the agent-image-volumes OCI image Breithorn mounts at /opt/rl-tools/hermes), with
 # "cv" with AGENT=copilot (RUNS=cv; the image at /opt/rl-tools/copilot), with
-# "cx" with AGENT=codex (RUNS=cx; the image at /opt/rl-tools/codex), with
+# "cx" with AGENT=codex (RUNS=cx; the image at /opt/rl-tools/codex), "oh" with AGENT=openhands (RUNS=oh), "ag" with
+# AGENT=antigravity (RUNS=ag; the image at /opt/rl-tools/antigravity), with
 # run-agent-v.sh's env (SMOKE, STEPS, PROMPTS, SANDBOXES, CTX, GATEWAY_PROXY, MODEL_CALLS, HARBOR_ROOT, the long-context
 # knobs of common.sh: CTX=65536 checks the 64K profile, ...) and its command-line overrides; credential files are only
 # tested for presence), CHECK_PYTHON (a Python >= 3.12 with omegaconf, hydra-core, pydantic;
@@ -39,9 +40,10 @@ mkdir -p "${WORK}"
 export SCRATCH RL_INFRA_DIR="${ROOT}"
 # run W reads the SWE-Lego tasks (run-s.sh TASKS=swe-lego); check it on its own (RUNS=w)
 if [[ " ${RUNS} " == *" w "* ]]; then export HARBOR_ROOT="${HARBOR_ROOT:-${SCRATCH}/osb/swe_lego_v05}"; fi
-# runs OV / PV / HV / CV / CX read the verified tasks (run-agent-v.sh); check one on its own (RUNS=ov, pv, hv, cv, cx)
+# runs OV / PV / HV / CV / CX / OH / AG read the verified tasks (run-agent-v.sh); check one on its own (RUNS=ov, pv, hv,
+# cv, cx, oh, ag)
 AV_RUNS=0
-if [[ " ${RUNS} " == *" ov "* || " ${RUNS} " == *" pv "* || " ${RUNS} " == *" hv "* || " ${RUNS} " == *" cv "* || " ${RUNS} " == *" cx "* || " ${RUNS} " == *" oh "* ]]; then
+if [[ " ${RUNS} " == *" ov "* || " ${RUNS} " == *" pv "* || " ${RUNS} " == *" hv "* || " ${RUNS} " == *" cv "* || " ${RUNS} " == *" cx "* || " ${RUNS} " == *" oh "* || " ${RUNS} " == *" ag "* ]]; then
     AV_RUNS=1
     agent_v_defaults || exit 1    # HARBOR_ROOT ($SCRATCH/osb/harbor_verified), CTX, STEPS, PROMPTS, ... (exported)
     long_ctx_summary
@@ -74,7 +76,7 @@ if [[ " ${RUNS} " == *" b "* || " ${RUNS} " == *" s "* || " ${RUNS} " == *" o "*
 fi
 for run in ${RUNS}; do
     case "${run}" in
-        ov|pv|hv|cv|cx|oh) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
+        ov|pv|hv|cv|cx|oh|ag) echo "== (c) Gym checkout for run ${run^^} (the agent in the pod, tunnel)"
             check_gym_agents "$(agent_v_agent "${run}")"; total=$((total + $?)) ;;
     esac
 done
@@ -113,7 +115,7 @@ else
         # OV: the recipe's own node count (20 at 24k) and run-agent-v.sh's overrides before the user's
         RUN_ARGS=()
         nodes="${NODES}"
-        if [[ "${run}" == ov || "${run}" == pv || "${run}" == hv || "${run}" == cv || "${run}" == cx || "${run}" == oh ]]; then
+        if [[ "${run}" == ov || "${run}" == pv || "${run}" == hv || "${run}" == cv || "${run}" == cx || "${run}" == oh || "${run}" == ag ]]; then
             nodes="$(awk '/^cluster:/{c=1; next} c && /^[^ ]/{c=0} c && $1 == "num_nodes:" {print $2}' "${AGENT_V_RECIPE}")"
             agent_v_args "${AGENT_V_TRAIN}" "${RL_REGISTRY_CRED_FILE}" "${AGENT_V_JOBS}" || { total=$((total + 1)); continue; }
             RUN_ARGS=("${AGENT_V_ARGS[@]}")
@@ -129,7 +131,7 @@ else
         if command -v yq >/dev/null; then
             echo "   preflight.sh (as launch.sh runs it before sbatch):"
             # as launch.sh: the driver's cluster.* overrides first, the run launcher's JOB_TIME default
-            case "${run}" in a) jt=01:30:00 ;; b) jt=02:30:00 ;; w) jt=04:00:00 ;; ov|pv|hv|cv|cx) jt=08:00:00 ;; *) jt=03:00:00 ;; esac
+            case "${run}" in a) jt=01:30:00 ;; b) jt=02:30:00 ;; w) jt=04:00:00 ;; ov|pv|hv|cv|cx|ag) jt=08:00:00 ;; *) jt=03:00:00 ;; esac
             NEMO_RL_DIR="${NEMO_RL_DIR}" JOB_TIME="${JOB_TIME:-${jt}}" \
                 bash "${ROOT}/backends/nemo-rl/preflight.sh" "${cfg}" "${nodes}" \
                 cluster.num_nodes="${nodes}" cluster.gpus_per_node=4 ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} "$@" | sed 's/^/   | /'
@@ -235,7 +237,7 @@ PY
             echo "  FAIL  ${v}: ${missing%% *} file(s) of its packages missing (first: ${missing#* }): delete the venv, the run rebuilds it"
         fi
         # the Harbor modules our adapters import (job 5460614: no installed/pi.py although RECORD and version looked fine)
-        need="opencode"; [[ " ${RUNS} " == *" pv "* ]] && need+=" pi"; [[ " ${RUNS} " == *" hv "* ]] && need+=" hermes"; [[ " ${RUNS} " == *" cv "* ]] && need+=" copilot_cli"; [[ " ${RUNS} " == *" cx "* ]] && need+=" codex"
+        need="opencode"; [[ " ${RUNS} " == *" pv "* ]] && need+=" pi"; [[ " ${RUNS} " == *" hv "* ]] && need+=" hermes"; [[ " ${RUNS} " == *" cv "* ]] && need+=" copilot_cli"; [[ " ${RUNS} " == *" cx "* ]] && need+=" codex"; [[ " ${RUNS} " == *" ag "* ]] && need+=" antigravity_cli"
         for m in ${need}; do
             if compgen -G "${v}/lib/python3*/site-packages/harbor/agents/installed/${m}.py" > /dev/null; then
                 echo "  ok    ${v}: harbor/agents/installed/${m}.py"

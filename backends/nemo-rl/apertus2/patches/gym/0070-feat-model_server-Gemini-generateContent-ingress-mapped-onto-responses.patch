@@ -1,0 +1,1493 @@
+diff --git a/nemo_gym/base_responses_api_model.py b/nemo_gym/base_responses_api_model.py
+index cd293e89..84a49c69 100644
+--- a/nemo_gym/base_responses_api_model.py
++++ b/nemo_gym/base_responses_api_model.py
+@@ -14,12 +14,13 @@
+ # limitations under the License.
+ """Model server base classes and per-rollout model-call capture.
+ 
+-Every Gym model server derives from ``SimpleResponsesAPIModel``, which wires the three model
+-dialects (/v1/responses, /v1/chat/completions, /v1/messages) and installs the model-call capture
+-middleware.
++Every Gym model server derives from ``SimpleResponsesAPIModel``, which wires the four model
++dialects (/v1/responses, /v1/chat/completions, /v1/messages, and the Gemini API's
++/v1beta/models/{model}:generateContent and :streamGenerateContent) and installs the model-call
++capture middleware.
+ 
+ Capture is opt-in, off by default. A pure-ASGI middleware records correlated /v1/responses,
+-/v1/chat/completions, and /v1/messages exchanges -- including failed calls -- into a
++/v1/chat/completions, /v1/messages and Gemini exchanges -- including failed calls -- into a
+ per-rollout CaptureStore, forwarding bytes downstream unchanged so it composes with
+ streaming (SSE) responses. Best-effort; never alters the response. Correlation is
+ carried by a /ng-rollout/<rollout_id>/v1/... base_url prefix, which is stripped before
+@@ -49,6 +50,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
+ from nemo_gym.anthropic_converter import AnthropicConverter
+ from nemo_gym.chat_streaming import sanitize_streaming_chat_body, synthesize_chat_completion_sse
+ from nemo_gym.config_types import ROLLOUT_PATH_PREFIX, TOKEN_CAPTURE_PATH_SEGMENT, ModelServerRef
++from nemo_gym.gemini_converter import GeminiConverter
+ from nemo_gym.openai_utils import (
+     NeMoGymChatCompletion,
+     NeMoGymChatCompletionCreateParamsNonStreaming,
+@@ -99,6 +101,10 @@ logger = logging.getLogger(__name__)
+ 
+ # Stateless; shared by every model server's default /v1/messages handler.
+ _ANTHROPIC_CONVERTER = AnthropicConverter()
++# Stateless; shared by every model server's default Gemini generateContent handlers.
++_GEMINI_CONVERTER = GeminiConverter()
++# The Gemini API versions whose generateContent routes every model server serves.
++_GEMINI_API_VERSIONS = ("v1beta", "v1")
+ 
+ 
+ def _request_messages(body: Any) -> list[dict]:
+@@ -178,7 +184,12 @@ def _orjson_dispatch_response(content: Any) -> Any:
+ 
+ 
+ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
+-    pass
++    # Gemini routes: end the client's turn on a reply cut by the output limit (finish reason STOP,
++    # not MAX_TOKENS) and on a reply with neither text nor a function call (one space of text).
++    # The Antigravity CLI otherwise samples a cut reply again (up to four times) and answers an
++    # empty one with a "try again" turn without bound; under token capture each such call is one
++    # more root or fork. See nemo_gym.gemini_converter.
++    gemini_end_turn_on_cut_or_empty: bool = False
+ 
+ 
+ class BaseResponsesAPIModel(BaseServer):
+@@ -230,6 +241,26 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
+             traced_endpoint(GymSpanGroup.MODEL_CALL, "gym.model.messages", self.messages, model_attributes)
+         )
+ 
++        # The Gemini API (generateContent, mapped onto responses() like /v1/messages), for blackbox
++        # harnesses that only speak it, e.g. the Antigravity CLI with GOOGLE_GEMINI_BASE_URL.
++        for version in _GEMINI_API_VERSIONS:
++            app.post(f"/{version}/models/{{model}}:generateContent")(
++                traced_endpoint(
++                    GymSpanGroup.MODEL_CALL,
++                    "gym.model.gemini_generate_content",
++                    self.gemini_generate_content,
++                    model_attributes,
++                )
++            )
++            app.post(f"/{version}/models/{{model}}:streamGenerateContent")(
++                traced_endpoint(
++                    GymSpanGroup.MODEL_CALL,
++                    "gym.model.gemini_stream_generate_content",
++                    self.gemini_stream_generate_content,
++                    model_attributes,
++                )
++            )
++
+         return app
+ 
+     @abstractmethod
+@@ -369,6 +400,43 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
+         await self._finalize_served_response(anthropic_response)
+         return dispatched
+ 
++    async def gemini_generate_content(self, request: Request, model: str, body: dict = Body()):
++        """Default Gemini ``generateContent`` <-> Responses mapping shared by every Gym model server."""
++        return await self._gemini(request, model, body, stream=False)
++
++    async def gemini_stream_generate_content(self, request: Request, model: str, body: dict = Body()):
++        """Default Gemini ``streamGenerateContent`` (``alt=sse``) shared by every Gym model server.
++
++        The complete response is re-emitted as Gemini SSE (buffer-then-replay, one chunk).
++        """
++        return await self._gemini(request, model, body, stream=True)
++
++    async def _gemini(self, request: Request, model: str, body: dict, *, stream: bool):
++        """Translate a Gemini request to the Responses API, delegate to ``responses()``, map back.
++
++        A request the converter cannot map is a Gemini-shaped 400 (INVALID_ARGUMENT). A failure of
++        ``responses()`` is not caught: it reaches the client as an HTTP error before any stream
++        starts (e.g. vLLM's context-length 400 with ``propagate_context_overflow_errors``), which a
++        Gemini client reports instead of retrying.
++        """
++        try:
++            params = _GEMINI_CONVERTER.gemini_request_to_responses(body, model=model)
++        except (ValueError, NotImplementedError, ValidationError) as exc:
++            return _gemini_error_response(400, "INVALID_ARGUMENT", str(exc))
++        response = await self._invoke_responses(request, params)
++        gemini_response = _GEMINI_CONVERTER.responses_to_gemini_response(
++            response,
++            model=model,
++            end_turn_on_cut_or_empty=self.config.gemini_end_turn_on_cut_or_empty,
++        )
++        if stream:
++            return await self._stream_served_response(
++                gemini_response, _GEMINI_CONVERTER.gemini_response_to_sse(gemini_response)
++            )
++        dispatched = _orjson_dispatch_response(gemini_response)
++        await self._finalize_served_response(gemini_response)
++        return dispatched
++
+     async def _invoke_responses(
+         self, request: Request, params: NeMoGymResponseCreateParamsNonStreaming
+     ) -> NeMoGymResponse:
+@@ -397,6 +465,15 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
+         return response
+ 
+ 
++def _gemini_error_response(code: int, status: str, message: str) -> Response:
++    """An error in the Gemini API's shape (``{"error": {"code", "message", "status"}}``)."""
++    return Response(
++        content=orjson.dumps({"error": {"code": code, "message": message, "status": status}}),
++        status_code=code,
++        media_type="application/json",
++    )
++
++
+ def _validate_responses_params(body: dict) -> NeMoGymResponseCreateParamsNonStreaming:
+     """Validate a /v1/responses body dict, surfacing failures as FastAPI's standard 422."""
+     try:
+@@ -685,6 +762,23 @@ def _tool_calls_and_reasoning(response: dict[str, Any]) -> tuple[list[dict[str,
+                 reasoning.append(reasoning_text)
+         return tool_calls, ("\n".join(reasoning) or None)
+ 
++    candidates = response.get("candidates")
++    if isinstance(candidates, list):  # Gemini generateContent
++        for candidate in candidates:
++            content = candidate.get("content") if isinstance(candidate, dict) else None
++            parts = content.get("parts") if isinstance(content, dict) else None
++            for part in parts if isinstance(parts, list) else []:
++                if not isinstance(part, dict):
++                    continue
++                call = part.get("functionCall")
++                if isinstance(call, dict):
++                    tool_calls.append(
++                        {"call_id": call.get("id"), "name": call.get("name"), "arguments": call.get("args") or {}}
++                    )
++                elif part.get("thought") is True and isinstance(part.get("text"), str) and part["text"]:
++                    reasoning.append(part["text"])
++        return tool_calls, ("\n".join(reasoning) or None)
++
+     content = response.get("content")
+     if isinstance(content, list):  # Anthropic Messages
+         for block in content:
+@@ -758,17 +852,42 @@ class ModelCallRecord(BaseModel):
+     latency_ttft_ms: Optional[float] = None
+ 
+ 
++def _gemini_usage(usage_metadata: Any) -> Optional[dict[str, Any]]:
++    """Gemini ``usageMetadata`` in the Responses usage shape (thoughts count as output)."""
++    if not isinstance(usage_metadata, Mapping):
++        return None
++    prompt = _token_count(usage_metadata.get("promptTokenCount"))
++    candidates = _token_count(usage_metadata.get("candidatesTokenCount")) or 0
++    thoughts = _token_count(usage_metadata.get("thoughtsTokenCount"))
++    usage: dict[str, Any] = {"input_tokens": prompt, "output_tokens": candidates + (thoughts or 0)}
++    if _token_count(usage_metadata.get("totalTokenCount")) is not None:
++        usage["total_tokens"] = usage_metadata["totalTokenCount"]
++    if thoughts is not None:
++        usage["output_tokens_details"] = {"reasoning_tokens": thoughts}
++    cached = _token_count(usage_metadata.get("cachedContentTokenCount"))
++    if cached is not None:
++        usage["input_tokens_details"] = {"cached_tokens": cached}
++    return usage
++
++
+ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> ModelCallRecord:
+     """Map one captured exchange and its transport metadata into an observability record."""
+     raw_response = exchange.get("response")
+     response = raw_response if isinstance(raw_response, dict) else {}
+-    tokens = extract_token_stats(response.get("usage"))
+-    cache_hit, cached_tokens = _cache_signal(response.get("usage"))
++    usage = response.get("usage")
++    if usage is None and "candidates" in response:
++        usage = _gemini_usage(response.get("usageMetadata"))
++    tokens = extract_token_stats(usage)
++    cache_hit, cached_tokens = _cache_signal(usage)
+     tool_calls, reasoning_content = _tool_calls_and_reasoning(response)
+     raw_request = exchange.get("request")
+     request = raw_request if isinstance(raw_request, dict) else {}
+     choices = response.get("choices")
+     first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
++    candidates = response.get("candidates")
++    first_candidate = (
++        candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {}
++    )
+     incomplete_details = response.get("incomplete_details")
+     if not isinstance(incomplete_details, dict):
+         incomplete_details = {}
+@@ -778,16 +897,18 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
+             for value in (
+                 response.get("stop_reason"),
+                 first_choice.get("finish_reason"),
++                first_candidate.get("finishReason"),
+                 incomplete_details.get("reason"),
+             )
+             if isinstance(value, str)
+         ),
+         None,
+     )
+-    model = response.get("model") or request.get("model")
++    model = response.get("model") or response.get("modelVersion") or request.get("model")
++    response_id = response.get("id") if "candidates" not in response else response.get("responseId")
+     return ModelCallRecord(
+         model_call_id=exchange.get("model_call_id"),
+-        response_id=response.get("id") if isinstance(response.get("id"), str) else None,
++        response_id=response_id if isinstance(response_id, str) else None,
+         client_session_id=(
+             exchange.get("client_session_id") if isinstance(exchange.get("client_session_id"), str) else None
+         ),
+@@ -865,6 +986,18 @@ _OBSERVED_PATHS = {
+     "/v1/chat/completions": "chat",
+     "/v1/messages": "messages",
+ }
++# The Gemini routes carry the model in the path: /v1beta/models/<model>:streamGenerateContent.
++_GEMINI_PATH_RE = re.compile(
++    r"^/(?:" + "|".join(re.escape(v) for v in _GEMINI_API_VERSIONS) + r")/models/[^/]+:(?:generateContent|streamGenerateContent)$"
++)
++
++
++def _dialect_for_path(path: str) -> Optional[str]:
++    """The dialect an observed model route speaks, or None for a path capture does not observe."""
++    dialect = _OBSERVED_PATHS.get(path)
++    if dialect is None and _GEMINI_PATH_RE.match(path):
++        return "gemini"
++    return dialect
+ 
+ # A client may declare its persisted session ID for exact correlation with an AgentInvocation.
+ # It is correlation evidence, not authentication; absence is fail-safe.
+@@ -879,6 +1012,8 @@ _TERMINAL_SSE_LINES: dict[str, dict[bytes, str]] = {
+     },
+     "chat": {b"data: [DONE]": "complete", b"event: error": "error"},
+     "messages": {b"event: message_stop": "complete", b"event: error": "error"},
++    # Gemini SSE has no terminal line: the chunk with a finishReason ends the stream (below).
++    "gemini": {b"event: error": "error"},
+ }
+ 
+ 
+@@ -915,6 +1050,23 @@ def _consume_terminal_sse_event(buffer: bytearray, dialect: str) -> Optional[str
+                     continue
+                 if isinstance(payload, dict) and payload.get("error") is not None:
+                     return "error"
++        if dialect == "gemini":
++            for line in lines:
++                if not line.startswith(b"data:"):
++                    continue
++                try:
++                    payload = json.loads(line[5:].lstrip())
++                except Exception:
++                    continue
++                if not isinstance(payload, dict):
++                    continue
++                if payload.get("error") is not None:
++                    return "error"
++                candidates = payload.get("candidates")
++                if isinstance(candidates, list) and any(
++                    isinstance(c, dict) and c.get("finishReason") for c in candidates
++                ):
++                    return "complete"
+     return None
+ 
+ 
+@@ -1142,6 +1294,32 @@ def _reconstruct_responses_sse(events: list[dict[str, Any]]) -> Optional[dict[st
+     return None
+ 
+ 
++def _reconstruct_gemini_sse(events: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
++    """Rebuild one GenerateContentResponse from its streamed chunks: parts concatenated, the last
++    finishReason, usageMetadata and ids kept."""
++    parts: list[Any] = []
++    result: dict[str, Any] = {}
++    finish_reason: Optional[str] = None
++    saw_candidate = False
++    for chunk in events:
++        for key in ("responseId", "modelVersion", "usageMetadata"):
++            if chunk.get(key) is not None:
++                result[key] = chunk[key]
++        for candidate in chunk.get("candidates") or []:
++            if not isinstance(candidate, dict):
++                continue
++            saw_candidate = True
++            content = candidate.get("content") if isinstance(candidate.get("content"), dict) else {}
++            parts.extend(content.get("parts") or [])
++            finish_reason = candidate.get("finishReason") or finish_reason
++    if not saw_candidate:
++        return None
++    candidate = {"content": {"role": "model", "parts": parts}, "index": 0}
++    if finish_reason:
++        candidate["finishReason"] = finish_reason
++    return {**result, "candidates": [candidate]}
++
++
+ def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[str, Any]]:
+     """Best-effort: reassemble a final response object from a streamed (SSE) body, by dialect."""
+     events = _parse_sse_events(raw)
+@@ -1151,6 +1329,8 @@ def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[st
+         return _reconstruct_anthropic_sse(events)
+     if dialect == "responses":
+         return _reconstruct_responses_sse(events)
++    if dialect == "gemini":
++        return _reconstruct_gemini_sse(events)
+     return _reconstruct_chat_sse(events)
+ 
+ 
+@@ -1319,7 +1499,7 @@ class _CaptureMiddleware:
+         rollout_from_path: Optional[str],
+         token_capture_requested: bool,
+     ) -> None:
+-        dialect = _OBSERVED_PATHS.get(path)
++        dialect = _dialect_for_path(path)
+ 
+         # Forward when no active store needs this correlated endpoint.
+         # The prefix is already stripped.
+diff --git a/nemo_gym/gemini_converter.py b/nemo_gym/gemini_converter.py
+new file mode 100644
+index 00000000..fb28fbde
+--- /dev/null
++++ b/nemo_gym/gemini_converter.py
+@@ -0,0 +1,478 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Ingress converter from the Gemini API (``generateContent``) to NeMo Gym Responses and back.
++
++A harness that only speaks the Gemini Developer API (the Antigravity CLI with ``modelProvider:
++"gemini"`` and ``GOOGLE_GEMINI_BASE_URL``) talks to a Gym model server through
++``POST /v1beta/models/{model}:generateContent`` and ``:streamGenerateContent``. The model server
++translates the request into Responses create params with ``gemini_request_to_responses``,
++delegates to its own ``responses()`` (so token capture and every backend work as for
++``/v1/messages``), and renders the result with ``responses_to_gemini_response``; a streaming
++request gets that complete response re-emitted as Gemini SSE (``gemini_response_to_sse``,
++buffer-then-replay, like the other dialects).
++
++Mapping, request direction (contents in order, per part):
++
++* ``systemInstruction`` text parts -> ``instructions``.
++* text parts -> a user or assistant message (role ``model`` is the assistant); consecutive text
++  parts of one content form one message.
++* ``thought: true`` text parts -> a reasoning item (the model server decides whether a client's
++  echoed reasoning reaches the prompt: ``uses_interleaved_reasoning``).
++* ``functionCall`` -> a ``function_call`` item; ``functionResponse`` -> a
++  ``function_call_output`` item, whatever the content's role (the Antigravity CLI sends tool
++  results with role ``model``). A call or result without an ``id`` is paired by name, in order.
++* ``inlineData`` images in user content -> ``input_image`` (a data URL).
++* ``tools[].functionDeclarations`` -> function tools (``parametersJsonSchema`` or the OpenAPI-style
++  ``parameters``, whose upper-case type names are lower-cased); other tool kinds (Google Search,
++  code execution) are not available here and are left out.
++* ``toolConfig.functionCallingConfig`` -> ``tool_choice``; ``generationConfig`` maxOutputTokens,
++  temperature and topP -> the same Responses fields. Everything else (thinkingConfig, topK,
++  stopSequences, response schemas, safety settings) has no Responses equivalent and is ignored:
++  sampling belongs to the model server's ``sampling_overrides``.
++
++Response direction: reasoning -> a ``thought: true`` text part, message text -> text parts,
++``function_call`` -> ``functionCall`` with the served ``call_id`` as its ``id`` (the CLI keeps a
++server's id and echoes it back, so token capture can follow tool-call ids), the envelope id as
++``responseId``. Arguments that are not a JSON object cannot be a Gemini ``args`` object; they are
++wrapped as ``{UNPARSEABLE_ARGUMENTS_KEY: "<raw>"}`` and unwrapped again on the way in, so the echo
++of a malformed call carries the served arguments byte for byte (the harness reports the unknown
++parameter to the model as a tool error).
++
++``end_turn_on_cut_or_empty`` (the model server's ``gemini_end_turn_on_cut_or_empty``) shapes the
++replies a Gemini client would not accept as the end of its turn: a reply cut by the output limit
++reports ``STOP`` instead of ``MAX_TOKENS``, and a reply with neither text nor a function call (only
++reasoning, or nothing) carries one space of text. The Antigravity CLI otherwise discards a
++``MAX_TOKENS`` reply and samples it again (up to four times), and answers an empty reply with a
++"model output must contain either output text or tool calls" user turn, without bound, leaving the
++empty reply out of its history; under token capture each of those calls is one more root or fork.
++With the option such a reply ends the episode, as an OpenCode or pi reply without tool calls does.
++"""
++
++import json
++from collections import defaultdict, deque
++from typing import Any, Deque, Dict, Iterator, List, Optional
++from uuid import uuid4
++
++from nemo_gym.openai_utils import (
++    NeMoGymEasyInputMessage,
++    NeMoGymFunctionCallOutput,
++    NeMoGymResponse,
++    NeMoGymResponseCreateParamsNonStreaming,
++    NeMoGymResponseFunctionToolCall,
++    NeMoGymResponseReasoningItem,
++    NeMoGymSummary,
++)
++
++
++# A served call whose arguments are not a JSON object reaches the client as {KEY: raw arguments}.
++UNPARSEABLE_ARGUMENTS_KEY = "_nemo_gym_unparseable_arguments"
++
++# The text of a reply that has neither text nor a function call (end_turn_on_cut_or_empty).
++EMPTY_REPLY_TEXT = " "
++
++# Gemini finish reasons this converter emits.
++FINISH_STOP = "STOP"
++FINISH_MAX_TOKENS = "MAX_TOKENS"
++FINISH_SAFETY = "SAFETY"
++
++_OPENAPI_TYPE_NAMES = {"STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT", "NULL"}
++
++
++class GeminiConverter:
++    ############################################################################
++    # Ingress: Gemini generateContent request  ->  NeMo Gym Responses
++    ############################################################################
++    def gemini_request_to_responses(
++        self, gemini_body: Dict[str, Any], model: Optional[str] = None
++    ) -> NeMoGymResponseCreateParamsNonStreaming:
++        """Parse a ``generateContent`` / ``streamGenerateContent`` body into Responses create params.
++
++        ``model`` is the model named in the request path (``models/{model}:generateContent``).
++        Fields are read defensively (camelCase as the REST API documents it, snake_case as some
++        SDKs send it), so unknown or future fields do not fail the request.
++        """
++        if not isinstance(gemini_body, dict):
++            raise ValueError("a Gemini generateContent request body must be a JSON object")
++        params: Dict[str, Any] = {"input": self._contents_to_input_items(_get(gemini_body, "contents") or [])}
++
++        instructions = self._system_instruction_to_text(_get(gemini_body, "systemInstruction"))
++        if instructions:
++            params["instructions"] = instructions
++        if model:
++            params["model"] = model
++
++        generation_config = _get(gemini_body, "generationConfig") or {}
++        if not isinstance(generation_config, dict):
++            generation_config = {}
++        max_output_tokens = _get(generation_config, "maxOutputTokens")
++        if isinstance(max_output_tokens, int) and not isinstance(max_output_tokens, bool) and max_output_tokens > 0:
++            params["max_output_tokens"] = max_output_tokens
++        for gemini_key, responses_key in (("temperature", "temperature"), ("topP", "top_p")):
++            value = _get(generation_config, gemini_key)
++            if isinstance(value, (int, float)) and not isinstance(value, bool):
++                params[responses_key] = value
++
++        tools = self._tools_to_responses(_get(gemini_body, "tools"))
++        if tools:
++            params["tools"] = tools
++            tool_choice = self._tool_config_to_tool_choice(_get(gemini_body, "toolConfig"))
++            if tool_choice is not None:
++                params["tool_choice"] = tool_choice
++
++        return NeMoGymResponseCreateParamsNonStreaming(**params)
++
++    def _system_instruction_to_text(self, system_instruction: Any) -> str:
++        if system_instruction is None:
++            return ""
++        if isinstance(system_instruction, str):
++            return system_instruction
++        if not isinstance(system_instruction, dict):
++            raise ValueError("systemInstruction must be a Content object")
++        texts = [
++            part["text"]
++            for part in system_instruction.get("parts") or []
++            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]
++        ]
++        return "\n".join(texts)
++
++    def _contents_to_input_items(self, contents: List[Any]) -> List[Any]:
++        if not isinstance(contents, list):
++            raise ValueError("contents must be a list of Content objects")
++        items: List[Any] = []
++        # Calls without an id, by name, waiting for their result (Gemini pairs them by name and order).
++        pending_ids: Dict[str, Deque[str]] = defaultdict(deque)
++        for content in contents:
++            if not isinstance(content, dict):
++                raise ValueError("every entry of contents must be a Content object")
++            role = "assistant" if content.get("role") == "model" else "user"
++            self._append_parts_as_items(role, content.get("parts") or [], items, pending_ids)
++        return items
++
++    def _append_parts_as_items(
++        self, role: str, parts: List[Any], items: List[Any], pending_ids: Dict[str, Deque[str]]
++    ) -> None:
++        """Translate one Content's parts into ordered Responses items.
++
++        Text and image parts group into one message item; thoughts, function calls and function
++        responses each become their own item, in order.
++        """
++        pending: List[Dict[str, Any]] = []
++
++        def flush_message() -> None:
++            if not pending:
++                return
++            if len(pending) == 1 and pending[0]["type"] == "input_text":
++                items.append(NeMoGymEasyInputMessage(role=role, content=pending[0]["text"], type="message"))
++            else:
++                items.append(NeMoGymEasyInputMessage(role=role, content=list(pending), type="message"))
++            pending.clear()
++
++        for part in parts:
++            if not isinstance(part, dict):
++                raise ValueError("every part must be a Part object")
++            function_call = _get(part, "functionCall")
++            function_response = _get(part, "functionResponse")
++            inline_data = _get(part, "inlineData")
++            if function_call is not None:
++                flush_message()
++                items.append(self._function_call_to_item(function_call, pending_ids))
++            elif function_response is not None:
++                flush_message()
++                items.append(self._function_response_to_item(function_response, pending_ids))
++            elif isinstance(part.get("text"), str):
++                if part.get("thought") is True:
++                    flush_message()
++                    items.append(
++                        NeMoGymResponseReasoningItem(
++                            id=f"rs_{uuid4().hex}",
++                            summary=[NeMoGymSummary(text=part["text"], type="summary_text")],
++                            type="reasoning",
++                        )
++                    )
++                else:
++                    pending.append({"type": "input_text", "text": part["text"]})
++            elif inline_data is not None:
++                pending.append(self._inline_data_to_input_part(inline_data, role))
++            elif set(part) <= {"thoughtSignature", "thought_signature", "thought", "partMetadata", "videoMetadata"}:
++                continue  # a bare signature or metadata carries no prompt content
++            else:
++                raise NotImplementedError(f"Unsupported Gemini part for ingress: {sorted(part)}")
++        flush_message()
++
++    def _function_call_to_item(
++        self, function_call: Any, pending_ids: Dict[str, Deque[str]]
++    ) -> NeMoGymResponseFunctionToolCall:
++        if not isinstance(function_call, dict) or not isinstance(function_call.get("name"), str):
++            raise ValueError("functionCall needs a name")
++        name = function_call["name"]
++        call_id = function_call.get("id")
++        if not isinstance(call_id, str) or not call_id:
++            call_id = f"call_{uuid4().hex}"
++            pending_ids[name].append(call_id)
++        return NeMoGymResponseFunctionToolCall(
++            arguments=self._args_to_arguments(function_call.get("args")),
++            call_id=call_id,
++            name=name,
++            id=call_id,
++            status="completed",
++            type="function_call",
++        )
++
++    def _function_response_to_item(
++        self, function_response: Any, pending_ids: Dict[str, Deque[str]]
++    ) -> NeMoGymFunctionCallOutput:
++        if not isinstance(function_response, dict):
++            raise ValueError("functionResponse must be an object")
++        name = function_response.get("name")
++        call_id = function_response.get("id")
++        if not isinstance(call_id, str) or not call_id:
++            queue = pending_ids.get(name) if isinstance(name, str) else None
++            if not queue:
++                raise ValueError(f"functionResponse for {name!r} has no id and no earlier call of that name")
++            call_id = queue.popleft()
++        return NeMoGymFunctionCallOutput(
++            call_id=call_id,
++            output=self._function_response_output_text(function_response.get("response")),
++            type="function_call_output",
++        )
++
++    def _function_response_output_text(self, response: Any) -> str:
++        """The tool result as text: a lone ``output``/``result`` string as it is, anything else as JSON."""
++        if isinstance(response, str):
++            return response
++        if isinstance(response, dict) and len(response) == 1:
++            ((key, value),) = response.items()
++            if key in ("output", "result") and isinstance(value, str):
++                return value
++        if response is None:
++            return ""
++        return json.dumps(response, ensure_ascii=False)
++
++    def _args_to_arguments(self, args: Any) -> str:
++        if args is None:
++            return "{}"
++        if isinstance(args, dict) and set(args) == {UNPARSEABLE_ARGUMENTS_KEY}:
++            raw = args[UNPARSEABLE_ARGUMENTS_KEY]
++            if isinstance(raw, str):
++                return raw
++        return json.dumps(args, ensure_ascii=False)
++
++    def _inline_data_to_input_part(self, inline_data: Any, role: str) -> Dict[str, Any]:
++        if role != "user":
++            raise NotImplementedError("inlineData in model content is not supported for ingress")
++        if not isinstance(inline_data, dict):
++            raise ValueError("inlineData must be an object")
++        mime_type = _get(inline_data, "mimeType")
++        data = inline_data.get("data")
++        if not isinstance(mime_type, str) or not mime_type.startswith("image/") or not isinstance(data, str):
++            raise NotImplementedError(f"Unsupported inlineData for ingress: {mime_type!r} (images only)")
++        return {"type": "input_image", "image_url": f"data:{mime_type};base64,{data}", "detail": "auto"}
++
++    def _tools_to_responses(self, tools: Any) -> List[Dict[str, Any]]:
++        if not tools:
++            return []
++        if not isinstance(tools, list):
++            raise ValueError("tools must be a list of Tool objects")
++        responses_tools: List[Dict[str, Any]] = []
++        for tool in tools:
++            if not isinstance(tool, dict):
++                raise ValueError("every tool must be a Tool object")
++            for declaration in _get(tool, "functionDeclarations") or []:
++                if not isinstance(declaration, dict) or not isinstance(declaration.get("name"), str):
++                    raise ValueError("a function declaration needs a name")
++                schema = _get(declaration, "parametersJsonSchema")
++                if schema is None:
++                    schema = _lower_openapi_types(declaration.get("parameters"))
++                responses_tools.append(
++                    {
++                        "type": "function",
++                        "name": declaration["name"],
++                        "description": declaration.get("description"),
++                        "parameters": schema or {"type": "object", "properties": {}},
++                        "strict": False,
++                    }
++                )
++        return responses_tools
++
++    def _tool_config_to_tool_choice(self, tool_config: Any) -> Any:
++        if not isinstance(tool_config, dict):
++            return None
++        calling = _get(tool_config, "functionCallingConfig")
++        if not isinstance(calling, dict):
++            return None
++        mode = str(calling.get("mode") or "").upper()
++        allowed = _get(calling, "allowedFunctionNames") or []
++        if mode in ("", "MODE_UNSPECIFIED", "AUTO", "VALIDATED"):
++            return None
++        if mode == "NONE":
++            return "none"
++        if mode == "ANY":
++            if isinstance(allowed, list) and len(allowed) == 1 and isinstance(allowed[0], str):
++                return {"type": "function", "name": allowed[0]}
++            return "required"
++        raise NotImplementedError(f"Unsupported Gemini functionCallingConfig mode for ingress: {mode}")
++
++    ############################################################################
++    # Ingress: NeMo Gym Responses  ->  Gemini generateContent response (+ SSE)
++    ############################################################################
++    def responses_to_gemini_response(
++        self, response: NeMoGymResponse, model: str, *, end_turn_on_cut_or_empty: bool = False
++    ) -> Dict[str, Any]:
++        """Render a ``/v1/responses`` result as one ``GenerateContentResponse`` (one candidate).
++
++        ``end_turn_on_cut_or_empty``: see the module docstring.
++        """
++        parts: List[Dict[str, Any]] = []
++        for item in response.output or []:
++            item = item if isinstance(item, dict) else item.model_dump()
++            item_type = item.get("type") or "message"
++            if item_type == "reasoning":
++                text = "".join(
++                    summary.get("text") or ""
++                    for summary in item.get("summary") or []
++                    if isinstance(summary, dict)
++                )
++                if not text:
++                    text = "".join(
++                        block.get("text") or "" for block in item.get("content") or [] if isinstance(block, dict)
++                    )
++                if text:
++                    parts.append({"text": text, "thought": True})
++            elif item_type == "message":
++                for content in item.get("content") or []:
++                    content_type = content.get("type")
++                    if content_type == "output_text":
++                        parts.append({"text": content.get("text", "")})
++                    elif content_type == "refusal":
++                        parts.append({"text": content.get("refusal", "")})
++                    else:
++                        raise NotImplementedError(f"Unsupported output content for a Gemini response: {content_type}")
++            elif item_type == "function_call":
++                parts.append(
++                    {
++                        "functionCall": {
++                            "id": item.get("call_id") or item.get("id"),
++                            "name": item.get("name"),
++                            "args": self._arguments_to_args(item.get("arguments")),
++                        }
++                    }
++                )
++            else:
++                raise NotImplementedError(f"Unsupported Responses output item for a Gemini response: {item_type}")
++
++        if end_turn_on_cut_or_empty and not any(
++            "functionCall" in part or (part.get("text") and not part.get("thought")) for part in parts
++        ):
++            parts = [part for part in parts if part.get("thought")] + [{"text": EMPTY_REPLY_TEXT}]
++
++        incomplete = response.incomplete_details
++        reason = incomplete.reason if incomplete is not None else None
++        if reason == "max_output_tokens":
++            finish_reason = FINISH_STOP if end_turn_on_cut_or_empty else FINISH_MAX_TOKENS
++        elif reason == "content_filter":
++            finish_reason = FINISH_SAFETY
++        else:
++            finish_reason = FINISH_STOP
++
++        gemini_response: Dict[str, Any] = {
++            "candidates": [
++                {
++                    "content": {"role": "model", "parts": parts},
++                    "finishReason": finish_reason,
++                    "index": 0,
++                }
++            ],
++            "modelVersion": model,
++            # The Responses envelope id: token capture records it, so a client's echo can be joined to it.
++            "responseId": str(getattr(response, "id", "") or "") or f"resp_{uuid4().hex}",
++        }
++        usage_metadata = self._usage_to_usage_metadata(response.usage)
++        if usage_metadata:
++            gemini_response["usageMetadata"] = usage_metadata
++        return gemini_response
++
++    def _arguments_to_args(self, arguments: Any) -> Dict[str, Any]:
++        if isinstance(arguments, dict):
++            return arguments
++        if isinstance(arguments, str):
++            try:
++                parsed = json.loads(arguments) if arguments.strip() else {}
++            except ValueError:
++                parsed = None
++            if isinstance(parsed, dict):
++                return parsed
++            return {UNPARSEABLE_ARGUMENTS_KEY: arguments}
++        return {}
++
++    def _usage_to_usage_metadata(self, usage: Any) -> Dict[str, int]:
++        if usage is None:
++            return {}
++        usage = usage if isinstance(usage, dict) else usage.model_dump()
++        prompt = _count(usage.get("input_tokens"))
++        output = _count(usage.get("output_tokens"))
++        details = usage.get("output_tokens_details") or {}
++        reasoning = _count(details.get("reasoning_tokens")) if isinstance(details, dict) else 0
++        cached_details = usage.get("input_tokens_details") or {}
++        cached = _count(cached_details.get("cached_tokens")) if isinstance(cached_details, dict) else 0
++        metadata = {
++            "promptTokenCount": prompt,
++            # Gemini counts thoughts apart from the candidates
++            "candidatesTokenCount": max(output - reasoning, 0),
++            "totalTokenCount": _count(usage.get("total_tokens")) or prompt + output,
++        }
++        if reasoning:
++            metadata["thoughtsTokenCount"] = reasoning
++        if cached:
++            metadata["cachedContentTokenCount"] = cached
++        return metadata
++
++    def gemini_response_to_sse(self, gemini_response: Dict[str, Any]) -> Iterator[str]:
++        """The complete response as a Gemini ``alt=sse`` stream: one ``data:`` event per chunk.
++
++        The downstream call is not streamed; the whole response is one chunk, which the Gemini
++        SDKs aggregate like any other (the last chunk carries finishReason and usageMetadata).
++        """
++        yield f"data: {json.dumps(gemini_response, ensure_ascii=False)}\r\n\r\n"
++
++
++def _get(obj: Any, camel_key: str) -> Any:
++    """``obj[camel_key]``, or its snake_case spelling (the REST API accepts both)."""
++    if not isinstance(obj, dict):
++        return None
++    if camel_key in obj:
++        return obj[camel_key]
++    snake_key = "".join(f"_{c.lower()}" if c.isupper() else c for c in camel_key)
++    return obj.get(snake_key)
++
++
++def _count(value: Any) -> int:
++    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
++
++
++def _lower_openapi_types(schema: Any) -> Any:
++    """An OpenAPI-style Gemini schema with JSON Schema type names (``OBJECT`` -> ``object``)."""
++    if isinstance(schema, list):
++        return [_lower_openapi_types(item) for item in schema]
++    if not isinstance(schema, dict):
++        return schema
++    lowered: Dict[str, Any] = {}
++    for key, value in schema.items():
++        if key == "type" and isinstance(value, str) and value.upper() in _OPENAPI_TYPE_NAMES:
++            lowered[key] = value.lower()
++        elif key in ("properties", "$defs", "definitions") and isinstance(value, dict):
++            lowered[key] = {name: _lower_openapi_types(sub) for name, sub in value.items()}
++        else:
++            lowered[key] = _lower_openapi_types(value)
++    return lowered
+diff --git a/tests/unit_tests/test_gemini_converter.py b/tests/unit_tests/test_gemini_converter.py
+new file mode 100644
+index 00000000..84c14072
+--- /dev/null
++++ b/tests/unit_tests/test_gemini_converter.py
+@@ -0,0 +1,321 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Tests for the Gemini generateContent <-> Responses ingress converter."""
++
++import json
++from time import time
++
++import pytest
++
++from nemo_gym.gemini_converter import (
++    EMPTY_REPLY_TEXT,
++    UNPARSEABLE_ARGUMENTS_KEY,
++    GeminiConverter,
++)
++from nemo_gym.openai_utils import NeMoGymResponse
++
++
++def _dump(items):
++    return [item.model_dump(exclude_none=True) for item in items]
++
++
++def _schema(**properties):
++    return {
++        "$schema": "https://json-schema.org/draft/2020-12/schema",
++        "additionalProperties": False,
++        "properties": properties,
++        "required": sorted(properties),
++        "type": "object",
++    }
++
++
++# The shape of an Antigravity CLI 1.5.30 request (trimmed): tool results come back with role "model", function
++# calls carry the server's ids and a placeholder thoughtSignature, thoughts without a signature are dropped.
++AGY_REQUEST = {
++    "contents": [
++        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nList files\n</USER_REQUEST>"}]},
++        {
++            "role": "model",
++            "parts": [
++                {"text": "I should look.", "thought": True},
++                {"text": "Let me check the directory.\n\n"},
++                {
++                    "functionCall": {"args": {"CommandLine": "ls", "WaitMsBeforeAsync": 5000}, "id": "call_a", "name": "run_command"},
++                    "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=",
++                },
++                {"functionCall": {"args": {"Path": "/w/a.txt"}, "id": "call_b", "name": "read_file"}},
++            ],
++        },
++        {
++            "role": "model",
++            "parts": [
++                {"functionResponse": {"id": "call_a", "name": "run_command", "response": {"output": "a.txt\n"}}},
++                {"functionResponse": {"id": "call_b", "name": "read_file", "response": {"output": "1: hello"}}},
++            ],
++        },
++    ],
++    "generationConfig": {"maxOutputTokens": 65535, "thinkingConfig": {"includeThoughts": True, "thinkingBudget": 1024}},
++    "systemInstruction": {"role": "user", "parts": [{"text": "<identity>\nYou are Antigravity.\n</identity>"}]},
++    "tools": [
++        {
++            "functionDeclarations": [
++                {"name": "run_command", "description": "Run a command.", "parametersJsonSchema": _schema(CommandLine={"type": "string"}, WaitMsBeforeAsync={"type": "integer"})},
++                {"name": "read_file", "description": "Read a file.", "parametersJsonSchema": _schema(Path={"type": "string"})},
++            ]
++        }
++    ],
++}
++
++
++def _response(output, *, incomplete=None, usage=None, response_id="resp_1") -> NeMoGymResponse:
++    return NeMoGymResponse(
++        id=response_id,
++        created_at=int(time()),
++        model="policy",
++        object="response",
++        output=output,
++        tool_choice="auto",
++        parallel_tool_calls=True,
++        tools=[],
++        incomplete_details={"reason": incomplete} if incomplete else None,
++        usage=usage,
++    )
++
++
++def _message(text):
++    return {
++        "type": "message",
++        "id": "msg_1",
++        "role": "assistant",
++        "status": "completed",
++        "content": [{"type": "output_text", "text": text, "annotations": []}],
++    }
++
++
++def _call(call_id, name, arguments):
++    return {"type": "function_call", "id": call_id, "call_id": call_id, "name": name, "arguments": arguments, "status": "completed"}
++
++
++def _reasoning(text):
++    return {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": text}]}
++
++
++class TestRequest:
++    def test_antigravity_request(self) -> None:
++        params = GeminiConverter().gemini_request_to_responses(AGY_REQUEST, model="gemini-3.1-pro-preview")
++
++        assert params.model == "gemini-3.1-pro-preview"
++        assert params.instructions == "<identity>\nYou are Antigravity.\n</identity>"
++        assert params.max_output_tokens == 65535
++        assert params.temperature is None and params.top_p is None
++        items = _dump(params.input)
++        assert items[0] == {"role": "user", "content": "<USER_REQUEST>\nList files\n</USER_REQUEST>", "type": "message"}
++        assert items[1]["type"] == "reasoning" and items[1]["summary"] == [{"text": "I should look.", "type": "summary_text"}]
++        assert items[2] == {"role": "assistant", "content": "Let me check the directory.\n\n", "type": "message"}
++        assert items[3] == {
++            "arguments": '{"CommandLine": "ls", "WaitMsBeforeAsync": 5000}',
++            "call_id": "call_a",
++            "name": "run_command",
++            "type": "function_call",
++            "id": "call_a",
++            "status": "completed",
++        }
++        assert items[4]["call_id"] == "call_b" and json.loads(items[4]["arguments"]) == {"Path": "/w/a.txt"}
++        assert items[5] == {"call_id": "call_a", "output": "a.txt\n", "type": "function_call_output"}
++        assert items[6] == {"call_id": "call_b", "output": "1: hello", "type": "function_call_output"}
++        assert len(items) == 7
++        assert [tool["name"] for tool in params.tools] == ["run_command", "read_file"]
++        tool = params.tools[0] if isinstance(params.tools[0], dict) else params.tools[0].model_dump()
++        assert tool["parameters"]["properties"]["CommandLine"] == {"type": "string"}
++        assert tool["type"] == "function" and tool["strict"] is False
++        assert params.tool_choice in (None, "auto")
++
++    def test_calls_and_results_without_ids_pair_by_name_and_order(self) -> None:
++        body = {
++            "contents": [
++                {"role": "user", "parts": [{"text": "go"}]},
++                {"role": "model", "parts": [{"functionCall": {"name": "f", "args": {"n": 1}}}, {"functionCall": {"name": "f", "args": {"n": 2}}}]},
++                {"role": "user", "parts": [{"functionResponse": {"name": "f", "response": {"result": "one"}}}, {"functionResponse": {"name": "f", "response": {"n": 2}}}]},
++            ]
++        }
++        items = _dump(GeminiConverter().gemini_request_to_responses(body).input)
++        first, second = items[1]["call_id"], items[2]["call_id"]
++        assert first != second and first.startswith("call_")
++        assert items[3] == {"call_id": first, "output": "one", "type": "function_call_output"}
++        assert items[4] == {"call_id": second, "output": '{"n": 2}', "type": "function_call_output"}
++
++    def test_a_result_without_id_or_call_is_rejected(self) -> None:
++        body = {"contents": [{"role": "user", "parts": [{"functionResponse": {"name": "f", "response": {}}}]}]}
++        with pytest.raises(ValueError, match="no id and no earlier call"):
++            GeminiConverter().gemini_request_to_responses(body)
++
++    def test_unparseable_arguments_round_trip_unchanged(self) -> None:
++        converter = GeminiConverter()
++        served = converter.responses_to_gemini_response(_response([_call("call_x", "f", "{not json")]), model="m")
++        call = served["candidates"][0]["content"]["parts"][0]["functionCall"]
++        assert call == {"id": "call_x", "name": "f", "args": {UNPARSEABLE_ARGUMENTS_KEY: "{not json"}}
++        echo = {"contents": [{"role": "user", "parts": [{"text": "go"}]}, {"role": "model", "parts": [{"functionCall": call}]}]}
++        assert _dump(converter.gemini_request_to_responses(echo).input)[1]["arguments"] == "{not json"
++
++    def test_snake_case_fields_generation_config_and_tool_choice(self) -> None:
++        body = {
++            "contents": [{"role": "user", "parts": [{"text": "a"}, {"text": "b"}]}],
++            "system_instruction": "Be brief.",
++            "generation_config": {"max_output_tokens": 128, "temperature": 0.5, "topP": 0.9, "topK": 40},
++            "tools": [{"function_declarations": [{"name": "f", "parameters": {"type": "OBJECT", "properties": {"type": {"type": "STRING", "enum": ["STRING"]}}}}]}, {"googleSearch": {}}],
++            "tool_config": {"function_calling_config": {"mode": "ANY", "allowed_function_names": ["f"]}},
++        }
++        params = GeminiConverter().gemini_request_to_responses(body)
++        assert params.instructions == "Be brief."
++        assert (params.max_output_tokens, params.temperature, params.top_p) == (128, 0.5, 0.9)
++        assert _dump(params.input) == [
++            {"role": "user", "content": [{"type": "input_text", "text": "a"}, {"type": "input_text", "text": "b"}], "type": "message"}
++        ]
++        tool = params.tools[0] if isinstance(params.tools[0], dict) else params.tools[0].model_dump()
++        # OpenAPI type names lower-cased; a property named "type" and enum values left alone
++        assert tool["parameters"] == {"type": "object", "properties": {"type": {"type": "string", "enum": ["STRING"]}}}
++        assert len(params.tools) == 1  # Google Search is not available here
++        tool_choice = params.tool_choice if isinstance(params.tool_choice, (str, dict)) else params.tool_choice.model_dump()
++        assert tool_choice == {"type": "function", "name": "f"}
++
++    @pytest.mark.parametrize(
++        "config, expected",
++        [({"mode": "NONE"}, "none"), ({"mode": "ANY"}, "required"), ({"mode": "AUTO"}, None)],
++    )
++    def test_function_calling_modes(self, config, expected) -> None:
++        body = {
++            "contents": [{"role": "user", "parts": [{"text": "a"}]}],
++            "tools": [{"functionDeclarations": [{"name": "f"}]}],
++            "toolConfig": {"functionCallingConfig": config},
++        }
++        params = GeminiConverter().gemini_request_to_responses(body)
++        if expected is None:
++            assert params.tool_choice in (None, "auto")
++        else:
++            assert params.tool_choice == expected
++
++    def test_user_images_become_input_images(self) -> None:
++        body = {"contents": [{"role": "user", "parts": [{"text": "see"}, {"inlineData": {"mimeType": "image/png", "data": "QUJD"}}]}]}
++        [message] = _dump(GeminiConverter().gemini_request_to_responses(body).input)
++        assert message["content"][1] == {"type": "input_image", "image_url": "data:image/png;base64,QUJD", "detail": "auto"}
++
++    @pytest.mark.parametrize(
++        "body, error",
++        [
++            ({"contents": "hi"}, ValueError),
++            ({"contents": [{"role": "user", "parts": [{"executableCode": {"code": "1"}}]}]}, NotImplementedError),
++            ({"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "audio/wav", "data": "QUJD"}}]}]}, NotImplementedError),
++            ({"contents": [{"role": "model", "parts": [{"inlineData": {"mimeType": "image/png", "data": "QUJD"}}]}]}, NotImplementedError),
++            ({"contents": [{"role": "model", "parts": [{"functionCall": {"args": {}}}]}]}, ValueError),
++        ],
++    )
++    def test_unsupported_input_is_rejected(self, body, error) -> None:
++        with pytest.raises(error):
++            GeminiConverter().gemini_request_to_responses(body)
++
++    def test_bare_signature_parts_are_skipped(self) -> None:
++        body = {"contents": [{"role": "model", "parts": [{"thoughtSignature": "c2ln"}, {"text": "ok"}]}]}
++        assert _dump(GeminiConverter().gemini_request_to_responses(body).input) == [
++            {"role": "assistant", "content": "ok", "type": "message"}
++        ]
++
++
++class TestResponse:
++    def test_reasoning_text_and_calls(self) -> None:
++        usage = {
++            "input_tokens": 1000,
++            "output_tokens": 50,
++            "total_tokens": 1050,
++            "input_tokens_details": {"cached_tokens": 256},
++            "output_tokens_details": {"reasoning_tokens": 10},
++        }
++        response = _response(
++            [_reasoning("think"), _message("Checking."), _call("call_a", "run_command", '{"CommandLine": "ls"}')],
++            usage=usage,
++        )
++        out = GeminiConverter().responses_to_gemini_response(response, model="gemini-3.1-pro-preview")
++        assert out == {
++            "candidates": [
++                {
++                    "content": {
++                        "role": "model",
++                        "parts": [
++                            {"text": "think", "thought": True},
++                            {"text": "Checking."},
++                            {"functionCall": {"id": "call_a", "name": "run_command", "args": {"CommandLine": "ls"}}},
++                        ],
++                    },
++                    "finishReason": "STOP",
++                    "index": 0,
++                }
++            ],
++            "modelVersion": "gemini-3.1-pro-preview",
++            "responseId": "resp_1",
++            "usageMetadata": {
++                "promptTokenCount": 1000,
++                "candidatesTokenCount": 40,
++                "totalTokenCount": 1050,
++                "thoughtsTokenCount": 10,
++                "cachedContentTokenCount": 256,
++            },
++        }
++
++    def test_cut_reply_reports_max_tokens_by_default_and_stop_with_end_turn(self) -> None:
++        response = _response([_message("cut off in the mid")], incomplete="max_output_tokens")
++        converter = GeminiConverter()
++        assert converter.responses_to_gemini_response(response, model="m")["candidates"][0]["finishReason"] == "MAX_TOKENS"
++        ended = converter.responses_to_gemini_response(response, model="m", end_turn_on_cut_or_empty=True)
++        assert ended["candidates"][0]["finishReason"] == "STOP"
++        assert ended["candidates"][0]["content"]["parts"] == [{"text": "cut off in the mid"}]
++
++    @pytest.mark.parametrize(
++        "output, kept",
++        [
++            ([], []),
++            ([_message("")], []),
++            ([_reasoning("only thinking")], [{"text": "only thinking", "thought": True}]),
++        ],
++        ids=("nothing", "empty-text", "reasoning-only"),
++    )
++    def test_reply_without_text_or_calls_ends_the_turn_with_end_turn(self, output, kept) -> None:
++        converter = GeminiConverter()
++        response = _response(output, incomplete="max_output_tokens")
++        default = converter.responses_to_gemini_response(response, model="m")["candidates"][0]
++        assert default["finishReason"] == "MAX_TOKENS"
++        assert EMPTY_REPLY_TEXT not in [p.get("text") for p in default["content"]["parts"]]
++        ended = converter.responses_to_gemini_response(response, model="m", end_turn_on_cut_or_empty=True)["candidates"][0]
++        assert ended["content"]["parts"] == kept + [{"text": EMPTY_REPLY_TEXT}]
++        assert ended["finishReason"] == "STOP"
++
++    def test_a_call_alone_is_not_empty(self) -> None:
++        response = _response([_call("call_a", "f", "{}")])
++        parts = GeminiConverter().responses_to_gemini_response(response, model="m", end_turn_on_cut_or_empty=True)
++        assert parts["candidates"][0]["content"]["parts"] == [{"functionCall": {"id": "call_a", "name": "f", "args": {}}}]
++
++    @pytest.mark.parametrize("arguments", ["[1, 2]", '"ls"', "nope"])
++    def test_arguments_that_are_not_an_object_are_wrapped(self, arguments) -> None:
++        out = GeminiConverter().responses_to_gemini_response(_response([_call("c", "f", arguments)]), model="m")
++        assert out["candidates"][0]["content"]["parts"][0]["functionCall"]["args"] == {UNPARSEABLE_ARGUMENTS_KEY: arguments}
++
++    def test_content_filter_and_no_usage(self) -> None:
++        out = GeminiConverter().responses_to_gemini_response(_response([_message("no")], incomplete="content_filter"), model="m")
++        assert out["candidates"][0]["finishReason"] == "SAFETY"
++        assert "usageMetadata" not in out
++
++    def test_sse_is_one_data_event(self) -> None:
++        out = GeminiConverter().responses_to_gemini_response(_response([_message("héllo")]), model="m")
++        [event] = list(GeminiConverter().gemini_response_to_sse(out))
++        assert event.startswith("data: ") and event.endswith("\r\n\r\n")
++        assert json.loads(event[len("data: ") :]) == out
+diff --git a/tests/unit_tests/test_responses_api_model_gemini.py b/tests/unit_tests/test_responses_api_model_gemini.py
+new file mode 100644
+index 00000000..c32c0b09
+--- /dev/null
++++ b/tests/unit_tests/test_responses_api_model_gemini.py
+@@ -0,0 +1,341 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Tests for the default Gemini generateContent routes on ``SimpleResponsesAPIModel``.
++
++Every Gym model server serves /v1beta/models/{model}:generateContent and :streamGenerateContent (and the
++/v1 spellings), mapped onto its own ``responses()``, for harnesses that only speak the Gemini API (the
++Antigravity CLI with GOOGLE_GEMINI_BASE_URL). The capture middleware observes them as the ``gemini`` dialect.
++"""
++
++import json
++from time import time
++from unittest.mock import MagicMock
++from uuid import uuid4
++
++import pytest
++from fastapi import Body, FastAPI
++from fastapi.responses import StreamingResponse
++from fastapi.testclient import TestClient
++
++from nemo_gym.base_responses_api_model import (
++    BaseResponsesAPIModelConfig,
++    CaptureStore,
++    ModelCallCaptureConfig,
++    SimpleResponsesAPIModel,
++    _dialect_for_path,
++    _request_messages,
++    build_model_call_record,
++    install_model_call_capture,
++)
++from nemo_gym.gemini_converter import EMPTY_REPLY_TEXT
++from nemo_gym.openai_utils import (
++    NeMoGymChatCompletion,
++    NeMoGymChatCompletionCreateParamsNonStreaming,
++    NeMoGymResponse,
++    NeMoGymResponseCreateParamsNonStreaming,
++)
++from nemo_gym.server_utils import ServerClient
++from nemo_gym.token_id_capture.fingerprint import assistant_fingerprint
++
++
++def _response(output, incomplete=None) -> NeMoGymResponse:
++    return NeMoGymResponse(
++        id=f"resp_{uuid4().hex}",
++        created_at=int(time()),
++        model="downstream-model",
++        object="response",
++        output=output,
++        tool_choice="auto",
++        parallel_tool_calls=True,
++        tools=[],
++        incomplete_details={"reason": incomplete} if incomplete else None,
++        usage={
++            "input_tokens": 100,
++            "output_tokens": 20,
++            "total_tokens": 120,
++            "input_tokens_details": {"cached_tokens": 0},
++            "output_tokens_details": {"reasoning_tokens": 5},
++        },
++    )
++
++
++_TEXT = {
++    "type": "message",
++    "id": "msg_1",
++    "role": "assistant",
++    "status": "completed",
++    "content": [{"type": "output_text", "text": "Checking.", "annotations": []}],
++}
++_CALL = {
++    "type": "function_call",
++    "id": "call_a",
++    "call_id": "call_a",
++    "name": "run_command",
++    "arguments": '{"CommandLine": "ls", "WaitMsBeforeAsync": 5000}',
++    "status": "completed",
++}
++
++
++class _ScriptedModel(SimpleResponsesAPIModel):
++    """Answers each call with the next scripted output; records the params it got."""
++
++    config: BaseResponsesAPIModelConfig
++    model_config = {"arbitrary_types_allowed": True}
++    script: list = []
++    params: list = []
++
++    async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
++        self.params.append(body)
++        output, incomplete = self.script[len(self.params) - 1]
++        return _response(output, incomplete)
++
++    async def chat_completions(
++        self, body: NeMoGymChatCompletionCreateParamsNonStreaming = Body()
++    ) -> NeMoGymChatCompletion:
++        raise NotImplementedError
++
++
++def _client(script, **config) -> tuple[TestClient, _ScriptedModel]:
++    server = _ScriptedModel(
++        config=BaseResponsesAPIModelConfig(host="0.0.0.0", port=8099, entrypoint="", name="", **config),
++        server_client=MagicMock(spec=ServerClient, global_config_dict={}),
++    )
++    server.script = list(script)
++    server.params = []
++    return TestClient(server.setup_webserver()), server
++
++
++_REQUEST = {
++    "contents": [{"role": "user", "parts": [{"text": "List files"}]}],
++    "systemInstruction": {"parts": [{"text": "You are Antigravity."}]},
++    "generationConfig": {"maxOutputTokens": 4096},
++    "tools": [{"functionDeclarations": [{"name": "run_command", "parametersJsonSchema": {"type": "object"}}]}],
++}
++
++
++def _sse_payloads(text: str) -> list[dict]:
++    return [json.loads(block[len("data: ") :]) for block in text.split("\r\n\r\n") if block.startswith("data: ")]
++
++
++def test_routes_registered_for_both_api_versions() -> None:
++    client, _ = _client([])
++    paths = {route.path for route in client.app.routes}
++    for version in ("v1beta", "v1"):
++        assert f"/{version}/models/{{model}}:generateContent" in paths
++        assert f"/{version}/models/{{model}}:streamGenerateContent" in paths
++
++
++def test_generate_content() -> None:
++    client, server = _client([([_TEXT, _CALL], None)])
++    resp = client.post("/v1beta/models/gemini-3.1-pro-preview:generateContent", json=_REQUEST)
++
++    assert resp.status_code == 200
++    data = resp.json()
++    assert data["modelVersion"] == "gemini-3.1-pro-preview"
++    assert data["candidates"][0]["content"]["parts"] == [
++        {"text": "Checking."},
++        {"functionCall": {"id": "call_a", "name": "run_command", "args": {"CommandLine": "ls", "WaitMsBeforeAsync": 5000}}},
++    ]
++    assert data["usageMetadata"]["promptTokenCount"] == 100
++    [params] = server.params
++    assert params.model == "gemini-3.1-pro-preview"
++    assert params.instructions == "You are Antigravity."
++    assert params.max_output_tokens == 4096
++
++
++def test_stream_generate_content_is_gemini_sse() -> None:
++    client, _ = _client([([_TEXT], None)])
++    resp = client.post("/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse", json=_REQUEST)
++
++    assert resp.status_code == 200
++    assert resp.headers["content-type"].startswith("text/event-stream")
++    [chunk] = _sse_payloads(resp.text)
++    assert chunk["candidates"][0]["content"]["parts"] == [{"text": "Checking."}]
++    assert chunk["candidates"][0]["finishReason"] == "STOP"
++
++
++@pytest.mark.parametrize("end_turn, finish, parts", [(False, "MAX_TOKENS", []), (True, "STOP", [{"text": EMPTY_REPLY_TEXT}])])
++def test_end_turn_on_cut_or_empty_config(end_turn, finish, parts) -> None:
++    client, _ = _client([([], "max_output_tokens")], gemini_end_turn_on_cut_or_empty=end_turn)
++    resp = client.post("/v1/models/m:streamGenerateContent?alt=sse", json=_REQUEST)
++
++    [chunk] = _sse_payloads(resp.text)
++    assert chunk["candidates"][0]["finishReason"] == finish
++    assert chunk["candidates"][0]["content"]["parts"] == parts
++
++
++def test_a_request_the_converter_cannot_map_is_a_gemini_400() -> None:
++    client, server = _client([])
++    body = {"contents": [{"role": "user", "parts": [{"executableCode": {"code": "1"}}]}]}
++    resp = client.post("/v1beta/models/m:generateContent", json=body)
++
++    assert resp.status_code == 400
++    assert resp.json()["error"]["status"] == "INVALID_ARGUMENT"
++    assert server.params == []
++
++
++def test_rollout_prefix_is_stripped_before_routing() -> None:
++    client, _ = _client([([_TEXT], None)])
++    resp = client.post(
++        "/ng-rollout/r-1/training-token-capture/v1beta/models/m:streamGenerateContent?alt=sse", json=_REQUEST
++    )
++    assert resp.status_code == 200
++
++
++@pytest.mark.parametrize(
++    "path, dialect",
++    [
++        ("/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent", "gemini"),
++        ("/v1beta/models/m:generateContent", "gemini"),
++        ("/v1/models/m:generateContent", "gemini"),
++        ("/v1alpha/models/m:generateContent", None),
++        ("/v1beta/models/m:countTokens", None),
++        ("/v1beta/models/a/b:generateContent", None),
++        ("/v1/messages", "messages"),
++    ],
++)
++def test_dialect_for_path(path, dialect) -> None:
++    assert _dialect_for_path(path) == dialect
++
++
++def _capture_app(tmp_path, chunks: list[bytes]) -> FastAPI:
++    app = FastAPI()
++
++    @app.post("/v1beta/models/{model}:streamGenerateContent")
++    async def _stream(model: str) -> StreamingResponse:
++        return StreamingResponse(iter(chunks), media_type="text/event-stream")
++
++    install_model_call_capture(
++        app,
++        ModelCallCaptureConfig(observability_enabled=True, model_call_capture_dir=tmp_path),
++        model_server_name="srv",
++    )
++    return app
++
++
++def _data(payload: dict) -> bytes:
++    return f"data: {json.dumps(payload)}\r\n\r\n".encode()
++
++
++def test_capture_reassembles_a_streamed_gemini_response(tmp_path) -> None:
++    chunks = [
++        _data({"candidates": [{"content": {"role": "model", "parts": [{"text": "think", "thought": True}]}}], "responseId": "resp_9"}),
++        _data(
++            {
++                "candidates": [
++                    {
++                        "content": {"role": "model", "parts": [{"functionCall": {"id": "call_a", "name": "f", "args": {"x": 1}}}]},
++                        "finishReason": "STOP",
++                    }
++                ],
++                "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 15, "thoughtsTokenCount": 5, "totalTokenCount": 120},
++                "modelVersion": "m",
++            }
++        ),
++    ]
++    response = TestClient(_capture_app(tmp_path, chunks)).post(
++        "/ng-rollout/g-1/v1beta/models/m:streamGenerateContent?alt=sse", json={"contents": []}
++    )
++
++    assert response.content == b"".join(chunks)
++    [exchange] = CaptureStore(tmp_path).read("g-1")
++    assert exchange["dialect"] == "gemini"
++    assert exchange["error_category"] is None
++    record = build_model_call_record(exchange, call_index=0)
++    assert record.response_id == "resp_9"
++    assert record.finish_reason == "STOP"
++    assert record.tool_calls == [{"call_id": "call_a", "name": "f", "arguments": {"x": 1}}]
++    assert record.reasoning_content == "think"
++    assert (record.tokens_in, record.tokens_out, record.tokens_reasoning, record.tokens_total) == (100, 20, 5, 120)
++
++
++def test_a_gemini_stream_without_a_finish_reason_is_truncated(tmp_path) -> None:
++    chunks = [_data({"candidates": [{"content": {"role": "model", "parts": [{"text": "par"}]}}]})]
++    TestClient(_capture_app(tmp_path, chunks)).post("/ng-rollout/g-2/v1beta/models/m:streamGenerateContent", json={})
++    [exchange] = CaptureStore(tmp_path).read("g-2")
++    assert exchange["error_category"] == "stream_truncated"
++
++
++def test_echoed_history_chains_under_the_lineage_fingerprint() -> None:
++    """The next request of a Gemini client that echoes the served turn resolves to the call that served it."""
++    client, server = _client([([_TEXT, _CALL], None), ([_TEXT], None)])
++    first = client.post("/v1beta/models/m:streamGenerateContent?alt=sse", json=_REQUEST)
++    [served] = _sse_payloads(first.text)
++
++    follow_up = dict(_REQUEST)
++    follow_up["contents"] = _REQUEST["contents"] + [
++        # the Antigravity CLI's echo: the served parts (args re-serialized with sorted keys, a placeholder signature),
++        # then the tool result with role "model"
++        {
++            "role": "model",
++            "parts": [
++                {"text": "Checking."},
++                {
++                    "functionCall": {"args": {"WaitMsBeforeAsync": 5000, "CommandLine": "ls"}, "id": "call_a", "name": "run_command"},
++                    "thoughtSignature": "c2tpcA==",
++                },
++            ],
++        },
++        {"role": "model", "parts": [{"functionResponse": {"id": "call_a", "name": "run_command", "response": {"output": "a.txt"}}}]},
++    ]
++    client.post("/v1beta/models/m:streamGenerateContent?alt=sse", json=follow_up)
++
++    first_params, second_params = server.params
++    served_items = [_TEXT, _CALL]
++    assert served["candidates"][0]["content"]["parts"][1]["functionCall"]["id"] == "call_a"
++    assert assistant_fingerprint(_request_messages(second_params)) == assistant_fingerprint(
++        _request_messages(first_params) + served_items
++    )
++
++
++@pytest.mark.parametrize(
++    "path, observed",
++    [
++        ("/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent", True),
++        ("/v1/models/m:generateContent", True),
++        ("/v1beta/models/m:countTokens", False),
++    ],
++)
++def test_gemini_calls_under_the_training_capture_prefix_are_observed(tmp_path, path, observed) -> None:
++    """A Gemini call is captured like the other dialects; an unobserved one marks the rollout incomplete."""
++    import asyncio
++
++    from nemo_gym.base_responses_api_model import _CaptureMiddleware
++    from nemo_gym.token_id_capture import TokenCaptureStore
++
++    forwarded: list = []
++
++    async def app(scope, receive, send):
++        forwarded.append(scope["path"])
++        await receive()
++        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
++        await send({"type": "http.response.body", "body": b"{}", "more_body": False})
++
++    async def receive():
++        return {"type": "http.request", "body": b"{}", "more_body": False}
++
++    async def send(message):
++        pass
++
++    token_store = TokenCaptureStore(tmp_path)
++    prefixed = f"/ng-rollout/g-3/training-token-capture{path}"
++    asyncio.run(
++        _CaptureMiddleware(app, store=None, model_server_name="srv", token_store=token_store, token_capture_enabled=True)(
++            {"type": "http", "path": prefixed, "raw_path": prefixed.encode(), "headers": []}, receive, send
++        )
++    )
++
++    assert forwarded == [path]
++    assert token_store.is_incomplete("g-3") is not observed
