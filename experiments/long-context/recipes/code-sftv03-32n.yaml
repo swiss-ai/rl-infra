@@ -1,0 +1,17 @@
+# code-sftv02-32n.yaml on the SFT v0.3 checkpoint chonk-lc-131k-v0.3 iter_0017903 (trained at 131K):
+# 32 nodes = 16 trainer + 16 vLLM.
+defaults: ../../../recipes/apertus2-chonk-sft-vllm-adamw-code.yaml
+
+# run.sh reads sft_export and cluster.num_nodes from this file only, not from its defaults. Absolute:
+# the export stays in the store.
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903
+
+cluster:
+  num_nodes: 32
+
+policy:
+  model_name: ${oc.env:SCRATCH}/models/chonk-lc-131k-v0.3-iter_0017903
+  generation:
+    colocated:
+      resources:
+        num_nodes: 16

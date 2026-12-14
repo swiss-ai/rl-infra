@@ -1,0 +1,13 @@
+# The tools layout (8 trainer and 4 vLLM nodes) on chonk-lc-16k-v0.2 iter_0018315. The export carries
+# no modeling code, so run.sh stages a copy next to the base model with the shards linked. Same
+# architecture and config.json as v0.1 iter_0019374.
+defaults: apertus2-chonk-sft-vllm-adamw-tools.yaml
+
+# Absolute: the export stays in the store (run.sh reads a relative path under SCRATCH).
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-16k-v0.2-iter_0018315
+
+cluster:
+  num_nodes: 12
+
+policy:
+  model_name: ${oc.env:SCRATCH}/models/chonk-lc-16k-v0.2-iter_0018315

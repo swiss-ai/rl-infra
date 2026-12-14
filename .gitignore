@@ -1,2 +1,4 @@
 # User/site-specific settings; site.env.example is the committed template.
 site.env
+# The reference copy for the SWE/terminal experiment is versioned; copy it to the root to use it.
+!experiments/swe_terminal_tool_use/site.env

@@ -1,0 +1,60 @@
+From f7ed7b42dc0fbdc86daba2dd9f76e3940c5ebed4 Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <kostasp210@gmail.com>
+Date: Tue, 1 Dec 2026 13:44:07 +0100
+Subject: [PATCH] fix(megatron): the HF import applies
+ megatron_cfg.model_overrides
+
+import_model_from_hf_name gave the provider the run's parallel sizes but not the model-only
+overrides that setup.py merges into the training provider. With linear_attention_cp_impl=kcp in
+model_overrides and context_parallel_size 16, finalize() ran Megatron's check for the default
+scheme and every trainer rank failed with "linear_num_key_heads // tensor_model_parallel_size (28)
+must be a multiple of context_parallel_size (16)" (Clariden job 4080526, a 128K run on an export
+with no converted checkpoint in the cache yet). Runs with a cached conversion skip the import and
+never hit it.
+
+The overrides are set on the import's provider, which was built with load_weights=True, instead
+of rebuilding it with dataclasses.replace; nested values merge as in setup.py.
+---
+ nemo_rl/models/megatron/community_import.py | 26 +++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/nemo_rl/models/megatron/community_import.py b/nemo_rl/models/megatron/community_import.py
+index 6555b812b..7e3ab9f62 100644
+--- a/nemo_rl/models/megatron/community_import.py
++++ b/nemo_rl/models/megatron/community_import.py
+@@ -221,6 +221,32 @@ def import_model_from_hf_name(
+                 )
+             setattr(model_provider, key, value)
+ 
++    # The model-only overrides the training provider gets (megatron/setup.py), so the import builds
++    # the same model. Without them, a setting that changes what the parallel sizes below may be,
++    # such as linear_attention_cp_impl=kcp, is missing when finalize() validates them: KCP with
++    # CP 16 failed with "linear_num_key_heads // tensor_model_parallel_size (28) must be a multiple
++    # of context_parallel_size (16)". Set on this provider rather than rebuilt with
++    # dataclasses.replace as in setup.py: it was created with load_weights=True and must keep that
++    # state.
++    model_overrides = (
++        megatron_config.get("model_overrides") if megatron_config is not None else None
++    )
++    if model_overrides:
++        from nemo_rl.models.megatron.setup import _merge_model_override_value
++
++        for name, value in model_overrides.items():
++            path = f"policy.megatron_cfg.model_overrides.{name}"
++            if not hasattr(model_provider, name):
++                raise AttributeError(
++                    f"{path} does not match a configurable field on Megatron Bridge "
++                    f"config {type(model_provider).__name__}."
++                )
++            setattr(
++                model_provider,
++                name,
++                _merge_model_override_value(getattr(model_provider, name), value, path),
++            )
++
+     # Keep track of defaults so can restore them to the config after loading the model
+     orig_tensor_model_parallel_size = model_provider.tensor_model_parallel_size
+     orig_pipeline_model_parallel_size = model_provider.pipeline_model_parallel_size
+-- 
+2.43.0
+
