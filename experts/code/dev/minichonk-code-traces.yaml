@@ -42,10 +42,10 @@ policy:
       max_model_len: ${policy.max_total_sequence_length}
       async_engine: true
       expose_http_server: true
-      # The checkpoint's tokenizer has no chat template, and the HTTP server does not use
-      # policy.tokenizer.chat_template on its own.
+      # The Apertus 2 chat endpoint encodes the prompt itself, but vLLM still renders one dummy message through a
+      # template, and the checkpoint's tokenizer has none: a minimal one, as the MegaChonk tool-use task has.
       http_server_serving_chat_kwargs:
-        chat_template: ${policy.tokenizer.chat_template}
+        chat_template: "{{ bos_token }}{% for message in messages %}{{ message['content'] }}{% endfor %}"
 
 checkpointing:
   save_period: 25
