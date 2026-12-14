@@ -111,7 +111,7 @@ class Heartbeat:
         return False
 
 
-def create_sandbox():
+def create_sandbox(key):
     """POST /sandboxes with the proven long-running entrypoint; poll until Running."""
     body = {
         "image": {"uri": TASK_IMAGE},
@@ -155,7 +155,7 @@ def create_sandbox():
     return sid
 
 
-def resolve_execd(sid):
+def resolve_execd(sid, key):
     """GET /v1/sandboxes/{id}/endpoints/{port} -> (routable address, required headers).
 
     The address and the headers come from the platform's endpoint descriptor; the
@@ -196,7 +196,7 @@ def sse_payloads(resp):
         yield "\n".join(data)
 
 
-def exec_find(endpoint, headers, mount):
+def exec_find(endpoint, headers, key, mount):
     """POST {endpoint}/command with the find; read the SSE stream to completion.
 
     stdout events carry the output; execution_complete ends; the init event's id
@@ -239,7 +239,7 @@ def exec_find(endpoint, headers, mount):
     return "".join(out), "".join(err), command_id, ended
 
 
-def read_logs(endpoint, headers, command_id):
+def read_logs(endpoint, headers, key, command_id):
     """GET {endpoint}/command/{id}/logs — documented for background commands; a
     best-effort fallback when the foreground stream yielded nothing."""
     url = f"{endpoint.rstrip('/')}/command/{command_id}/logs"
@@ -270,17 +270,17 @@ def main():
     else:
         log("entrypoint:  tail -f /dev/null (the pending.py precedent; the find runs through the execd API)")
 
-    sid = a.sandbox_id or create_sandbox()
-    endpoint, headers = resolve_execd(sid)
+    sid = a.sandbox_id or create_sandbox(key)
+    endpoint, headers = resolve_execd(sid, key)
 
-    stdout, stderr, command_id, ended = exec_find(endpoint, headers, a.mount)
+    stdout, stderr, command_id, ended = exec_find(endpoint, headers, key, a.mount)
     if not ended:
         log("the SSE stream ended without execution_complete (EOF without a terminal event "
             "does not indicate success)")
 
     if not stdout and command_id:
         log(f"no stdout from the stream; trying the logs fallback for command {command_id}")
-        code, text = read_logs(endpoint, headers, command_id)
+        code, text = read_logs(endpoint, headers, key, command_id)
         log(f"logs -> {code}")
         if code == 200 and text.strip():
             stdout = text
