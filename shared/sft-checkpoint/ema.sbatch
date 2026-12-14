@@ -24,6 +24,13 @@ srun -lu --network=disable_rdzv_get --environment="$SFT_EDF" bash -c "
     export PYTHONPATH=${MERGE_DIR@Q} TMPDIR=/tmp/\$USER-\$SLURM_JOB_ID; mkdir -p \$TMPDIR; cd ${MERGE_DIR@Q}
     python3 tools/checkpoint/merge.py --checkpoints ${CKPT@Q} --iterations ${SEL[*]} --method ema \
         --ema-alpha $EMA_ALPHA --ema-bias-correction --output ${EMA_OUT@Q}"
+# merge.py writes a release checkpoint; it becomes iter_<last merged iteration> with its tracker, like a training
+# checkpoint (merge.py keeps the last source's iteration in common.pt), which the HF exporter's provenance check needs.
+if [ -d "$EMA_OUT/release" ]; then
+    last=${SEL[$(( ${#SEL[@]} - 1 ))]}
+    mv "$EMA_OUT/release" "$EMA_OUT/iter_$(printf %07d "$last")"
+    echo "$last" > "$EMA_OUT/latest_checkpointed_iteration.txt"
+fi
 cat > "$EMA_OUT/ema_sources.json" <<EOF
 {"checkpoints": "$CKPT", "iterations": [$(IFS=,; echo "${SEL[*]}")], "alpha": $EMA_ALPHA, "bias_correction": true,
  "merge_commit": "$(git -C "$MERGE_DIR" rev-parse HEAD)", "job": "$SLURM_JOB_ID"}
