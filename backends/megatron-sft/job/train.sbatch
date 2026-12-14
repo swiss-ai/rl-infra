@@ -452,6 +452,11 @@ MEGATRON_ARGS+=(${SFT_EXTRA[@]+"${SFT_EXTRA[@]}"})
 install_python_deps() {
     local pkg=$1 marker=$1/.deps_installed_moe_v2 lock=$1/.install.lockdir install="pip install --quiet" waited=0
     mkdir -p "$pkg"
+    # The scratch purge deletes files not read for two weeks, so a marker can outlive its packages: install again then.
+    if [ -f "$marker" ] && ! PYTHONPATH=$pkg python3 -c "import wandb, omegaconf" >/dev/null 2>&1; then
+        echo "install_python_deps: $pkg incomplete (scratch purge?), installing again" >&2
+        rm -f "$marker"
+    fi
     [ -f "$marker" ] && return 0
     while ! mkdir "$lock" 2>/dev/null; do
         [ -f "$marker" ] && return 0
@@ -501,6 +506,11 @@ mkdir -p "$WORK_DIR/runs" "$DATASET_CACHE_DIR" "$PACKAGE_DIR" "$JITCACHE_ROOT" "
 # Install FLA and the Swiss AI KDA gate kernel atomically.
 install_fla() {   # runs inside the container on one node; $1 = FLA_DIR, $2 = FLA version, $3 = gate.py URL
     local dst=$1 version=$2 gate=$3 tmp=$1.tmp.$$
+    # A purged install keeps fla/__init__.py but loses other files: install again unless its layers import.
+    if [ -f "$dst/fla/__init__.py" ] && ! PYTHONPATH=$dst python3 -c "import fla.layers, fla.ops.kda" >/dev/null 2>&1; then
+        echo "install_fla: $dst incomplete (scratch purge?), installing again"
+        rm -rf "$dst"
+    fi
     if [ ! -f "$dst/fla/__init__.py" ]; then
         rm -rf "$tmp"
         pip install --quiet --no-deps --ignore-installed --target="$tmp" "flash-linear-attention==$version" "fla-core==$version" || return 1

@@ -1,0 +1,102 @@
+# Competitive coding on MiniChonk as the RL phase of an interleaved RL/NTP round (docs/interleaved-ntp.md): Gym's
+# code_gen (one reply with a Python code block, run against the problem's unit tests; reward 1 only if every test
+# passes; the task of experts/code/archive/code-gen-sft.yaml, which ran on Chonk) on the MiniChonk recipe (async GRPO,
+# 1 trainer + 1 vLLM node), with the per-step rollout dump that backends/megatron-sft/setup/traces.sh reads.
+# Model-written code runs only in the sandbox node; before the run (experts/code/scripts/sandbox/README.md):
+#   GYM_DIR=$NEMO_RL_DIR/3rdparty/Gym-workspace/Gym bash experts/code/scripts/sandbox/setup.sh
+#   MAX_TRAIN_ROW_BYTES=4194304 MAX_VALIDATION_ROW_BYTES=200000000 bash experts/code/scripts/sandbox/setup-data.sh
+#   JOB_TIME=12:00:00 bash experts/code/scripts/sandbox/start.sh
+#   SFT_EXPORT=<HF(M_k)> RUN=<name> bash run.sh experts/code/dev/minichonk-code-traces.yaml
+recipe: recipes/minichonk.yaml
+script: examples/nemo_gym/run_grpo_nemo_gym.py
+size: cheap
+context: 16384
+job_time: "12:00:00"
+
+grpo:
+  num_prompts_per_step: 128
+  num_generations_per_prompt: 16
+  max_num_steps: 100
+  val_period: 25
+  val_at_start: true
+  val_at_end: true
+  # The Gym entrypoint refuses any other value and validates on the whole validation file.
+  max_val_samples: null
+  val_batch_size: null
+  val_num_generations_per_prompt: 1
+  # The Gym entrypoint refuses reward shaping.
+  reward_shaping:
+    enabled: false
+  skip_zero_advantage_groups: false
+
+policy:
+  train_global_batch_size: 2048
+  generation:
+    max_new_tokens: 16384
+    thinking_token_budget: null
+    output_format: apertus2
+    system_prompt_file: ${oc.env:RL_INFRA_DIR}/shared/frames/apertus2-system.json
+    stop_token_ids: [12]
+    stop_strings: null
+    vllm_cfg:
+      max_model_len: ${policy.max_total_sequence_length}
+      async_engine: true
+      expose_http_server: true
+      # The checkpoint's tokenizer has no chat template, and the HTTP server does not use
+      # policy.tokenizer.chat_template on its own.
+      http_server_serving_chat_kwargs:
+        chat_template: ${policy.tokenizer.chat_template}
+
+checkpointing:
+  save_period: 25
+
+data:
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/code-gen/train.jsonl
+  validation:
+    dataset_name: NemoGymDataset
+    data_path: ${oc.env:SCRATCH}/code-gen/validation.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+  _override_: true
+
+env:
+  should_use_nemo_gym: true
+  # False writes train_data_step*.jsonl; with train_dump_text_only false it holds the token ids and loss masks.
+  should_log_nemo_gym_responses: false
+  train_dump_text_only: false
+  # Full results of every rollout, next to the weights. Never in W&B.
+  rollout_dir: ${checkpointing.checkpoint_dir}/rollouts
+  nemo_gym:
+    skip_venv_if_present: true
+    port_range_low: 5000
+    port_range_high: 5999
+    is_trajectory_collection: false
+    # Gym's servers live on several Ray nodes and must advertise the node IP.
+    use_absolute_ip: true
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/code_gen/configs/code_gen.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          # NeMo-RL clears its own stop settings for Gym, so they travel with each request.
+          extra_body:
+            stop: []
+            stop_token_ids: [12]
+    code_gen:
+      resources_servers:
+        code_gen:
+          # As many as the sandbox node serves at once.
+          num_processes: 128
+          sandbox_endpoint_file: ${oc.env:SCRATCH}/code-sandbox/endpoint.json
+          reward_mode: all_tests

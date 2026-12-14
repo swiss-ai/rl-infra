@@ -78,6 +78,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `code/scripts/sandbox/*` (9) | setup / run | Code sandbox node for code_gen: server, harness, data, start script, attack test |
 | `lean/scripts/*` (11) | setup / run | Lean 4 sandbox (NeMo-Skills image) and its data |
 | `code/archive/code-gen-sft.yaml`, `code-gen-osb-sft.yaml` | history | Competitive coding on Gym's code_gen, tests on a sandbox node or on OpenSandbox pods |
+| `code/dev/minichonk-code-traces.yaml` | run | Gym's code_gen on MiniChonk (sandbox node, async GRPO, 1 + 1 nodes) as the code RL phase of an interleaved RL/NTP round, with the per-step rollout dump |
 | `code/archive/harbor-osb-sft.yaml`, `harbor-verified-sft.yaml` | history | Harbor terminal/SWE tasks with Terminus-2 on OpenSandbox |
 | `code/README.md` | doc | How to run the Harbor SWE/terminal tasks (prerequisites, credentials, commands) |
 | `code/scripts/` (5 files) | setup / check | Harbor task sets; micro-tasks and their nop/oracle check on real pods |
