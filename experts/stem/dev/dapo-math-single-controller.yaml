@@ -1,7 +1,7 @@
 # STEM: DAPO-Math on MiniChonk after SFT with NeMo-RL's Single-Controller path (recipes/minichonk-single-controller.yaml),
 # the first SC trial. DAPO-Math-17K (deduplicated) alone in the math environment, graded on the claim frame; 128 prompts
 # x 16 answers per step (global batch 2,048), staleness 2, context 16K, 30 steps, a checkpoint every 10; weights to vLLM
-# by nccl_reshard.
+# by nccl_reshard, dynamic sampling.
 #   DRY_RUN=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml   nodes, overrides, preflight; no job
 #   DEBUG=1 bash run.sh experts/stem/dev/dapo-math-single-controller.yaml     3 steps, no checkpoints
 #   bash run.sh experts/stem/dev/dapo-math-single-controller.yaml             cheap: 1 trainer + 1 vLLM node
@@ -14,8 +14,13 @@ size: cheap
 context: 16384
 job_time: "10:00:00"
 
+# Dynamic sampling: a group whose 16 answers all get the same reward (no advantage) is dropped and its slot of the step
+# is refilled with a new prompt, as Olmo 3's active sampling. A step may draw up to dynamic_sampling_max_gen_batches
+# (default 10) batches of prompts; watch zero_variance_fraction and unfiltered_reward (reward is the trained rows' mean).
+# Not yet run with this stack.
 grpo:
   num_prompts_per_step: 128
+  use_dynamic_sampling: true
   max_num_steps: 30
   max_num_epochs: 1
   val_at_start: false

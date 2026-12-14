@@ -194,9 +194,14 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
   [[ "$(r grpo.val_period)" == 0 ]] && ! on grpo.val_at_start && ! on grpo.val_at_end \
     || err "single controller has no validation: set grpo.val_period=0, grpo.val_at_start=false, grpo.val_at_end=false"
   # grpo.reward_shaping and grpo.reward_scaling run on the single controller at the pin (its advantage stage,
-  # NVIDIA-NeMo/RL #4882). The pin's single controller also has dynamic sampling (in_order sampler, no token capture),
-  # which no rl-infra task has run yet.
-  on grpo.use_dynamic_sampling && err "single controller: grpo.use_dynamic_sampling has not been run with this stack; set it to false"
+  # NVIDIA-NeMo/RL #4882). So does dynamic sampling: each slot of a step replaces a zero-variance group with a new prompt
+  # (NeMo-RL checks the rest at setup: in_order sampler, no token capture, grpo.dynamic_sampling_max_gen_batches).
+  # skip_zero_advantage_groups (patch 0074) drops those groups without refilling them; with both on it has nothing left
+  # to drop.
+  if on grpo.use_dynamic_sampling; then
+    [[ "$(r async_rl.sampler.name)" == in_order ]] || err "single controller: grpo.use_dynamic_sampling needs async_rl.sampler.name: in_order"
+    on grpo.skip_zero_advantage_groups && err "single controller: grpo.use_dynamic_sampling refills zero-variance groups; set grpo.skip_zero_advantage_groups: false"
+  fi
   if [[ "${backend}" == vllm ]]; then
     [[ "${colocated}" == false ]] || err "single controller needs vLLM on its own GPUs (policy.generation.colocated.enabled: false)"
     on policy.generation.vllm_cfg.async_engine || err "single controller needs policy.generation.vllm_cfg.async_engine: true"
