@@ -31,7 +31,17 @@ export TRACE_PARTITION="${PART}" TRACE_SBATCH_EXTRA="${QOS}" MIX_PARTITION="${PA
     EMA_PARTITION="${PART}" EMA_SBATCH_EXTRA="${QOS}" EXPORT_PARTITION="${PART}" EXPORT_SBATCH_EXTRA="${QOS}"
 STATE="${SFT_OUT}/ntp/rounds"; mkdir -p "${STATE}"
 JOBS="${STATE}/${ROUND}.jobs"
-run() { if [[ -n "${DRY_RUN:-}" ]]; then printf '[dry] %s\n' "$*" >&2; echo "DRY"; else "$@"; fi; }
+run() {   # DRY_RUN=1: print the command with the settings it gets from the environment, run nothing
+    if [[ -n "${DRY_RUN:-}" ]]; then
+        local v env=""
+        for v in RUN SFT_EXPORT PARTITION SBATCH_EXTRA AFTER NAME DUMP SRC OUT BASE_CKPT_DIR BASE_CKPT_ITER SFT_DATA_ROOT; do
+            [[ -n "${!v:-}" ]] && env+="${v}=${!v} "
+        done
+        printf '[dry] %s%s\n' "${env}" "$*" >&2; echo DRY
+    else
+        "$@"
+    fi
+}
 stage_on() { local order=(rl traces mix ntp export) s; for s in "${order[@]}"; do [[ "${s}" == "${START}" ]] && return 0; [[ "${s}" == "$1" ]] && return 1; done; return 1; }
 jobid() { grep -oE '(Submitted batch job|job) [0-9]+' | grep -oE '[0-9]+' | head -1; }
 echo "round ${ROUND}: M_k ${MODEL_HF} (HF), ${MODEL_MEGATRON} (Megatron); experts ${EXPERTS}; from stage ${START}" | tee -a "${JOBS}"
@@ -47,7 +57,7 @@ for task in ${EXPERTS}; do
     if stage_on rl; then
         out="$(RUN="${run_name}" SFT_EXPORT="${MODEL_HF}" PARTITION="${PART}" SBATCH_EXTRA="${QOS}" ${RL_SIZE:+SIZE="${RL_SIZE}"} \
             run bash run.sh "${task}" 2>&1 | tee /dev/stderr)"
-        rl_job="$(echo "${out}" | jobid || true)"; [[ "${out}" == DRY ]] && rl_job=DRY
+        rl_job="$(echo "${out}" | jobid || true)"; [[ "${out}" == *DRY ]] && rl_job=DRY
         [[ -n "${rl_job}" ]] || { echo "ERROR: no job id from run.sh ${task}" >&2; exit 1; }
         echo "rl ${expert}: job ${rl_job}, run ${run_name}" | tee -a "${JOBS}"
     fi
@@ -55,7 +65,7 @@ for task in ${EXPERTS}; do
         # shellcheck disable=SC2086
         out="$(AFTER="${rl_job/DRY/}" NAME="${ROUND}-${expert}" DUMP="${NEMO_RL_OUT:-${SCRATCH}/nemo-rl}/logs/${run_name}" \
             run bash "${BACKEND_DIR}/setup/traces.sh" ${TRACE_ARGS} 2>&1 | tee /dev/stderr)"
-        tj="$(echo "${out}" | jobid || true)"; [[ "${out}" == DRY ]] && tj=DRY
+        tj="$(echo "${out}" | jobid || true)"; [[ "${out}" == *DRY ]] && tj=DRY
         TRACE_JOBS+=("${tj}")
         echo "traces ${expert}: job ${tj}" | tee -a "${JOBS}"
     fi
@@ -73,7 +83,7 @@ if stage_on mix; then
         { print }'; } > "${spec}"
     after="$(IFS=:; echo "${TRACE_JOBS[*]-}" | sed 's/DRY//g; s/^:*//; s/:*$//')"
     out="$(AFTER="${after}" run bash "${BACKEND_DIR}/setup/mix.sh" "${spec}" 2>&1 | tee /dev/stderr)"
-    mix_job="$(echo "${out}" | jobid || true)"; [[ "${out}" == DRY ]] && mix_job=DRY
+    mix_job="$(echo "${out}" | jobid || true)"; [[ "${out}" == *DRY ]] && mix_job=DRY
     echo "mix: job ${mix_job}, spec ${spec}" | tee -a "${JOBS}"
 fi
 
@@ -86,7 +96,7 @@ if stage_on ntp; then
         run bash run.sh "${NTP_TASK}" 2>&1 | tee /dev/stderr)"
     ntp_job="$(echo "${out}" | grep -oE 'Submitted batch job [0-9]+' | grep -oE '[0-9]+' || true)"
     ema_job="$(echo "${out}" | grep -oE 'ema: job [0-9]+' | grep -oE '[0-9]+' || true)"
-    [[ "${out}" == DRY ]] && ntp_job=DRY
+    [[ "${out}" == *DRY ]] && ntp_job=DRY
     echo "ntp: job ${ntp_job}${ema_job:+, ema job ${ema_job}}, run ${NTP_RUN}" | tee -a "${JOBS}"
 fi
 
