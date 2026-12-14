@@ -20,6 +20,11 @@ SFT_V01_SRC=/capstor/store/cscs/swissai/infra01/hf-checkpoints/chonk-lc-16k-v0.1
 SFT_V01_NAME=chonk-lc-16k-v0.1-ep1-iter_0019374
 SFT_V02_SRC=/capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-16k-v0.2-iter_0018315
 SFT_V02_NAME=chonk-lc-16k-v0.2-iter_0018315
+# v0.3 iter_0017903: the SFT export trained at 131K (max_position_embeddings 131072); config.json is otherwise
+# identical to v0.2's, 51 shards, 202G, no MODELING_SOURCE (staged and converted like v0.1/v0.2). Used by the 128K
+# runs (CTX=131072, CP 16): its recipe and the 32-node layout are in run-v-24k.sh / run-agent-v.sh.
+SFT_V03_SRC=/capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903
+SFT_V03_NAME=chonk-lc-131k-v0.3-iter_0017903
 SFT_MODEL_SRC_ENV="${SFT_MODEL_SRC:-}"   # a source given by the caller wins for either checkpoint
 SFT_MODEL_SRC="${SFT_MODEL_SRC:-${SFT_V01_SRC}}"
 SFT_MODEL_DIR="${SCRATCH}/models/${SFT_V01_NAME}"
@@ -34,7 +39,8 @@ SFT_EDF_NAME="${SFT_EDF_NAME:-nemo-rl-apertus2-sft}"
 # Plan research/reports/2026-11-20-long-context-agent-runs-plan.md (workspace), user decisions 2026-11-20. The profile
 # follows CTX. Up to 24576 nothing changes: SFT v0.1, the task file's frame (thinking medium), its 6144 tokens per turn,
 # 30 turns, agent cap 1800 s, TTL 3600 s, no context parallelism, no memory cap. Above 24576:
-#   SFT_CKPT   v0.2 (else v0.1): the checkpoint, its recipe (20 nodes) and staged directory
+#   SFT_CKPT   v0.2 (else v0.1): the checkpoint, its recipe (20 nodes) and staged directory; v0.3 is the 131K
+#              SFT export for the 128K runs (RECIPE=...-tools-32n.yaml at CTX=131072)
 #   THINKING   high (else medium): policy.generation.system_prompt_file=envs/apertus2-system-high.json, the frame
 #              NeMo-RL's vLLM HTTP server builds for every Gym call (Terminus-2 and OpenCode alike); no budget
 #   CP         CTX/8192 (8 at 64K, 16 at 128K): trainer context parallelism, 8192 tokens per GPU as main measured;
@@ -76,7 +82,7 @@ long_ctx_defaults() {
     fi
     : "${KCP:=$(( CP > 4 ? 1 : 0 ))}" "${CAP:=}" "${NCCL_MIN:=}" "${MAX_NEW:=}" "${MAX_TURNS:=}" "${AGENT_CAP:=}" "${TTL:=}"
     local v
-    case "${SFT_CKPT}" in v0.1|v0.2) ;; *) echo "long_ctx_defaults: SFT_CKPT must be v0.1 or v0.2, not '${SFT_CKPT}'" >&2; return 1 ;; esac
+    case "${SFT_CKPT}" in v0.1|v0.2|v0.3) ;; *) echo "long_ctx_defaults: SFT_CKPT must be v0.1, v0.2 or v0.3, not '${SFT_CKPT}'" >&2; return 1 ;; esac
     case "${THINKING}" in high|medium) ;; *) echo "long_ctx_defaults: THINKING must be high or medium, not '${THINKING}'" >&2; return 1 ;; esac
     for v in KCP MASK_AGENT_TIMEOUT MASK_OVERFLOW; do
         [[ "${!v}" == [01] ]] || { echo "long_ctx_defaults: ${v} must be 0 or 1, not '${!v}'" >&2; return 1; }
@@ -94,6 +100,8 @@ long_ctx_defaults() {
               SFT_RECIPE_20N="${ROOT}/recipes/apertus2-chonk-sft19374-alps-vllm-adamw-tools-20n.yaml" ;;
         v0.2) SFT_MODEL_SRC="${SFT_MODEL_SRC_ENV:-${SFT_V02_SRC}}" SFT_MODEL_DIR="${SCRATCH}/models/${SFT_V02_NAME}"
               SFT_RECIPE_20N="${ROOT}/recipes/apertus2-chonk-sftv02-alps-vllm-adamw-tools-20n.yaml" ;;
+        v0.3) SFT_MODEL_SRC="${SFT_MODEL_SRC_ENV:-${SFT_V03_SRC}}" SFT_MODEL_DIR="${SCRATCH}/models/${SFT_V03_NAME}"
+              SFT_RECIPE_20N="${ROOT}/recipes/apertus2-chonk-sft17903-alps-vllm-adamw-tools-20n.yaml" ;;
     esac
 }
 

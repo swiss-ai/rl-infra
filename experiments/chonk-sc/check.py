@@ -313,8 +313,11 @@ if AV:
     av_cp, av_kcp = knob("CP", 1), knob("KCP", 0)
     av_max_new, av_turns = knob("MAX_NEW", 6144), knob("MAX_TURNS", 30)
     av_cap, av_ttl = knob("AGENT_CAP", 1800), knob("TTL", 3600)
-expect("cluster.num_nodes", cl["num_nodes"], (20 if av_ctx > 16384 else 12) if AV else 12)
-expect("vLLM nodes", gen_nodes, 4)
+# 128K (CTX=131072) runs the 32-node recipe (16 trainer + 16 vLLM) of
+# recipes/apertus2-chonk-sft17903-alps-vllm-adamw-tools-32n.yaml; 64K/24K keep 20/12 nodes and 4 vLLM nodes.
+av_nodes = (32 if av_ctx > 65536 else 20 if av_ctx > 16384 else 12) if AV else 12
+expect("cluster.num_nodes", cl["num_nodes"], av_nodes)
+expect("vLLM nodes", gen_nodes, 16 if AV and av_ctx > 65536 else 4)
 expect("vLLM TP/EP", (vl["tensor_parallel_size"], vl["expert_parallel_size"]), (1, 4))
 expect("vllm_cfg.async_engine", vl["async_engine"], True)
 expect("grpo.max_num_steps", g.max_num_steps, av_steps if AV else 3)

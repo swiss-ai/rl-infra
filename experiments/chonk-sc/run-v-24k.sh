@@ -53,11 +53,11 @@ fi
 STEPS="${STEPS:-20}"
 # run-v.sh reads PROMPTS (default 8)
 [[ -z "${PROMPTS:-}" ]] || export PROMPTS
-if [[ "${SFT_CKPT}" == v0.1 ]]; then
-    export RUN="${RUN:-sft19374-harbor-verified-ctx${CTX}-$(date +%Y%m%d-%H%M%S)}"
-else
-    export RUN="${RUN:-sftv02-harbor-verified-ctx${CTX}-$(date +%Y%m%d-%H%M%S)}"
-fi
+case "${SFT_CKPT}" in
+    v0.1) export RUN="${RUN:-sft19374-harbor-verified-ctx${CTX}-$(date +%Y%m%d-%H%M%S)}" ;;
+    v0.3) export RUN="${RUN:-sftv03-harbor-verified-ctx${CTX}-$(date +%Y%m%d-%H%M%S)}" ;;
+    *)    export RUN="${RUN:-sftv02-harbor-verified-ctx${CTX}-$(date +%Y%m%d-%H%M%S)}" ;;
+esac
 export JOB_TIME="${JOB_TIME:-08:00:00}"
 if [[ -z "${RECIPE:-}" ]]; then
     # the 20-node recipes: 16 trainer nodes, PP2, so 32 ranks per pipeline stage, data-parallel size 32 / CP

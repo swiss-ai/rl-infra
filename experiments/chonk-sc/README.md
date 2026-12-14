@@ -443,6 +443,14 @@ HANG_KILL_AFTER_S=14400 bash experiments/chonk-sc/run-v-24k.sh`, ~30 min). The c
 so every later run at CP 8 reuses it; the training model itself does get the overrides. Check it with
 `ls "$SCRATCH/huggingface/nemo_rl/"*<checkpoint name>*` (`iter_0000000`, `latest_checkpointed_iteration.txt`).
 
+At 128K (`CTX=131072`) the same profile gives CP 16 and KCP 1; the trainer keeps its 16 nodes (PP2, EP32,
+data-parallel size 2) and the vLLM side grows to 16 nodes, in
+`recipes/apertus2-chonk-sft17903-alps-vllm-adamw-tools-32n.yaml` (passed as `RECIPE`, since `agent_v_defaults` picks the
+20-node recipe for every CTX > 16384). Its checkpoint is the 131K SFT export `SFT_CKPT=v0.3` (`chonk-lc-131k-v0.3`
+iter_0017903): 51 shards, 202G, no modeling code, `config.json` identical to v0.2's except `max_position_embeddings`
+(131072). Stage and convert it once at CP 4 exactly as v0.2 (add `SFT_CKPT=v0.3` to the commands above); the 128K
+runs reuse the conversion, since the conversion directory depends only on the model path.
+
 ```bash
 CTX=65536 RUNS=ov bash experiments/chonk-sc/check.sh          # step 0 for both runs (SMOKE=1 for the smoke values)
 SMOKE=1 CTX=32768 NCCL_MIN=60 HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 bash experiments/chonk-sc/run-v-24k.sh  # once: conversion at CP 4

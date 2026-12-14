@@ -1,0 +1,18 @@
+# apertus2-chonk-sftv02-alps-vllm-adamw-tools-20n.yaml on the SFT v0.3 checkpoint (chonk-lc-131k-v0.3 iter_0017903),
+# trained at 131K context (max_position_embeddings 131072). Its config.json is identical to v0.2's in 54 of 55 keys
+# (only max_position_embeddings differs), the export carries no modeling code and has 51 shards, so stage_model.sh
+# copies its small files, links the shards and adds the hfconverter code (as for v0.1/v0.2). Used by
+# experiments/chonk-sc/run-v-24k.sh and
+# run-agent-v.sh at CTX > 24576 (context parallelism comes from the launchers' overrides, not from here). The first run
+# converts the checkpoint to Megatron (a new conversion directory); the 128K runs reuse it.
+defaults: apertus2-chonk-sftv02-alps-vllm-adamw-tools-20n.yaml
+
+# run.sh reads these two and cluster.num_nodes from this file itself (yq), not through the defaults
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903
+sft_stage_as: chonk-lc-131k-v0.3-iter_0017903
+
+cluster:
+  num_nodes: 20
+
+policy:
+  model_name: ${oc.env:SCRATCH}/models/chonk-lc-131k-v0.3-iter_0017903
