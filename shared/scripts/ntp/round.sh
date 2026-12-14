@@ -25,6 +25,10 @@ TRACE_ARGS="${TRACE_ARGS:---min-reward 1.0 --max-per-prompt 2}"
 MIX_TEMPLATE="${MIX_TEMPLATE:-shared/sft/mixes/minichonk-ntp-r0.yaml}"
 NTP_TASK="${NTP_TASK:-shared/sft/minichonk-ntp-r0.yaml}"
 START="${START:-rl}"
+# Every job of the round on highprio with the infra01 QOS highprio2 (never preemptable): PART and QOS replace them.
+PART="${PART:-highprio}"; QOS="${QOS:---qos=highprio2}"
+export TRACE_PARTITION="${PART}" TRACE_SBATCH_EXTRA="${QOS}" MIX_PARTITION="${PART}" MIX_SBATCH_EXTRA="${QOS}" \
+    EMA_PARTITION="${PART}" EMA_SBATCH_EXTRA="${QOS}" EXPORT_PARTITION="${PART}" EXPORT_SBATCH_EXTRA="${QOS}"
 STATE="${SFT_OUT}/ntp/rounds"; mkdir -p "${STATE}"
 JOBS="${STATE}/${ROUND}.jobs"
 run() { if [[ -n "${DRY_RUN:-}" ]]; then printf '[dry] %s\n' "$*" >&2; echo "DRY"; else "$@"; fi; }
@@ -41,7 +45,8 @@ for task in ${EXPERTS}; do
     TRACE_NAMES+=("${ROUND}-${expert}")
     rl_job=""
     if stage_on rl; then
-        out="$(RUN="${run_name}" SFT_EXPORT="${MODEL_HF}" ${RL_SIZE:+SIZE="${RL_SIZE}"} run bash run.sh "${task}" 2>&1 | tee /dev/stderr)"
+        out="$(RUN="${run_name}" SFT_EXPORT="${MODEL_HF}" PARTITION="${PART}" SBATCH_EXTRA="${QOS}" ${RL_SIZE:+SIZE="${RL_SIZE}"} \
+            run bash run.sh "${task}" 2>&1 | tee /dev/stderr)"
         rl_job="$(echo "${out}" | jobid || true)"; [[ "${out}" == DRY ]] && rl_job=DRY
         [[ -n "${rl_job}" ]] || { echo "ERROR: no job id from run.sh ${task}" >&2; exit 1; }
         echo "rl ${expert}: job ${rl_job}, run ${run_name}" | tee -a "${JOBS}"
@@ -77,7 +82,7 @@ NTP_RUN="ntp-${ROUND}-train"
 if stage_on ntp; then
     it="$(cat "${MODEL_MEGATRON}/latest_checkpointed_iteration.txt" 2>/dev/null || true)"
     out="$(RUN="${NTP_RUN}" BASE_CKPT_DIR="${MODEL_MEGATRON}" BASE_CKPT_ITER="${it}" SFT_DATA_ROOT="${MIX_NAME}" \
-        SBATCH_EXTRA="${SBATCH_EXTRA:-} ${mix_job:+--dependency=afterok:${mix_job/DRY/0}}" \
+        PARTITION="${PART}" SBATCH_EXTRA="${QOS} ${mix_job:+--dependency=afterok:${mix_job/DRY/0}}" \
         run bash run.sh "${NTP_TASK}" 2>&1 | tee /dev/stderr)"
     ntp_job="$(echo "${out}" | grep -oE 'Submitted batch job [0-9]+' | grep -oE '[0-9]+' || true)"
     ema_job="$(echo "${out}" | grep -oE 'ema: job [0-9]+' | grep -oE '[0-9]+' || true)"

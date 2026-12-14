@@ -61,7 +61,8 @@ echo "== DRY_RUN"
 DRY_RUN=1 bash "${BACKEND_DIR}/launch.sh" "${TASK}" | tail -n +1 | sed -n '1,25p'
 if [[ "${DEEP:-0}" == 1 ]]; then
     mkdir -p "${SFT_OUT}/logs"
-    sbatch --nodes=1 --time=00:30:00 --account="${ACCOUNT}" --partition="${CHECK_PARTITION:-debug}" \
+    read -r -a extra <<< "${CHECK_SBATCH_EXTRA:-}"   # e.g. CHECK_PARTITION=highprio CHECK_SBATCH_EXTRA=--qos=highprio2
+    sbatch ${extra[@]+"${extra[@]}"} --nodes=1 --time=00:30:00 --account="${ACCOUNT}" --partition="${CHECK_PARTITION:-debug}" \
         --job-name="sft-check-$(basename "${DATA}")" --output="${SFT_OUT}/logs/%x-%j.out" <<SBATCH
 #!/bin/bash
 srun --ntasks=1 --environment="${SFT_EDF}" python3 "${HERE}/check_mix.py" "${DATA}" --glob "${GLOB}" \
