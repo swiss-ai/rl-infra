@@ -24,4 +24,4 @@ patch kept its number, subject and author. Numbers with no patch: 0032 (NVIDIA-N
 scales) and 0050 (`megatron_cfg.distributed_timeout_minutes`) are upstream. 0073 and 0074 were rewritten for the pin's
 Single-Controller code (`rollout_checkpointing/`, `advantage_stage.py`); 0074 now also judges groups on the shaped
 rewards. 0075 on the old pin backports NVIDIA-NeMo/RL #4882, which this pin has; 0076 is the first patch made at this pin
-(vLLM preemptions). The next free number is 0077.
+(vLLM preemptions), 0077 the Apertus 2 token mask for vLLM 0.31. The next free number is 0078.

@@ -1,0 +1,182 @@
+From 8f2d92fe8c014943bdea84145bf52e19567e5481 Mon Sep 17 00:00:00 2001
+From: Elia Palme <elia.palme@cscs.ch>
+Date: Tue, 15 Dec 2026 14:23:40 +0100
+Subject: [PATCH] Apertus 2 format: forbid tokens by logit bias, not
+ allowed_token_ids
+
+vLLM 0.31 runs the model on Model Runner V2, which takes at most 1024
+allowed token IDs per request: with the ~200k allowed IDs of the Apertus 2
+format every request failed ("Too many allowed token IDs: 199944. The max
+size is 1024.") and killed the engines. The same constraint now goes in as a
+logit bias of -100 (the lowest vLLM's OpenAI server accepts) on the ~120
+forbidden tokens, which both model runners accept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ nemo_rl/data/apertus2_format.py               | 18 +++++++++++++
+ nemo_rl/models/generation/vllm/vllm_worker.py | 12 +++++----
+ .../generation/vllm/vllm_worker_async.py      |  2 +-
+ tests/unit/data/test_apertus2_format.py       | 10 ++++++++
+ .../models/generation/test_vllm_generation.py | 25 ++++++++++++++++++-
+ 5 files changed, 60 insertions(+), 7 deletions(-)
+
+diff --git a/nemo_rl/data/apertus2_format.py b/nemo_rl/data/apertus2_format.py
+index a92d3c0ef..8972ee36e 100644
+--- a/nemo_rl/data/apertus2_format.py
++++ b/nemo_rl/data/apertus2_format.py
+@@ -249,6 +249,24 @@ def allowed_token_ids(tokenizer_path: str) -> list[int]:
+     return [i for i in range(encoding.vocab_size) if i not in forbidden]
+ 
+ 
++# The bias that keeps vLLM from sampling a forbidden token: the lowest vLLM's OpenAI
++# server accepts (it clamps logit_bias to [-100, 100]), and far below any logit gap.
++FORBIDDEN_TOKEN_LOGIT_BIAS = -100.0
++
++
++def forbidden_logit_bias(tokenizer_path: str) -> dict[int, float]:
++    """Return a vLLM logit bias that keeps the model off the tokens it may not generate.
++
++    The same constraint as ``allowed_token_ids``, written as the short list: vLLM's
++    Model Runner V2 (the default from vLLM 0.31) takes at most 1024 allowed token IDs
++    or logit-bias entries per request, and Apertus 2 forbids about a hundred tokens
++    out of a vocabulary of about 200,000.
++    """
++    encoding = _get_encoding(tokenizer_path)
++    forbidden = sorted(set(encoding.generation_constraints.forbidden_token_ids))
++    return {int(i): FORBIDDEN_TOKEN_LOGIT_BIAS for i in forbidden}
++
++
+ def parse_output(
+     tokenizer_path: str, token_ids: list[int], *, truncated: bool
+ ) -> Apertus2Output:
+diff --git a/nemo_rl/models/generation/vllm/vllm_worker.py b/nemo_rl/models/generation/vllm/vllm_worker.py
+index a3133f85d..e6f03bff5 100644
+--- a/nemo_rl/models/generation/vllm/vllm_worker.py
++++ b/nemo_rl/models/generation/vllm/vllm_worker.py
+@@ -24,7 +24,7 @@ import ray
+ import torch
+ from transformers import AutoConfig
+ 
+-from nemo_rl.data.apertus2_format import APERTUS2_OUTPUT_FORMAT, allowed_token_ids
++from nemo_rl.data.apertus2_format import APERTUS2_OUTPUT_FORMAT, forbidden_logit_bias
+ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+ from nemo_rl.distributed.refit_watchdog import RefitAborted, is_refit_abort
+ from nemo_rl.distributed.virtual_cluster import (
+@@ -306,7 +306,7 @@ def _configure_nvfp4_pertoken_engine_kwargs(
+ class BaseVllmGenerationWorker:
+     # Set by _init_config; defaults for workers built without it (tests, chat-server hosts).
+     is_apertus2: bool = False
+-    allowed_token_ids: Optional[list[int]] = None
++    forbidden_logit_bias: Optional[dict[int, float]] = None
+     thinking_token_budget: Optional[int] = None
+ 
+     def __repr__(self) -> str:
+@@ -527,8 +527,10 @@ class BaseVllmGenerationWorker:
+         self.cfg = config
+         self.model_name = self.cfg["model_name"]
+         self.is_apertus2 = self.cfg.get("output_format") == APERTUS2_OUTPUT_FORMAT
+-        self.allowed_token_ids = (
+-            allowed_token_ids(self.model_name) if self.is_apertus2 else None
++        # The forbidden tokens as a logit bias, not the allowed ones as allowed_token_ids:
++        # vLLM's Model Runner V2 takes at most 1024 of either per request.
++        self.forbidden_logit_bias = (
++            forbidden_logit_bias(self.model_name) if self.is_apertus2 else None
+         )
+         self.thinking_token_budget: Optional[int] = self.cfg.get(
+             "thinking_token_budget"
+@@ -936,7 +938,7 @@ class BaseVllmGenerationWorker:
+             include_stop_str_in_output=True,
+             bad_words=self.cfg.get("bad_words"),
+             ignore_eos=self.cfg.get("ignore_eos", False),
+-            allowed_token_ids=self.allowed_token_ids,
++            logit_bias=self.forbidden_logit_bias,
+             thinking_token_budget=self.thinking_token_budget,
+         )
+ 
+diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+index c109cceff..241e0e439 100644
+--- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
++++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+@@ -2307,7 +2307,7 @@ class VllmAsyncGenerationWorkerImpl(
+             request.min_p = 0.0
+             request.repetition_penalty = 1.0
+             if worker_self.is_apertus2:
+-                request.allowed_token_ids = worker_self.allowed_token_ids
++                request.logit_bias = worker_self.forbidden_logit_bias
+                 request.thinking_token_budget = worker_self.thinking_token_budget
+ 
+             try:
+diff --git a/tests/unit/data/test_apertus2_format.py b/tests/unit/data/test_apertus2_format.py
+index 7ce2e8714..c9ab91f4a 100644
+--- a/tests/unit/data/test_apertus2_format.py
++++ b/tests/unit/data/test_apertus2_format.py
+@@ -49,6 +49,7 @@ from nemo_rl.data.apertus2_format import (  # noqa: E402
+     TruncatedBurstError,
+     allowed_token_ids,
+     encode_chat_prompt,
++    forbidden_logit_bias,
+     encode_prompt,
+     extend_chat_prompt,
+     frame_metrics,
+@@ -391,6 +392,15 @@ def test_allowed_ids_keep_the_output_controls_and_block_other_specials(encoding)
+     assert len(allowed) == encoding.vocab_size - 120
+ 
+ 
++def test_forbidden_logit_bias_is_the_complement_of_the_allowed_ids(encoding):
++    bias = forbidden_logit_bias(TOKENIZER)
++    allowed = set(allowed_token_ids(TOKENIZER))
++    assert set(bias) == set(range(encoding.vocab_size)) - allowed
++    assert set(bias.values()) == {-100.0}
++    # vLLM's Model Runner V2 takes at most 1024 logit-bias entries per request.
++    assert len(bias) <= 1024
++
++
+ def test_parse_splits_frames(encoding):
+     tokens = encoding.encode_items(
+         [Think(payload="Add."), Claim(payload="42"), Reply(payload="It is 42."), Wait()]
+diff --git a/tests/unit/models/generation/test_vllm_generation.py b/tests/unit/models/generation/test_vllm_generation.py
+index 7a2fd0311..f1b2e9cdc 100644
+--- a/tests/unit/models/generation/test_vllm_generation.py
++++ b/tests/unit/models/generation/test_vllm_generation.py
+@@ -905,7 +905,7 @@ def test_sampling_params_preserve_bad_words():
+         "bad_words": ["<image>", "<img>"],
+         "ignore_eos": False,
+     }
+-    worker.allowed_token_ids = None
++    worker.forbidden_logit_bias = None
+     worker.thinking_token_budget = None
+     worker.SamplingParams = lambda **kwargs: kwargs
+ 
+@@ -917,6 +917,29 @@ def test_sampling_params_preserve_bad_words():
+     assert sampling_params["bad_words"] == ["<image>", "<img>"]
+ 
+ 
++def test_sampling_params_forbid_apertus2_tokens_by_logit_bias():
++    # vLLM's Model Runner V2 takes at most 1024 allowed token IDs, so the Apertus 2
++    # constraint goes in as a bias on the forbidden tokens.
++    worker = object.__new__(VllmGenerationWorkerImpl)
++    worker.cfg = {
++        "top_k": None,
++        "temperature": 1.0,
++        "top_p": 1.0,
++        "max_new_tokens": 128,
++        "stop_token_ids": None,
++        "ignore_eos": False,
++    }
++    worker.forbidden_logit_bias = {0: -100.0, 7: -100.0}
++    worker.thinking_token_budget = 64
++    worker.SamplingParams = lambda **kwargs: kwargs
++
++    sampling_params = worker._build_sampling_params(greedy=False, stop_strings=None)
++
++    assert sampling_params["logit_bias"] == {0: -100.0, 7: -100.0}
++    assert "allowed_token_ids" not in sampling_params
++    assert sampling_params["thinking_token_budget"] == 64
++
++
+ def test_vllm_latest_metric_drain_prunes_worker_histories():
+     worker = object.__new__(VllmAsyncGenerationWorkerImpl)
+     worker.cfg = {"vllm_cfg": {"enable_vllm_metrics_logger": True}}
+-- 
+2.39.3 (Apple Git-146)
+
