@@ -1,0 +1,19 @@
+# apertus2-chonk-sftv02-alps-vllm-adamw-tools-20n.yaml with the vLLM side quadrupled: the same 16 trainer nodes
+# plus 16 vLLM nodes instead of 4, for the 128K control (CTX=131072, context parallelism 16) on the SFT v0.2
+# checkpoint (trained at 16K). The counterpart of apertus2-chonk-sft17903-alps-vllm-adamw-tools-32n.yaml for the
+# checkpoint-vs-window 2x2 (v0.2@64K, v0.3@64K, v0.3@128K, v0.2@128K), all with data.shuffle=false.
+defaults: apertus2-chonk-sftv02-alps-vllm-adamw-tools-20n.yaml
+
+# run.sh reads these two and cluster.num_nodes from this file itself (yq), not through the defaults
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-16k-v0.2-iter_0018315
+sft_stage_as: chonk-lc-16k-v0.2-iter_0018315
+
+cluster:
+  num_nodes: 32
+
+policy:
+  model_name: ${oc.env:SCRATCH}/models/chonk-lc-16k-v0.2-iter_0018315
+  generation:
+    colocated:
+      resources:
+        num_nodes: 16
