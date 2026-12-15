@@ -16,8 +16,8 @@ set -euo pipefail
 # What every job needs and this image build lacks (the image's own Chonk example installs the same,
 # alps-extended-images#64):
 PKGS=(
-    # nemo_rl.telemetry imports nemo.lens; rev = the clone's pyproject.toml pin
-    "nemo-lens[sdk] @ git+https://github.com/NVIDIA-NeMo/Lens.git@b85578fc2b736a1804705e537001b5f45e9c715d"
+    # nemo_rl.telemetry imports nemo.lens (span_attributes since 4ffad65); rev = the clone's pyproject.toml pin
+    "nemo-lens[sdk] @ git+https://github.com/NVIDIA-NeMo/Lens.git@4d045c03186b90afdc815db46b671f6a21bc7e98"
     # NeMo-RL's dataset registry imports the audio datasets at module level
     soundfile==0.13.1
 )

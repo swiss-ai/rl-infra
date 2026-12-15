@@ -353,9 +353,10 @@ mkdir -p "${OUT}/configs"
 # --- runtime overlays (pydeps.sh)
 # The extra Python packages of a job: the task's `pydeps:` list, flash-linear-attention for KCP, what NeMo Gym needs for a Gym `script:`
 # (PYDEPS_GYM_PKGS, backends/nemo-rl/env/stack.env) and apertus-common for the Apertus 2 message format. Each package list gets a
-# directory of its own, named after it: overlays live on scratch, shared by all of your jobs, and pydeps.sh
-# replaces one whose list changed, so a job never sees packages it did not ask for or an overlay another
-# launch is rebuilding.
+# directory of its own, named after it and after pydeps.sh (which holds the packages every job gets, pinned to
+# the NeMo-RL commit): overlays live on scratch, shared by all of your jobs, and pydeps.sh replaces one whose
+# list changed, so a job never sees packages it did not ask for or an overlay another launch is rebuilding, and
+# a checkout at another NeMo-RL pin never rebuilds this one's.
 mapfile -t PKGS < <(yq r "${TMP}/task.yaml" 'pydeps[*]' 2>/dev/null | sed '/^null$/d;/^$/d')
 PKGS+=(${KCP_PKGS[@]+"${KCP_PKGS[@]}"})
 [[ -z "${TASK_SCRIPT}" ]] || export SCRIPT="${TASK_SCRIPT}"
@@ -377,9 +378,7 @@ if [[ "$(cfg policy.generation.output_format)" == apertus2 ]]; then
     export PYDEPS_APERTUS2="${SCRATCH}/nemo-rl-apertus2/apertus-common-${APERTUS_COMMON_COMMIT:0:9}"
     PYDEPS_PKGS_PY313="${PYDEPS_APERTUS2}"
 fi
-if [[ -n "${PYDEPS_PKGS}${PYDEPS_PKGS_PY313}" ]]; then
-    PYDEPS="${SCRATCH}/nemo-rl-apertus2/pydeps-$(printf '%s %s' "${PYDEPS_PKGS}" "${PYDEPS_PKGS_PY313}" | sha1sum | cut -c1-10)"
-fi
+PYDEPS="${SCRATCH}/nemo-rl-apertus2/pydeps-$( { printf '%s %s' "${PYDEPS_PKGS}" "${PYDEPS_PKGS_PY313}"; cat "${BACKEND_DIR}/job/pydeps.sh"; } | sha1sum | cut -c1-10)"
 export PYDEPS PYDEPS_PKGS PYDEPS_PKGS_PY313
 
 # A recipe on an SFT checkpoint names its export (absolute, or relative to $SCRATCH; a symlink to an
