@@ -1,0 +1,46 @@
+# S30: a random 30 % of the chonk-sft-v0.4 training mix (v0.4-chonk-131k-v1, apertus-program #1424) from every
+# dataset, each conversation at most once, at full length (up to 131,072 tokens): the SFT data of the KDA 5B runs
+# (shared/sft/kda5b-s30.yaml). Datasets that v0.4 trained twice give 60 % of their staged tokens, code 30 %, Lean
+# 30 % of its v0.4 subsample (7.593B). One part per dataset, for one named validation loss each (up to 2M tokens of
+# its staging validation split). Build: bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/kda5b-s30.yaml
+name: kda5b-s30
+seed: 42
+split: train
+seq_len: 131072
+validation: {split: validation, max_tokens: 2000000}
+source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.4/tokenized
+reference: code
+parts:
+  code:
+    datasets:
+      code__swe_terminal_agent80_50b_v1: {tokens: 15004432150}
+  stem:
+    tokens: 10611690631
+    datasets: {stem__stem_sft_v04_v2: {}}
+  tool:
+    tokens: 3516102228
+    datasets: {tool_use__cold_start_sft_v3: {}}
+  lean:
+    tokens: 2277900000
+    datasets: {lean__chonk_v04_all_v1: {}}
+  chat:
+    tokens: 1624020599
+    datasets: {chat__chat_sft_v1: {}}
+  medical:
+    tokens: 1021227326
+    datasets: {medical__cold_start_sft_v7: {}}
+  search:
+    tokens: 509309207
+    datasets: {web_search__cold_start_sft_v3: {}}
+  if:
+    tokens: 201037461
+    datasets: {instruction_following__ifgym_v04_v2: {}}
+  factuality:
+    tokens: 99950849
+    datasets: {factuality__cold_start_sft_v5: {}}
+  safety:
+    tokens: 16710689
+    datasets: {safety__msafetemp_30k_v1: {}}
+  perturbed:
+    tokens: 14474900
+    datasets: {perturbed__atlas_text_sft_v1: {}}
