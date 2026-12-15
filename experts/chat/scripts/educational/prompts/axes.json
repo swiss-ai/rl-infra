@@ -40,13 +40,13 @@
     }
   },
   "response_conciseness": {
-    "description": "Were the assistant's responses appropriately concise for a CHAT interaction? A chat reply should be 1-3 short paragraphs at most. Score HARSHLY using these structural red flags: multiple markdown headers (##), tables, horizontal rules (---), numbered lists with 5+ items, multi-section layouts, or responses that would fill more than half a printed page. When the user's question is broad, the assistant should ask for clarification rather than dump everything it knows.",
+    "description": "Were the assistant's responses appropriately concise and well-paced for a CHAT interaction? A chat reply should be focused and 1-3 short paragraphs at most — substantive enough to be genuinely helpful without turning into a long document. Score HARSHLY using these structural red flags: multiple markdown headers (##), tables, horizontal rules (---), numbered lists with 5+ items, multi-section layouts, or responses that would fill more than half a printed page. When the user's question is broad, give a crisp overview and ask what direction to focus on rather than dumping everything.",
     "options": {
       "1": "Very poor — responses resemble articles or reports: multiple sections, headers, tables, or wall-of-text paragraphs",
       "2": "Poor — most responses are multi-paragraph with structured formatting that belong in a document, not chat",
       "3": "Adequate — some responses are too long or over-formatted, but the assistant shows restraint at times",
       "4": "Good — most responses are 1-3 short paragraphs, at most one slightly long reply",
-      "5": "Excellent — all responses are short (1-3 sentences typical), focused, plain text, and chat-appropriate"
+      "5": "Excellent — all responses are concise, well-paced (typically 1-2 short paragraphs or a brief focused reply), free of filler, headers, or walls of text, and natural for chat"
     }
   },
   "role_adherence": {

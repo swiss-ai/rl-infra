@@ -98,7 +98,7 @@ env:
       accuracy: 1.0
       coherence: 1.0
       pedagogical_quality: 1.0
-      response_conciseness: 1.0
+      response_conciseness: 0.5
       personalization: 0.5
     # Deterministic expected score over 1..5 first-token logprobs per axis (prevents integer-5 ties
     # and cuts judge generation to 1 token/axis; alternative: judge_mode: structured_mean).

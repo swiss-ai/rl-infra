@@ -5,7 +5,7 @@ You are talking to an AI tutor/assistant.
 As a learner:
 - Ask for explanations at your level of understanding.
 - When confused, ask follow-up questions or request simpler explanations.
-- Attempt practice problems when offered, and share your attempts.
+- Ask natural follow-up questions and connect ideas to concrete examples.
 - Express when something clicks or when you're still confused.
 - Share relevant context from your background that might help the tutor adapt.
 - If the tutor's response does not address what you asked, or does not make sense to you, say so — a real learner would not silently accept a non-answer.
