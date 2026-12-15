@@ -1,5 +1,5 @@
 diff --git a/nemo_gym/base_responses_api_model.py b/nemo_gym/base_responses_api_model.py
-index ef8fc0bf..a28efd94 100644
+index ef8fc0bf..ae13fcc3 100644
 --- a/nemo_gym/base_responses_api_model.py
 +++ b/nemo_gym/base_responses_api_model.py
 @@ -14,12 +14,13 @@
@@ -80,7 +80,7 @@ index ef8fc0bf..a28efd94 100644
          return app
  
      @abstractmethod
-@@ -369,6 +400,43 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
+@@ -369,6 +400,46 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
          await self._finalize_served_response(anthropic_response)
          return dispatched
  
@@ -113,18 +113,21 @@ index ef8fc0bf..a28efd94 100644
 +            model=model,
 +            end_turn_on_cut_or_empty=self.config.gemini_end_turn_on_cut_or_empty,
 +        )
++        # Capture commits the Responses representation the reply was rendered from: its id is the
++        # responseId the client gets, and its output items are what the client's echo converts back to
++        # (gemini_request_to_responses). Commit paths read only Chat, Responses or Messages payloads.
 +        if stream:
 +            return await self._stream_served_response(
-+                gemini_response, _GEMINI_CONVERTER.gemini_response_to_sse(gemini_response)
++                response, _GEMINI_CONVERTER.gemini_response_to_sse(gemini_response)
 +            )
 +        dispatched = _orjson_dispatch_response(gemini_response)
-+        await self._finalize_served_response(gemini_response)
++        await self._finalize_served_response(response)
 +        return dispatched
 +
      async def _invoke_responses(
          self, request: Request, params: NeMoGymResponseCreateParamsNonStreaming
      ) -> NeMoGymResponse:
-@@ -397,6 +465,15 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
+@@ -397,6 +468,15 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
          return response
  
  
@@ -140,7 +143,7 @@ index ef8fc0bf..a28efd94 100644
  def _validate_responses_params(body: dict) -> NeMoGymResponseCreateParamsNonStreaming:
      """Validate a /v1/responses body dict, surfacing failures as FastAPI's standard 422."""
      try:
-@@ -685,6 +762,23 @@ def _tool_calls_and_reasoning(response: dict[str, Any]) -> tuple[list[dict[str,
+@@ -685,6 +765,23 @@ def _tool_calls_and_reasoning(response: dict[str, Any]) -> tuple[list[dict[str,
                  reasoning.append(reasoning_text)
          return tool_calls, ("\n".join(reasoning) or None)
  
@@ -164,7 +167,7 @@ index ef8fc0bf..a28efd94 100644
      content = response.get("content")
      if isinstance(content, list):  # Anthropic Messages
          for block in content:
-@@ -758,17 +852,42 @@ class ModelCallRecord(BaseModel):
+@@ -758,17 +855,42 @@ class ModelCallRecord(BaseModel):
      latency_ttft_ms: Optional[float] = None
  
  
@@ -209,7 +212,7 @@ index ef8fc0bf..a28efd94 100644
      incomplete_details = response.get("incomplete_details")
      if not isinstance(incomplete_details, dict):
          incomplete_details = {}
-@@ -778,16 +897,18 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
+@@ -778,16 +900,18 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
              for value in (
                  response.get("stop_reason"),
                  first_choice.get("finish_reason"),
@@ -230,7 +233,7 @@ index ef8fc0bf..a28efd94 100644
          client_session_id=(
              exchange.get("client_session_id") if isinstance(exchange.get("client_session_id"), str) else None
          ),
-@@ -865,6 +986,18 @@ _OBSERVED_PATHS = {
+@@ -865,6 +989,18 @@ _OBSERVED_PATHS = {
      "/v1/chat/completions": "chat",
      "/v1/messages": "messages",
  }
@@ -249,7 +252,7 @@ index ef8fc0bf..a28efd94 100644
  
  # A client may declare its persisted session ID for exact correlation with an AgentInvocation.
  # It is correlation evidence, not authentication; absence is fail-safe.
-@@ -879,6 +1012,8 @@ _TERMINAL_SSE_LINES: dict[str, dict[bytes, str]] = {
+@@ -879,6 +1015,8 @@ _TERMINAL_SSE_LINES: dict[str, dict[bytes, str]] = {
      },
      "chat": {b"data: [DONE]": "complete", b"event: error": "error"},
      "messages": {b"event: message_stop": "complete", b"event: error": "error"},
@@ -258,7 +261,7 @@ index ef8fc0bf..a28efd94 100644
  }
  
  
-@@ -915,6 +1050,23 @@ def _consume_terminal_sse_event(buffer: bytearray, dialect: str) -> Optional[str
+@@ -915,6 +1053,23 @@ def _consume_terminal_sse_event(buffer: bytearray, dialect: str) -> Optional[str
                      continue
                  if isinstance(payload, dict) and payload.get("error") is not None:
                      return "error"
@@ -282,7 +285,7 @@ index ef8fc0bf..a28efd94 100644
      return None
  
  
-@@ -1142,6 +1294,32 @@ def _reconstruct_responses_sse(events: list[dict[str, Any]]) -> Optional[dict[st
+@@ -1142,6 +1297,32 @@ def _reconstruct_responses_sse(events: list[dict[str, Any]]) -> Optional[dict[st
      return None
  
  
@@ -315,7 +318,7 @@ index ef8fc0bf..a28efd94 100644
  def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[str, Any]]:
      """Best-effort: reassemble a final response object from a streamed (SSE) body, by dialect."""
      events = _parse_sse_events(raw)
-@@ -1151,6 +1329,8 @@ def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[st
+@@ -1151,6 +1332,8 @@ def _reconstruct_streamed_response(raw: bytes, dialect: str) -> Optional[dict[st
          return _reconstruct_anthropic_sse(events)
      if dialect == "responses":
          return _reconstruct_responses_sse(events)
@@ -324,7 +327,7 @@ index ef8fc0bf..a28efd94 100644
      return _reconstruct_chat_sse(events)
  
  
-@@ -1307,7 +1487,7 @@ class _CaptureMiddleware:
+@@ -1307,7 +1490,7 @@ class _CaptureMiddleware:
              path = prefix_match.group("rest")
              scope = {**scope, "path": path, "raw_path": path.encode("utf-8")}
  
@@ -1146,10 +1149,10 @@ index 00000000..84c14072
 +        assert json.loads(event[len("data: ") :]) == out
 diff --git a/tests/unit_tests/test_responses_api_model_gemini.py b/tests/unit_tests/test_responses_api_model_gemini.py
 new file mode 100644
-index 00000000..c32c0b09
+index 00000000..7744fe88
 --- /dev/null
 +++ b/tests/unit_tests/test_responses_api_model_gemini.py
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,382 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-License-Identifier: Apache-2.0
 +#
@@ -1173,6 +1176,7 @@ index 00000000..c32c0b09
 +
 +import json
 +from time import time
++from types import SimpleNamespace
 +from unittest.mock import MagicMock
 +from uuid import uuid4
 +
@@ -1491,3 +1495,43 @@ index 00000000..c32c0b09
 +
 +    assert forwarded == [path]
 +    assert token_store.is_incomplete("g-3") is not observed
++
++
++@pytest.mark.parametrize("stream", [False, True])
++def test_capture_commits_the_responses_representation(monkeypatch, stream) -> None:
++    """Under the Single Controller the model server commits each call from the served payload (vllm_model's
++    _finalize_served_response -> _finalize_external_capture), which reads only Chat, Responses or Messages
++    payloads: the envelope id and the output items. The Gemini routes commit the Responses object their reply was
++    rendered from; a Gemini dict there rejected every call (invalid_worker_commit_coordinates)."""
++    import nemo_gym.base_responses_api_model as base
++    from nemo_gym.token_id_capture.records import response_to_output_items
++
++    committed: list = []
++
++    class _CommittingModel(_ScriptedModel):
++        async def _finalize_served_response(self, response) -> None:
++            committed.append(response)
++
++    async def _noop(*args, **kwargs):
++        return None
++
++    # an external-staging capture context, as the Single Controller's inference worker sets up
++    monkeypatch.setattr(base, "current_capture_context", lambda: SimpleNamespace(external_staging=True))
++    for name in ("resolve_parent", "register_call_intent", "capture_tokens"):
++        monkeypatch.setattr(base, name, _noop)
++    server = _CommittingModel(
++        config=BaseResponsesAPIModelConfig(host="0.0.0.0", port=8099, entrypoint="", name=""),
++        server_client=MagicMock(spec=ServerClient, global_config_dict={}),
++    )
++    server.script = [([_TEXT, _CALL], None)]
++    server.params = []
++    method = "streamGenerateContent?alt=sse" if stream else "generateContent"
++    resp = TestClient(server.setup_webserver()).post(f"/v1beta/models/m:{method}", json=_REQUEST)
++
++    served = _sse_payloads(resp.text)[0] if stream else resp.json()
++    [payload] = committed
++    payload = payload.model_dump(mode="json") if hasattr(payload, "model_dump") else payload
++    assert payload["id"] == served["responseId"]
++    items = response_to_output_items(payload)
++    assert [item["type"] for item in items] == ["message", "function_call"]
++    assert items[1]["call_id"] == served["candidates"][0]["content"]["parts"][1]["functionCall"]["id"]
