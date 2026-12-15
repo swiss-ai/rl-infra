@@ -40,9 +40,9 @@ env:
             # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's
             # mounted mode, /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
             openhands_install: mounted
-            # THE ALT-PATH EXPERIMENT: the binary tree also at /alt/openhands/<version>/
+            # THE ALT-PATH EXPERIMENT: the binary tree also at /opt/rl-tools/openhands/alt/openhands/<version>/
             # (the auto-download test — does the image volume deliver the alternative path?)
-            openhands_install_dir: /alt/openhands/${oc.env:OPENHANDS_VERSION,1.66.0}
+            openhands_install_dir: /opt/rl-tools/openhands/alt/openhands/${oc.env:OPENHANDS_VERSION,1.66.0}
             openhands_timeout_sec: ${oc.decode:${oc.env:OPENHANDS_TIMEOUT_SEC,1740}}
             model_info:
               max_input_tokens: ${policy.max_total_sequence_length}
