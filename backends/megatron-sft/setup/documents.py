@@ -12,7 +12,8 @@ target, the envelope gets no loss, a document longer than the sequence is split 
 without continuation markers. The base and instruct tokenizers share every ordinary token (ids >= 124), so the base
 tokens are the payload's instruct tokens; special ids inside documents are handled as follows: PII placeholders
 24/25/26 (base) become 4/5/6 (instruct), and a document with any other id below 124 (e.g. base 10/11, which are
-`<|out|>`/`<|/out|>` in the instruct tokenizer) is dropped.
+`<|out|>`/`<|/out|>` in the instruct tokenizer) is dropped. With --drop-pii, documents with a PII placeholder are
+dropped as well (no remap).
 
 Output: <out>/<name>/train/tokens* and <out>/<name>/validation/tokens* (a disjoint held-out sample), report.json.
 Called by documents.sbatch (one CPU node); interleaved NTP rounds, docs/interleaved-ntp.md.
@@ -109,8 +110,8 @@ def _process_shard(task):
     tail = np.array([j["ids"]["in_end"]], dtype=np.int32)
     max_payload = j["seq_len"] - len(head) - len(tail)
     out = {False: ([], [], []), True: ([], [], [])}       # tokens, weights, lengths per split
-    counts = {"documents": 0, "dropped_special": 0, "dropped_empty": 0, "pii_documents": 0, "split_documents": 0,
-              "messages": 0, "payload_tokens": 0}
+    counts = {"documents": 0, "dropped_special": 0, "dropped_empty": 0, "dropped_pii": 0, "pii_documents": 0,
+              "split_documents": 0, "messages": 0, "payload_tokens": 0}
     for k in order:
         i = int(pick[k])
         start = int(pointers[i]) // dtype.itemsize
@@ -127,6 +128,9 @@ def _process_shard(task):
             values = set(np.unique(doc[special]).tolist())
             if not values <= set(PII_REMAP):
                 counts["dropped_special"] += 1
+                continue
+            if j["drop_pii"]:
+                counts["dropped_pii"] += 1
                 continue
             for old, new in PII_REMAP.items():
                 doc[doc == old] = new
@@ -218,6 +222,7 @@ def main():
     ap.add_argument("--min-tokens", type=int, default=16, help="drop shorter documents")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--workers", type=int, default=64)
+    ap.add_argument("--drop-pii", action="store_true", help="drop documents with a PII placeholder instead of remapping")
     args = ap.parse_args()
     assert args.loss_weight > 0, "a payload weight of 0 would train nothing"
 
@@ -245,7 +250,7 @@ def main():
     for d in (tmp, os.path.join(out, "train"), os.path.join(out, "validation")):
         os.makedirs(d, exist_ok=True)
     _JOB.update(seed=args.seed, ids=ids, header=header, seq_len=args.seq_len, loss_weight=float(args.loss_weight),
-                min_tokens=args.min_tokens, tmp=tmp)
+                min_tokens=args.min_tokens, tmp=tmp, drop_pii=bool(args.drop_pii))
     tasks = [(s, shards[s], int(n_train[s]), int(n_valid[s])) for s in range(len(shards))]
     results, counts = {}, {}
     t0 = time.time()
@@ -258,6 +263,7 @@ def main():
                 log(f"  {n}/{len(tasks)} shards, {counts['messages']:,} messages, {time.time() - t0:.0f} s")
     report = {"source": args.source, "shards": len(shards), "source_tokens": total, "seed": args.seed,
               "seq_len": args.seq_len, "loss_weight": args.loss_weight, "header_ids": header,
+              "drop_pii": bool(args.drop_pii),
               "requested_tokens": args.tokens, "requested_valid_tokens": args.valid_tokens, "counts": counts}
     for split in ("train", "validation"):
         parts = [results[s][split][0] for s in sorted(results) if results[s][split][0]]

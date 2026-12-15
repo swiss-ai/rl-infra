@@ -4,7 +4,8 @@
 #   NAME=tranche01-1b TOKENS=1e9 bash backends/megatron-sft/setup/documents.sh
 # Settings (environment): SOURCE (default: tranche_01 of the MegaChonk mixture, which MiniChonk's pretraining did not
 # read), TOKENS, VALID_TOKENS (4e6), SEQ_LEN (16384), LOSS_WEIGHT (1.0), SEED (42); NTP_DATA (default
-# ${SFT_OUT}/ntp); DOC_PARTITION, DOC_TIME. A mix takes the folder as a dataset `source`.
+# ${SFT_OUT}/ntp); DROP_PII=1 (drop documents with a PII placeholder instead of remapping it); WORKERS (64);
+# DOC_PARTITION, DOC_TIME. A mix takes the folder as a dataset `source`.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$(cd "${HERE}/.." && pwd)"
@@ -25,5 +26,5 @@ set -euo pipefail
 srun --ntasks=1 --cpus-per-task=\${SLURM_CPUS_ON_NODE} --environment="${SFT_EDF}" python3 "${HERE}/documents.py" \
     --source "${SOURCE}" --out "${OUT}" --name "${NAME}" --tokens "${TOKENS}" --valid-tokens "${VALID_TOKENS:-4e6}" \
     --seq-len "${SEQ_LEN:-16384}" --tokenizer "${TOKENIZER_MODEL}" --loss-weight "${LOSS_WEIGHT:-1.0}" \
-    --seed "${SEED:-42}" --workers "${WORKERS:-64}"
+    --seed "${SEED:-42}" --workers "${WORKERS:-64}" ${DROP_PII:+--drop-pii}
 SBATCH
