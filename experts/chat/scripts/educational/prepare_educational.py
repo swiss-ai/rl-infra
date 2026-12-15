@@ -195,17 +195,20 @@ def build_spec_row(
     if kind == "problem":
         problem_text = str(topic["problem"]).strip()
         learner_system = prompt_problem.format(**fields, problem=problem_text)
-        subject_text = None
-        answer_text = str(topic["answer"]).strip() if topic.get("answer") is not None else None
+        subject_text = ""
+        answer_text = str(topic["answer"]).strip() if topic.get("answer") is not None else ""
     elif kind == "subject":
         subject_text = str(topic.get("description") or topic.get("type") or "").strip()
         learner_system = prompt_subject.format(**fields, subject=subject_text)
-        problem_text = None
+        problem_text = ""
         ref_val = topic.get("reference")
-        answer_text = str(ref_val).strip() if ref_val is not None and str(ref_val).strip() else None
+        answer_text = str(ref_val).strip() if ref_val is not None and str(ref_val).strip() else ""
     else:
         raise ValueError(f"Unknown kind: {kind!r}")
 
+    # Emit concrete JSON types ("" for unset strings, -1.0 for unset floats) rather than null so
+    # HuggingFace datasets / PyArrow never infers a `null` column type on chunk 1 and fails casting
+    # later chunks ("TypeError: Couldn't cast array of type string to null").
     return {
         "row_id": row_id,
         "kind": kind,
@@ -216,26 +219,26 @@ def build_spec_row(
         "transfer_problem": (
             str(topic["transfer_problem"]).strip()
             if kind == "problem" and topic.get("transfer_problem") is not None
-            else None
+            else ""
         ),
         "transfer_answer": (
             str(topic["transfer_answer"]).strip()
             if kind == "problem" and topic.get("transfer_answer") is not None
-            else None
+            else ""
         ),
         "pre_solve_rate": (
             float(topic["pre_solve_rate"])
             if kind == "problem" and topic.get("pre_solve_rate") is not None
-            else None
+            else -1.0
         ),
         "pre_solve_rate_transfer_problem": (
             float(topic["pre_solve_rate_transfer_problem"])
             if kind == "problem" and topic.get("pre_solve_rate_transfer_problem") is not None
-            else None
+            else -1.0
         ),
         "subject": subject_text,
-        "subject_type": topic.get("type") if kind == "subject" else None,
-        "subject_domain": (topic.get("domain") or topic.get("source")) if kind == "subject" else None,
+        "subject_type": str(topic.get("type") or "") if kind == "subject" else "",
+        "subject_domain": str(topic.get("domain") or topic.get("source") or "") if kind == "subject" else "",
         "persona_name": persona_name,
         "persona_text": persona_text,
         "learner_system": learner_system,

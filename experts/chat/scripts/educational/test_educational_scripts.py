@@ -78,7 +78,9 @@ def test_behavioral_and_prepare_spec_rows() -> None:
     assert row_subj["kind"] == "subject"
     assert row_subj["locale"] == "en_US"
     assert "Algebra, functions, and graph interpretation" in row_subj["learner_system"]
-    assert row_subj["answer"] is None
+    assert row_subj["answer"] == ""
+    assert all(v is not None for v in row_subj.values())
+    assert all(v is not None for v in row_prob.values())
 
     row_openstax = prepare_educational.build_spec_row(
         kind="subject",
