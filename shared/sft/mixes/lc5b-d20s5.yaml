@@ -1,0 +1,54 @@
+# Cold-start NTP mix for the KDA 5B LC base (recipes/sft/lc5b.yaml), 80/20 in tokens: 20B tokens of pretraining
+# documents (setup/documents.sh NAME=tranche01-20b-131k-nopii: MegaChonk tranche_01, Apertus 2 `document` messages
+# of at most 131,072 tokens, documents with a PII placeholder dropped) and 5B tokens of SFT conversations: 14.3 % of
+# S30 (shared/sft/mixes/kda5b-s30.yaml) in every dataset, i.e. the S30 (and v0.4) proportions, at full length. Loss
+# weight 1 everywhere. One part per SFT dataset, for one named validation loss each (the S30 sets: same seed, same
+# 2M-token cap), and one for the held-out documents. The arms of handover/lc5b-coldstart-plan.md read this one
+# folder: I all parts (shared/sft/lc5b-i.yaml), B1 the document part (lc5b-b1.yaml), B2 the SFT parts (lc5b-b2.yaml).
+# Build: bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/lc5b-d20s5.yaml
+name: lc5b-d20s5
+seed: 42
+split: train
+seq_len: 131072
+validation: {split: validation, max_tokens: 2000000}
+source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.4/tokenized
+reference: documents
+parts:
+  documents:
+    loss_weight: 1.0
+    source: ${SCRATCH}/megatron-sft/ntp/documents
+    datasets:
+      tranche01-20b-131k-nopii: {}
+  code:
+    tokens: 2149835000
+    datasets: {code__swe_terminal_agent80_50b_v1: {}}
+  stem:
+    tokens: 1520443000
+    datasets: {stem__stem_sft_v04_v2: {}}
+  tool:
+    tokens: 503787000
+    datasets: {tool_use__cold_start_sft_v3: {}}
+  lean:
+    tokens: 326377000
+    datasets: {lean__chonk_v04_all_v1: {}}
+  chat:
+    tokens: 232690000
+    datasets: {chat__chat_sft_v1: {}}
+  medical:
+    tokens: 146321000
+    datasets: {medical__cold_start_sft_v7: {}}
+  search:
+    tokens: 72974000
+    datasets: {web_search__cold_start_sft_v3: {}}
+  if:
+    tokens: 28805000
+    datasets: {instruction_following__ifgym_v04_v2: {}}
+  factuality:
+    tokens: 14321000
+    datasets: {factuality__cold_start_sft_v5: {}}
+  safety:
+    tokens: 2394000
+    datasets: {safety__msafetemp_30k_v1: {}}
+  perturbed:
+    tokens: 2074000
+    datasets: {perturbed__atlas_text_sft_v1: {}}

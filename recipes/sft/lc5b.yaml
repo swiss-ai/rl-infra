@@ -1,0 +1,80 @@
+# KDA 5B LC 131k (user dtamayomela; W&B apertus/5b-lc; swiss-ai/pretrain branch megachonk,
+# launch/framework/sizes/megachonk/kda-5b-lc): the KDA 5B offline-KD base of recipes/sft/kda5b.yaml (iteration
+# 157,209, 8,192 tokens) extended to 131,072 tokens without KD at a constant LR of 1e-4 for every group: a 65k stage
+# (59.8B tokens), then a 131k stage (30B tokens, 4,768 steps at GBS 48), each with a fresh optimizer state.
+# Architecture unchanged: the model arguments are those of kda5b.yaml (CP 8, 16,384 tokens per GPU). Packing without
+# a cap on the messages per sequence (max_docs_per_bin 0): pretraining documents average about 870 tokens, about 150
+# per sequence of 131,072. Learning rates here: the SFT preset of kda5b-s30 (pretraining peak LRs x 0.03), constant,
+# no warm-up; a task sets its own. Trainer: the chonk-sft-v0.4 commit plus the entropy and perplexity logging commit.
+backend: megatron-sft
+base_checkpoint: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/megatron/5b/kda-5b-lc-131k
+base_iteration: 4768
+megatron_commit: a33a817160aad36bf4ed83db3c36abd22e6ff8b3
+nodes: 16
+job_time: "24:00:00"
+seq_len: 131072
+mbs: 1
+gbs: 32
+parallel: {tp: 1, pp: 1, ep: 4, cp: 8, cp_impl: kcp}
+epochs: 1
+lr:
+  schedule: constant
+  lr: 6.8412e-5
+  matrix: 3.40989e-4
+  gains: 6.8412e-5
+  min: 6.8412e-5
+  router: 6.8412e-5
+  warmup_fraction: 0.0
+qb_ema: 0.9
+save_interval: 100
+max_docs_per_bin: 0
+kda_env: KDA_USE_GATE_IN_KERNEL=1 KDA_FUSED_GATE=1 KDA_QK_L2NORM_IN_KERNEL=1 KDA_CONV1D_CUDA=1 KDA_FUSED_LOW_RANK_GATHER=1 KDA_ALOG_PER_CHANNEL=1 NTP_LOG_ENTROPY=1
+model_args:
+  - --num-layers 14
+  - --hidden-size 1280
+  - --ffn-hidden-size 6336
+  - --num-attention-heads 10
+  - --group-query-attention
+  - --num-query-groups 5
+  - --position-embedding-type rope
+  - --rotary-base 10000
+  - --make-vocab-size-divisible-by 256
+  - --normalization RMSNorm
+  - --qk-layernorm
+  - --untie-embeddings-and-output-weights
+  - --attention-backend auto
+  - --scale-embeddings-by-sqrt-hidden
+  - --residual-output-scaling
+  - --experimental-attention-variant kda
+  - --linear-attention-safe-output-gate
+  - --attention-output-gate
+  - "--linear-attention-freq ([1,1,1,0]*3+[1,0])"
+  - --no-rope-freq 1
+  - --linear-conv-kernel-dim 4
+  - --linear-key-head-dim 128
+  - --linear-value-head-dim 128
+  - --linear-num-key-heads 10
+  - --linear-num-value-heads 10
+  - --sssglu
+  - --sandwich-norm
+  - --enable-experimental
+  - --init-method-std 0.0279508
+  - --num-experts 256
+  - --moe-router-topk 8
+  - --moe-ffn-hidden-size 704
+  - --moe-shared-expert-intermediate-size 704
+  - --moe-latent-size 640
+  - "--moe-layer-freq ([0]*1+[1]*13)"
+  - --expert-tensor-parallel-size 1
+  - --moe-router-score-function sigmoid
+  - --moe-router-topk-scaling-factor 2.5
+  - --moe-router-dtype fp32
+  - --moe-router-load-balancing-type quantile_balancing
+  - --moe-router-quantile-balancing-method histogram
+  - --moe-aux-loss-coeff 0.0
+  - --moe-grouped-gemm
+  - --moe-permute-fusion
+  - --moe-token-dispatcher-type alltoall
+  - --moe-per-layer-logging
+  - --moe-router-violation-metrics mbs seq ep
+  - --moe-router-bias-metrics

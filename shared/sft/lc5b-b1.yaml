@@ -1,0 +1,26 @@
+# Arm B, stage 1 (continued pretraining) of handover/lc5b-coldstart-plan.md: the KDA 5B LC base
+# (recipes/sft/lc5b.yaml) on the document part of shared/sft/mixes/lc5b-d20s5.yaml only (the 20B tokens of arm I),
+# with arm I's LR, loss and validation sets. Stage 2 (shared/sft/lc5b-b2.yaml) starts from this run's last iterate.
+# Checkpoints every 500 steps (resume only; no EMA of this stage).
+#   RUN=lc5b-b1 PARTITION=highprio SBATCH_EXTRA="--qos=highprio2" bash run.sh shared/sft/lc5b-b1.yaml
+recipe: recipes/sft/lc5b.yaml
+wandb_project: apertus2-ntp-kda5b
+nodes: 16
+job_time: "12:00:00"
+gbs: 32
+save_interval: 500
+lr:
+  schedule: constant
+  lr: 6.8412e-5
+  matrix: 3.40989e-4
+  gains: 6.8412e-5
+  min: 6.8412e-5
+  router: 6.8412e-5
+  warmup_fraction: 0.0
+data:
+  root: lc5b-d20s5
+  glob: "documents__*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: /iopsstor/scratch/cscs/dmelikidze/megatron-sft/data/lc5b-d20s5/validation
+  interval: 100
