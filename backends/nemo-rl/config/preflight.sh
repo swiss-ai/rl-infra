@@ -71,6 +71,12 @@ for extra_nodes in $(r 'env.extra_judge_pools.*.num_nodes'); do
 done
 train_nodes=$(( train_nodes - judge_nodes ))
 megatron=$(r policy.megatron_cfg.enabled)
+# NeMo-RL 4ffad65 renamed dtensor_cfg to automodel_cfg and enables it by default; with Megatron on, a leftover
+# dtensor_cfg is ignored and both trainers end up enabled.
+[[ "${megatron}" == true && "$(r policy.automodel_cfg.enabled)" == true ]] \
+  && err "policy.megatron_cfg and policy.automodel_cfg are both enabled; set policy.automodel_cfg.enabled: false (dtensor_cfg is its old name)"
+[[ -n "$(r policy.dtensor_cfg)" && "$(r policy.dtensor_cfg)" != null ]] \
+  && err "policy.dtensor_cfg is renamed policy.automodel_cfg in NeMo-RL 4ffad65 (and _v2 is gone)"
 prompts=$(r grpo.num_prompts_per_step); gens=$(r grpo.num_generations_per_prompt)
 gbs=$(r policy.train_global_batch_size); maxlen=$(r policy.max_total_sequence_length)
 packing=$(r policy.sequence_packing.enabled)
@@ -270,7 +276,7 @@ fi
 # Refit chunking must agree on both sides of the weight broadcast. Megatron generation
 # inherits the trainer's env_vars unless mcore_generation_config.env_vars replaces them.
 for v in NRL_REFIT_BUFFER_MEMORY_RATIO NRL_REFIT_NUM_BUFFERS; do
-  t=$(r "policy.megatron_cfg.env_vars.$v"); [[ "${megatron}" == true ]] || t=$(r "policy.dtensor_cfg.env_vars.$v")
+  t=$(r "policy.megatron_cfg.env_vars.$v"); [[ "${megatron}" == true ]] || t=$(r "policy.automodel_cfg.env_vars.$v")
   if [[ "${backend}" == megatron ]]; then
     gv=$t; [[ -n "$(g env_vars)" ]] && gv=$(g "env_vars.$v")
   else

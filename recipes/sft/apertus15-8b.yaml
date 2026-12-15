@@ -43,8 +43,8 @@ policy:
   train_micro_batch_size: 1
   max_total_sequence_length: 16384
   precision: bfloat16
-  dtensor_cfg:
-    _v2: true
+  # NeMo-RL >= 4ffad65: dtensor_cfg with _v2 is automodel_cfg (the only mode left).
+  automodel_cfg:
     checkpoint:
       save_consolidated: final
     activation_checkpointing: true
