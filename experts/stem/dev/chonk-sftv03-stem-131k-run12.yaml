@@ -9,6 +9,11 @@
 #     fit next to an SFT job of 64 nodes and run 10). Run 9 (131K, 32 vLLM nodes) took about 24 minutes per step on
 #     average and 37 to 59 minutes per validation: 135 steps take more than the
 #     3-day job time, and a second submission continues from the last checkpoint.
+#   - host memory (user, 2026-12-14, after three crashes of job 4178045, two of them trainer nodes out of host
+#     memory): the train shards reach the trainer ranks without a private copy per rank (NeMo-RL patch 0073), and
+#     the trainer keeps off the Ray head node, which runs the driver and hosts a vLLM engine (env.train_off_head,
+#     NeMo-RL patch 0042). vLLM memory share (0.88) and checkpoints every 20 steps unchanged (user: "Don't touch
+#     gpu memory share. and save still at 20 steps").
 # What follows from the context (as run 9): run.sh sets context parallelism 16 with KCP (8,192 tokens per GPU) and
 # packs 131,072 tokens per micro-batch; an answer of 131K tokens takes about two hours to generate; validation numbers
 # are at a limit of 131,072 tokens.
@@ -130,6 +135,11 @@ data:
     env_name: math
 
 env:
+  # Trainer ranks off the Ray head node (NeMo-RL patch 0042: ray.sub gives every other node the "off_head"
+  # resource): the head, where the driver builds the whole batch, hosts a vLLM engine. Attempts 1 and 2 of job
+  # 4178045 put four trainer ranks next to the driver and that node ran out of host memory (user, 2026-12-14:
+  # "put it on the vllm node").
+  train_off_head: true
   # Math answers (DAPO, NuminaMath, chemistry): NeMo-RL's math environment, grading the claim frame of the output.
   math:
     reward_frame: claim

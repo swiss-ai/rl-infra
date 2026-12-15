@@ -1,0 +1,171 @@
+From 154c2bf90622405363eb4f2426cd3c0655b4b3fe Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Tue, 15 Dec 2026 00:47:34 +0100
+Subject: [PATCH] Policy.train: zero-copy train shards; bitwise-zero logprob
+ placeholders not sent
+
+lm_policy.train puts every data-parallel shard into the Ray object store once, and each rank of the
+shard (CP x TP x PP ranks, four per node) deserialized a private copy of the torch tensors: at 131,072
+tokens a shard is about 17 GB, held five times per trainer node at every step start (host memory
+crashes of run 12). The shards now travel as ZeroCopyShard: each contiguous CPU tensor is a flat uint8
+numpy view, carried out of band by pickle protocol 5; the worker rebuilds it as a view of the node's
+object store (one copy per node). Nothing writes into the shard on the worker: the microbatches are
+moved to the GPU (.to("cuda")) before any processing. prev_logprobs and reference_policy_logprobs are
+not sent when they are bitwise zero (the placeholders under force_on_policy_ratio and KL penalty 0);
+the worker gets a zero tensor of the same dtype and shape (a broadcast view). NRL_ZERO_COPY_TRAIN_SHARDS=0
+restores the previous transfer.
+---
+ nemo_rl/distributed/batched_data_dict.py | 104 +++++++++++++++++++++++
+ nemo_rl/models/policy/lm_policy.py       |  10 ++-
+ 2 files changed, 112 insertions(+), 2 deletions(-)
+
+diff --git a/nemo_rl/distributed/batched_data_dict.py b/nemo_rl/distributed/batched_data_dict.py
+index 054651d71..ff83a5606 100644
+--- a/nemo_rl/distributed/batched_data_dict.py
++++ b/nemo_rl/distributed/batched_data_dict.py
+@@ -1166,3 +1166,107 @@ class SlicedDataDict(BatchedDataDict):
+     """
+ 
+     pass
++
++
++# ---------------------------------------------------------------------------------------------
++# Zero-copy transfer of the training shards to the policy workers.
++#
++# lm_policy.train puts every data-parallel shard into the Ray object store once and every rank
++# of that shard's group (CP x TP x PP ranks, four per node) fetches it. Pickled as torch tensors,
++# each rank deserializes a private copy of the whole shard: at 131,072 tokens one shard is about
++# 17 GB, so a trainer node held it five times (object store + 4 ranks) at the start of every
++# step. ZeroCopyShard sends every contiguous CPU tensor as a flat uint8 numpy view instead:
++# pickle protocol 5 carries it out of band, Ray writes it into the object store once, and on the
++# worker numpy maps it from the node's object store without a copy; the tensors are rebuilt as
++# views of that shared, read-only memory. The rows are copied to the GPU microbatch by microbatch
++# (make_processed_microbatch_iterator moves each microbatch with .to("cuda") before any
++# processing), and nothing writes into the shard's CPU tensors before that.
++#
++# Keys in ZERO_COPY_ZERO_KEYS whose tensor is bitwise zero (the placeholders grpo.py builds with
++# torch.zeros_like when force_on_policy_ratio skips prev_logprobs and the reference model is not
++# loaded) are not sent: the worker gets a zero tensor of the same dtype and shape (a broadcast
++# view of one zero, no memory; .to("cuda") makes it a dense GPU tensor as before). A tensor with
++# any non-zero bit is sent as it is.
++# ---------------------------------------------------------------------------------------------
++ZERO_COPY_ZERO_KEYS = ("prev_logprobs", "reference_policy_logprobs")
++_SAME_SIZE_INT = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
++
++
++def _dtype_from_str(name: str) -> torch.dtype:
++    dtype = getattr(torch, name.split(".")[-1], None)
++    if not isinstance(dtype, torch.dtype):
++        raise ValueError(f"unknown torch dtype {name!r}")
++    return dtype
++
++
++def _is_bitwise_zero(t: torch.Tensor) -> bool:
++    """True if every bit of the (contiguous, floating-point, non-empty) tensor is zero."""
++    if (
++        t.numel() == 0
++        or not t.dtype.is_floating_point
++        or t.element_size() not in _SAME_SIZE_INT
++        or not t.is_contiguous()
++    ):
++        return False
++    return not bool(torch.any(t.reshape(-1).view(_SAME_SIZE_INT[t.element_size()])))
++
++
++def _rebuild_zero_copy_shard(
++    cls: type, attrs: dict[str, Any], items: list[tuple[str, str, Any]]
++) -> "BatchedDataDict":
++    import warnings
++
++    obj = cls.__new__(cls)
++    obj.__dict__.update(attrs)
++    data: dict[str, Any] = {}
++    with warnings.catch_warnings():
++        # The numpy arrays map the object store read-only; torch warns that its tensor may not
++        # be written. Nothing writes into the shard (see the comment above ZERO_COPY_ZERO_KEYS).
++        warnings.filterwarnings("ignore", message="The given NumPy array is not writable")
++        for key, kind, payload in items:
++            if kind == "tensor":
++                array, dtype_name, shape = payload
++                data[key] = (
++                    torch.from_numpy(array).view(_dtype_from_str(dtype_name)).reshape(shape)
++                )
++            elif kind == "zeros":
++                dtype_name, shape = payload
++                data[key] = torch.zeros((), dtype=_dtype_from_str(dtype_name)).expand(shape)
++            else:
++                data[key] = payload
++    obj.data = data
++    return obj
++
++
++class ZeroCopyShard:
++    """A train shard that unpickles as the same BatchedDataDict, its tensors read-only views."""
++
++    __slots__ = ("shard", "zero_keys")
++
++    def __init__(
++        self, shard: "BatchedDataDict", zero_keys: Sequence[str] = ZERO_COPY_ZERO_KEYS
++    ) -> None:
++        self.shard = shard
++        self.zero_keys = tuple(zero_keys)
++
++    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
++        shard = self.shard
++        attrs = {k: v for k, v in shard.__dict__.items() if k != "data"}
++        items: list[tuple[str, str, Any]] = []
++        for key, value in shard.data.items():
++            if (
++                isinstance(value, torch.Tensor)
++                and value.device.type == "cpu"
++                and not value.requires_grad
++                and value.is_contiguous()
++            ):
++                if key in self.zero_keys and _is_bitwise_zero(value):
++                    items.append((key, "zeros", (str(value.dtype), tuple(value.shape))))
++                else:
++                    array = value.reshape(-1).view(torch.uint8).numpy()
++                    items.append(
++                        (key, "tensor", (array, str(value.dtype), tuple(value.shape)))
++                    )
++            else:
++                items.append((key, "value", value))
++        return (_rebuild_zero_copy_shard, (type(shard), attrs, items))
+diff --git a/nemo_rl/models/policy/lm_policy.py b/nemo_rl/models/policy/lm_policy.py
+index f1fcc150b..7b513986e 100644
+--- a/nemo_rl/models/policy/lm_policy.py
++++ b/nemo_rl/models/policy/lm_policy.py
+@@ -29,6 +29,7 @@ from nemo_rl.distributed.batched_data_dict import (
+     DynamicBatchingArgs,
+     SequencePackingArgs,
+     SlicedDataDict,
++    ZeroCopyShard,
+ )
+ from nemo_rl.distributed.named_sharding import NamedSharding
+ from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
+@@ -902,7 +903,12 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
+                 input_lengths = shard["input_lengths"]
+                 self.flops_tracker.track_batch(input_lengths.tolist())
+ 
+-        # Train each shard in parallel
++        # Train each shard in parallel. The shards travel as ZeroCopyShard: the ranks on a node
++        # read the node's one copy in the object store instead of a private copy each
++        # (NRL_ZERO_COPY_TRAIN_SHARDS=0 sends plain torch tensors, as before).
++        send_data: list[Any] = sharded_data
++        if os.environ.get("NRL_ZERO_COPY_TRAIN_SHARDS", "1") != "0":
++            send_data = [ZeroCopyShard(shard) for shard in sharded_data]
+         with (
+             timer.time("policy_training/submit_training_futures")
+             if timer
+@@ -910,7 +916,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
+         ):
+             futures = self.worker_group.run_all_workers_sharded_data(
+                 "train",
+-                data=sharded_data,
++                data=send_data,
+                 in_sharded_axes=["data_parallel"],
+                 replicate_on_axes=[
+                     "context_parallel",
+-- 
+2.43.0
+
