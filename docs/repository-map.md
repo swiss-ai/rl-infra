@@ -120,7 +120,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `sft/mixes/chonk-v0.2-minichonk.yaml` | setup | Data-mix specification of MiniChonk's mix, built by `backends/megatron-sft/setup/mix.sh` |
 | `sft/minichonk-ntp-r0.yaml`, `minichonk-ntp-debug.yaml` | run | NTP phase of round 0 on MiniChonk (from SFT iteration 4,440; named validation per part; cosine, or constant LR with EMA); its debug run |
 | `sft/mixes/minichonk-ntp-r0.yaml`, `minichonk-ntp-debug.yaml` | setup | NTP mixes (parts layout): on-policy traces, pretraining documents (MegaChonk tranche_01), off-policy SFT replay, 1 : 1 : 1; the small debug mix |
-| `sft/kda5b-s30.yaml` | run | SFT of the KDA 5B offline-KD base on S30 at 131,072 tokens (16 nodes, CP 4): constant LR without warm-up, a checkpoint every 100 steps and an EMA of them afterwards; per-dataset validation with loss, perplexity and predictive entropy |
+| `sft/kda5b-s30.yaml` | run | SFT of the KDA 5B offline-KD base on S30 at 131,072 tokens (16 nodes, CP 8): constant LR without warm-up, a checkpoint every 100 steps and an EMA of them afterwards; per-dataset validation with loss, perplexity and predictive entropy |
 | `sft/mixes/kda5b-s30.yaml` | setup | S30: a random 30 % of the chonk-sft-v0.4 training mix from every dataset (34.9B tokens, full length), one part per dataset (parts layout) |
 
 ## `recipes/` (how to train: model and algorithm)
@@ -130,7 +130,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `chonk-sftv02.yaml` | run | The active recipe, one file on NeMo-RL's defaults: Chonk SFT v0.2; Megatron trainer (TP1 PP2 EP16, Adam lr 2e-6 constant, optimizer on CPU); vLLM FP8 (EP4 per node); async GRPO (512 x 16, one optimizer step, staleness 4, TIS 2.0) |
 | `megachonk.yaml` | template | MegaChonk pretraining checkpoint: TP4 PP8 EP16, vLLM TP4 EP32 replicas of 8 nodes, 4,096 tokens per GPU; no expert yet |
 | `sft/minichonk.yaml`, `sft/chonk.yaml`, `sft/megachonk.yaml` | run | SFT recipes for the Apertus SFT trainer (`backend: megatron-sft`): base checkpoint and iteration, layout, learning rates, model flags; MiniChonk 41,093 (4 nodes, 16K), Chonk 3,576 (16 nodes, 8K), MegaChonk 96,000 (64 nodes, 16K, its own trainer commit) |
-| `sft/kda5b.yaml` | run | SFT recipe of the KDA 5B offline-KD base (iteration 157,209; MiniChonk architecture, vocabulary divisible by 256, quantile balancing histogram) at 131,072 tokens with CP 4; trainer with the entropy-logging commit |
+| `sft/kda5b.yaml` | run | SFT recipe of the KDA 5B offline-KD base (iteration 157,209; MiniChonk architecture, vocabulary divisible by 256, quantile balancing histogram) at 131,072 tokens with CP 8; trainer with the entropy-logging commit |
 | `sft/apertus15-8b.yaml` | run | Apertus 1.5 8B base through NeMo-RL SFT (`backend: nemo-rl-sft`) |
 | `README.md` | doc | What a recipe is, the active ones, how to add a variant |
 | `archive/*.yaml` (34) | history | Recipes of earlier runs as they were (pretraining checkpoint, SFT v0.1 / 19374 / v0.2, MegaChonk, AdamW or Muon, judge-node layouts); archived task files and launchers use them |

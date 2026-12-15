@@ -2,8 +2,9 @@
 # 256 experts top-8; KDA:softmax 3:1, GQA, per-channel A_log) at iteration 157,209 (989B tokens at 8,192, LR decayed
 # to 1e-4), fine-tuned with the Apertus SFT trainer at the full chonk-sft-v0.4 render length (131,072). Differences
 # from recipes/sft/minichonk.yaml, taken from the base run's arguments: vocabulary padded to a multiple of 256
-# (200,192 rows), quantile-balancing estimator `histogram`, no separate router LR. Context parallelism 4 (32,768
-# tokens per GPU, KDA kcp). Learning rates: pretraining LR / 10. Trainer: the chonk-sft-v0.4 commit plus the
+# (200,192 rows), quantile-balancing estimator `histogram`, no separate router LR. Context parallelism 8 (16,384
+# tokens per GPU as in MiniChonk SFT at 16K, KDA kcp; CP 4 ran out of memory in the fused cross entropy).
+# Learning rates: pretraining LR / 10. Trainer: the chonk-sft-v0.4 commit plus the
 # entropy and perplexity logging commit (local branch ntp-entropy, a33a81716; NTP_LOG_ENTROPY=1). The base is a copy
 # of ahuang's checkpoint on capstor.
 backend: megatron-sft
@@ -15,7 +16,7 @@ job_time: "24:00:00"
 seq_len: 131072
 mbs: 1
 gbs: 32
-parallel: {tp: 1, pp: 1, ep: 4, cp: 4, cp_impl: kcp}
+parallel: {tp: 1, pp: 1, ep: 4, cp: 8, cp_impl: kcp}
 epochs: 1
 lr:
   lr: 2.2804e-4
