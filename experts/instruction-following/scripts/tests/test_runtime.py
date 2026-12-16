@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
 import runtime
@@ -93,6 +94,43 @@ class RuntimeHelpersTests(unittest.TestCase):
         self.assertTrue(runtime.save_rollout_payload("train_weights4.jsonl", 5))
         self.assertFalse(runtime.save_rollout_payload("train_weights2.jsonl", 5))
         self.assertFalse(runtime.save_rollout_payload("train_data_step3.jsonl", 0))
+
+    def test_validation_rewards_exclude_masks_across_batches(self):
+        def rollout(rewards, mask):
+            return SimpleNamespace(final_batch={
+                "total_reward": SimpleNamespace(tolist=lambda: rewards),
+                "mask_sample": mask,
+            })
+
+        def validate(batches):
+            for rewards, mask in batches:
+                module.run_nemo_gym_rollout_sync(rewards, mask)
+            return {"total_reward/mean": 0.0, "total_reward/max": 0.0, "accuracy": 0.4}, {"time": 1}
+
+        module = SimpleNamespace(validate=validate, run_nemo_gym_rollout_sync=rollout)
+        metric_utils = ModuleType("nemo_rl.experience.metric_utils")
+        metric_utils.calculate_single_metric = lambda values, n, key: {
+            f"{key}/mean": sum(values) / n, f"{key}/histogram": list(values),
+        }
+        with patch.dict(sys.modules, {metric_utils.__name__: metric_utils}):
+            runtime.install_validation_reward_metrics(module)
+
+        module.run_nemo_gym_rollout_sync([99], [False])
+        metrics, timings = module.validate([([2, 0], [False, True]), ([0, 1], [False, False])])
+        self.assertEqual(metrics, {
+            "accuracy": 0.4, "total_reward/mean": 1.0, "total_reward/histogram": [2, 0, 1],
+            "grade_coverage": 0.75, "num_graded": 3, "num_unresolved": 1, "num_validation_rollouts": 4,
+        })
+        self.assertEqual(timings, {"time": 1})
+
+        metrics, _ = module.validate([([0, 0], [True, True])])
+        self.assertNotIn("total_reward/mean", metrics)
+        self.assertEqual(metrics["grade_coverage"], 0)
+        self.assertEqual(metrics["num_unresolved"], 2)
+
+        metrics, _ = module.validate([([1], None)])
+        self.assertNotIn("grade_coverage", metrics)
+        self.assertEqual(metrics["total_reward/mean"], 0.0)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib
 import re
+from contextvars import ContextVar
+from functools import wraps
 from types import ModuleType
 from typing import Any, Mapping
 
@@ -62,6 +64,61 @@ def install_sparse_rollout_logging(grpo_module: ModuleType, interval: int) -> No
     # GRPO imports this symbol directly, so replace both references.
     rollouts.nemo_gym_rollout_dump_path = dump_path
     grpo_module.nemo_gym_rollout_dump_path = dump_path
+
+
+def install_validation_reward_metrics(grpo_module: ModuleType) -> None:
+    """Report validation reward over graded Gym rollouts and log grade coverage."""
+    from nemo_rl.experience.metric_utils import calculate_single_metric
+
+    validate = grpo_module.validate
+    rollout = grpo_module.run_nemo_gym_rollout_sync
+    observed = ContextVar("ifgym_validation_batches", default=None)
+
+    @wraps(rollout)
+    def rollout_with_validation_capture(*args: Any, **kwargs: Any) -> Any:
+        result = rollout(*args, **kwargs)
+        if (batches := observed.get()) is not None:
+            batch = result.final_batch
+            rewards = batch["total_reward"].tolist()
+            mask = batch.get("mask_sample")
+            batches.append((rewards, mask.tolist() if hasattr(mask, "tolist") else mask))
+        return result
+
+    @wraps(validate)
+    def validate_with_grade_coverage(*args: Any, **kwargs: Any) -> Any:
+        batches = []
+        token = observed.set(batches)
+        try:
+            metrics, timings = validate(*args, **kwargs)
+        finally:
+            observed.reset(token)
+
+        if not batches or any(mask is None for _, mask in batches):
+            return metrics, timings
+
+        graded = [
+            reward
+            for rewards, mask in batches
+            for reward, unresolved in zip(rewards, mask, strict=True)
+            if not unresolved
+        ]
+        total = sum(len(rewards) for rewards, _ in batches)
+        metrics = {key: value for key, value in metrics.items() if not key.startswith("total_reward/")}
+        metrics.update({
+            "grade_coverage": len(graded) / total if total else 0.0,
+            "num_graded": len(graded),
+            "num_unresolved": total - len(graded),
+            "num_validation_rollouts": total,
+        })
+        if graded:
+            metrics.update(calculate_single_metric(graded, len(graded), "total_reward"))
+        mean_reward = metrics.get("total_reward/mean")
+        mean_text = "unavailable" if mean_reward is None else f"{mean_reward:.4f}"
+        print(f"  IFGym validation reward {mean_text} over {len(graded)}/{total} graded rollouts", flush=True)
+        return metrics, timings
+
+    grpo_module.run_nemo_gym_rollout_sync = rollout_with_validation_capture
+    grpo_module.validate = validate_with_grade_coverage
 
 
 def _patch_loader(grpo_module: ModuleType) -> None:

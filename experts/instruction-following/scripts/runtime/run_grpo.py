@@ -22,7 +22,7 @@ if os.environ.get('SITE') in ('alps', 'cscs'):
 sys.path.insert(0, '/opt/nemo-rl')
 from nemo_rl.algorithms import grpo
 from nemo_rl.utils.config import load_config_with_inheritance
-from runtime import install
+from runtime import install, install_validation_reward_metrics
 
 if source_path := os.environ.get('IFGYM_RESUME_CHECKPOINT'):
     source = Path(source_path).resolve(strict=True)
@@ -46,4 +46,5 @@ if source_path := os.environ.get('IFGYM_RESUME_CHECKPOINT'):
 config_path = sys.argv[sys.argv.index('--config') + 1]
 config = load_config_with_inheritance(config_path)
 install(grpo, scheduler_from_config=bool(config.get('ifgym', {}).get('scheduler')))
+install_validation_reward_metrics(grpo)
 runpy.run_path('/opt/nemo-rl/examples/nemo_gym/run_grpo_nemo_gym.py', run_name='__main__')
