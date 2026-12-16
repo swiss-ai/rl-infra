@@ -1,86 +1,65 @@
-# Web search on Chonk SFT v0.3 at 64K context: 64 x 16 = 1,024 rollouts/step over 120 steps on web_search/v1,
-# with a 1-node Qwen3.8-27B-FP8 judge pool (8 trainer + 8 vLLM + 1 judge = 17 nodes).
-# Prerequisites: ~/.tavily_api_key (chmod 600); WANDB_ENTITY=apertus, WANDB_PROJECT=chonk-rl, and WANDB_KEY_FILE in site.env.
-#   DRY_RUN=1 PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 RUN=web-search-v1-chonk-v03 bash run.sh experts/tool-use/dev/web-search.yaml
-#   DEBUG=1 PARTITION=normal RUN=web-search-v1-chonk-v03 bash run.sh experts/tool-use/dev/web-search.yaml
-#   PARTITION=highprio SBATCH_EXTRA=--qos=highprio2 RUN=web-search-v1-chonk-v03 \
-#     HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 HANG_VAL_DUMP_AFTER_S=7200 HANG_VAL_KILL_AFTER_S=21600 \
-#     bash run.sh experts/tool-use/dev/web-search.yaml
+# Web search RL on Chonk SFT v0.4 at 64K context (web_search/v2): 128 x 8 = 1,024 rollouts/step over 120 steps,
+# with 8 trainer + 16 vLLM + 1 Qwen3.8-27B-FP8 judge node = 25 nodes. Runbook: apertus-tool-use/docs/training.md.
 defaults:
   - ../base.yaml
-  - /capstor/store/cscs/swissai/infra01/datasets/tool_use_rl_apertus_v2/mixes/web_search/v1/task.yaml
+  - /capstor/store/cscs/swissai/infra01/datasets/tool_use_rl_apertus_v2/mixes/web_search/v2/task.yaml
 
-sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.4-iter_0018548
+size: "8+16"  # 8 trainer nodes (PP2 x EP16 at 64K) + 16 vLLM rollout nodes
 context: 65536
 
 grpo:
-  num_prompts_per_step: 64
-  num_generations_per_prompt: 16
-  max_num_steps: 120  # matches 7,680 / 64 single-pass mix; DEBUG=1 overrides to 3
-  normalize_rewards: false  # Dr.GRPO: avoids 3.87x outlier amplification on noisy 1/16 live-web/judge rollouts
-  use_leave_one_out_baseline: true  # unbiased per-group baseline when mask_sample leaves fewer than 16 valid siblings
-  val_period: 30
-  refit_timeout_s: 300.0  # arm the refit watchdog instead of waiting for the 60-minute NCCL timeout (patch 0076)
-  mask_invalid_samples_in_advantage: true  # keep mask_sample / sample_mask==0 out of sibling baselines and _rows_to_train (patch 0075)
+  num_prompts_per_step: 128  # 128 x 8 = 1,024 rollouts/step
+  max_num_steps: 120  # single pass over the 15,360-prompt mix
+  refit_timeout_s: 300.0  # fail stalled NCCL weight refits after 5 minutes
+  mask_invalid_samples_in_advantage: true  # exclude sample_mask==0 and mask_sample rows from sibling baselines and _rows_to_train
+  log_valid_validation_metrics: true  # log unmasked valid_accuracy, valid_samples, masked_samples, and mask_rate overall and per agent
+  fail_on_zero_signal_batch: true  # abort before policy.train() and optimizer.step() if no valid nonzero-advantage signal remains
   async_grpo:
-    max_trajectory_age_steps: 2  # steady-state 64 x 2 = 128 groups (2,048 rollouts; matches 8 vLLM nodes x 256 slots and 80 RPS Tavily pacer)
+    max_trajectory_age_steps: 2  # absorbs long-tail 40-turn stragglers across 1,024 rollouts without buffer starvation while bounding staleness
   reward_shaping:
     enabled: true
-    stop_properly_penalty_coef: 0.0
-    use_final_turn_truncated: true  # only zero rollouts whose final assistant turn ended incomplete (patch 0076)
-    # Soft multiplicative overlong shaping on passing rollouts (assistant generated tokens only; 0.25 floor preserves
-    # passing > failing contrast and keeps 0/16 groups zero-variance): curbs 4K-8K single-turn thinking spirals while
-    # leaving normal multi-turn deep search (up to 24K assistant tokens) unpenalized
-    turn_overlong_start: 4096
-    turn_overlong_end: 7680
-    turn_overlong_penalty: 0.40
-    episode_overlong_start: 24576
-    episode_overlong_end: 36864
-    episode_overlong_penalty: 0.25
-    max_overlong_penalty: 0.50
-    min_passing_reward: 0.25
+    use_final_turn_truncated: true  # zero reward when the episode ends incomplete or reaches max_total_sequence_length
 
 loss_fn:
-  # Equalize gradient mass across DeepForge, InfoSeek-Hard, and tool surfaces while staying length-neutral within each
-  # prompt group; loss-side seq guard masks NaN gen logprobs and mid-refit stale-KV spikes under force_on_policy_ratio
-  group_mean_length_normalization: true
-  group_mean_length_floor: 256.0
-  seq_logprob_error_threshold: 1.5
+  token_level_loss: false  # sequence-level averaging prevents longer failed rollouts from outweighing shorter correct ones
+  seq_logprob_error_threshold: 1.5  # mask sequences with severe trainer/vLLM logprob divergence
   log_is_and_entropy_diagnostics: true
 
 policy:
-  train_global_batch_size: 1024  # 64 x 16: one optimizer step per GRPO step
+  train_global_batch_size: 1024  # 128 x 8: one optimizer step per GRPO step
+  generation:
+    vllm_kwargs:
+      max_num_seqs: 128  # conservative per-node concurrency cap bounding Mamba recurrent-state memory
   megatron_cfg:
-    scheduler_step_by_configured_gbs: true  # advance warmup by 1 full step even when zero-advantage groups are skipped (patch 0075)
+    scheduler_step_by_configured_gbs: true  # advance scheduler per optimizer step even when zero-advantage groups are skipped
     optimizer:
       lr: 1.0e-6
       min_lr: 1.0e-6
-      weight_decay: 0.0  # Chonk was pretrained and SFT-trained with Muon (recipes/README.md)
-      adam_beta2: 0.95  # faster second-moment tracking (tau = 20 steps) for 120-step RL; keeps default adam_eps: 1e-8
-      clip_grad: 0.5  # tight MoE spike guard paired with adam_beta2: 0.95 and Dr.GRPO
+      weight_decay: 0.0
+      adam_beta2: 0.95  # ~13.5-step half-life so second moments adapt within a 120-step RL run
+      clip_grad: 0.5  # gradient-norm clip for 64K multi-turn MoE RL stability
     scheduler:
-      lr_warmup_iters: 10
-      lr_warmup_init: 1.0e-7
-      lr_decay_style: constant
+      lr_warmup_iters: 5
+      lr_warmup_init: 1.0e-7  # non-zero step-1 LR ramping linearly to 1.0e-6 over 5 steps
     env_vars:
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
       NRL_LOG_LEVEL: INFO
       NRL_MEM_HISTORY: "0"
 
 checkpointing:
-  save_period: 30  # inherits keep_top_k: null from ../base.yaml so time-limit saves never evict step_30
-  ft_save_period: 5
+  # Inherits save_period: 20 (1:1 with val_period: 20); ft_save_period: 10 bounds crash loss to <=10 steps (12 scheduled saves over 120 steps).
+  ft_save_period: 10
 
 env:
-  train_off_head: true  # keep trainer off the Ray head node at 64K (patch 0042)
-  judge_pool_stats_per_start: true  # scope judge_stats.jsonl into each start's exp_00X folder (patch 0076)
+  train_off_head: true  # keep trainer workers off the Ray head node at 64K
+  judge_pool_stats_per_start: true  # write judge_stats.jsonl into each driver start's exp_<n> log directory
   nemo_gym:
     env_vars:
-      # Forward host-side env vars explicitly into the Gym actor so training.yaml interpolations never depend on worker inheritance
+      # Forward host env vars into the Gym actor for training.yaml interpolations
       RL_USER_HOME: ${oc.env:RL_USER_HOME}
       RUN: ${oc.env:RUN}
-  # The judge of the gyms (resources_servers/web_search of apertus-tool-use), matching Qwen3.8-27B-FP8 eval
-  # sampling (configs/evals/models/qwen3.8-27b-judge.yaml) with conservative memory/concurrency headroom (0.88 / 128)
+  # 1-node Qwen3.8-27B-FP8 judge pool serving greedy non-thinking verdicts for resources_servers/web_search
   judge_pool:
     num_nodes: 1
     # How full each replica is, to see whether the judge holds training up (shared/judges/judge_stats.py)
@@ -111,7 +90,7 @@ env:
         pipeline_parallel_size: 1
         expert_parallel_size: 1
         gpu_memory_utilization: 0.88
-        max_model_len: 16384  # the grader prompt, a reply of one turn and the verdict
+        max_model_len: 16384  # grader prompt + JSON input payload (<=14,000 UTF-8 bytes) + verdict (<=1,024 tokens)
         enforce_eager: false
         use_deep_gemm: false
         num_last_layers_in_bf16: 0
