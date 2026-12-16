@@ -630,6 +630,18 @@ check_gym_capture() {
         && grep -q "current_rollout_id" "${g}/responses_api_models/vllm_model/app.py" 2>/dev/null \
         && ok "Gym patch 0064: rollout-sticky vLLM engine routing (rollout_context in the middleware, rollout_id in _resolve_client)" \
         || bad "Gym patch 0064 missing (_call_http in nemo_gym/base_responses_api_model.py, current_rollout_id in responses_api_models/vllm_model/app.py)"
+    # 0065 (from kpitas/test_opencode, his 0049): OpenCode Bun/JSC heap and CPU caps under gVisor --
+    # /proc/meminfo and sched_getaffinity report the host's RAM/CPUs (251 GiB / 256) instead of the
+    # pod's cgroup limits, so Bun/JSC sized its heap and thread pools for the host (~2.5-3.0 GiB RSS,
+    # ~400 OS threads per pod, OOM Breithorn nodes at >400 concurrent pods). The adapter env caps
+    # BUN_OPTIONS=--smol, JSC_forceRAMSize 128 MiB, JSC_gcMaxHeapSize 256 MiB, UV_THREADPOOL_SIZE 2,
+    # RAYON_NUM_THREADS 2 and prefixes the run command with a guarded taskset -pc 0-1
+    # (installed_compat.py CPU_AFFINITY_PREFIX, ours since the codex/openhands ports; ~679 MiB peak
+    # RSS, 15 threads). envs/harbor-verified-sft-opencode*.yaml restore memory_mib 2500 with it.
+    grep -q "CPU_AFFINITY_PREFIX" "${g}/responses_api_agents/harbor_agent/custom_agents/installed_compat.py" 2>/dev/null \
+        && grep -q "JSC_forceRAMSize" "${g}/responses_api_agents/harbor_agent/custom_agents/opencode_nemo_gym.py" 2>/dev/null \
+        && ok "Gym patch 0065: OpenCode Bun/JSC heap and CPU caps under gVisor (CPU_AFFINITY_PREFIX, JSC_ env)" \
+        || bad "Gym patch 0065 missing (CPU_AFFINITY_PREFIX in custom_agents/installed_compat.py, JSC_forceRAMSize in custom_agents/opencode_nemo_gym.py)"
     for f in nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
              responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml; do
         [[ -f "${g}/${f}" ]] && ok "${f} present" || bad "${f} missing (OpenSandbox commits, setup-gym.sh)"
