@@ -1,0 +1,45 @@
+diff --git a/nemo_gym/openai_utils.py b/nemo_gym/openai_utils.py
+index 07341b76a..88600f298 100644
+--- a/nemo_gym/openai_utils.py
++++ b/nemo_gym/openai_utils.py
+@@ -1151,6 +1151,8 @@ class NeMoGymChatCompletionAssistantMessageForTrainingParam(
+ class NeMoGymChatCompletionToolMessageParam(ChatCompletionToolMessageParam):
+     # Override the iterable which is annoying to work with.
+     content: Required[Union[str, List[NeMoGymChatCompletionContentPartTextParam]]]
++    # Allow optional tool name sent by OpenHands SDK / LiteLLM; exclude from downstream OpenAI payloads.
++    name: NotRequired[Annotated[Optional[str], Field(exclude=True)]]
+ 
+ 
+ class NeMoGymFunctionToolParam(FunctionToolParam):
+diff --git a/tests/unit_tests/test_openai_utils.py b/tests/unit_tests/test_openai_utils.py
+index decbea8e2..3278115e7 100644
+--- a/tests/unit_tests/test_openai_utils.py
++++ b/tests/unit_tests/test_openai_utils.py
+@@ -1686,3 +1686,27 @@ def test_response_field_set_is_pinned() -> None:
+         f"openai {openai.__version__} changed Response's field set: added={added} removed={removed}.\n"
+         f"Decide what Gym does with each, then update this list."
+     )
++
++
++def test_chat_completion_tool_message_allows_and_excludes_optional_name():
++    from nemo_gym.openai_utils import NeMoGymChatCompletionCreateParamsNonStreaming
++
++    payload = {
++        "model": "test-model",
++        "messages": [
++            {"role": "user", "content": "hi"},
++            {
++                "role": "tool",
++                "tool_call_id": "call_1",
++                "name": "terminal",
++                "content": [{"type": "text", "text": "ok"}],
++            },
++        ],
++    }
++    parsed = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(payload)
++    dumped = parsed.model_dump(exclude_unset=True)
++    assert dumped["messages"][1] == {
++        "role": "tool",
++        "tool_call_id": "call_1",
++        "content": [{"type": "text", "text": "ok"}],
++    }
