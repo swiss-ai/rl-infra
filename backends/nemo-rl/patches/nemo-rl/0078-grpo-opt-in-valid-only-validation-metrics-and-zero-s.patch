@@ -1,0 +1,1168 @@
+From c4664164122e319d9163f853390a72df43efb2c4 Mon Sep 17 00:00:00 2001
+From: Ramon Kaspar <ramonkaspar@gmail.com>
+Date: Wed, 16 Dec 2026 11:16:14 +0100
+Subject: [PATCH] grpo: opt-in valid-only validation metrics and zero-signal
+ batch guard
+
+Add two opt-in GRPOConfig flags (both default False so existing runs are unchanged):
+
+1. log_valid_validation_metrics: log valid_accuracy, valid_samples, masked_samples, and mask_rate overall and per agent_ref during validation alongside legacy accuracy.
+2. fail_on_zero_signal_batch: abort before logprob inference and before policy.train() in both sync and async GRPO when no prompt group has >=2 sample-valid rollouts with distinct rewards and shifted token_mask > 0, and abort inside Megatron/DTensor policy workers (before optimizer.step() and scheduler.step(), reducing across PP, CP, and DP ranks) when loss-side masking leaves 0 surviving nonzero-advantage valid tokens.
+---
+ nemo_rl/algorithms/grpo.py                    | 195 +++++-
+ nemo_rl/algorithms/loss/loss_functions.py     |  64 +-
+ .../workers/dtensor_policy_worker_v2.py       |  20 +
+ .../policy/workers/megatron_policy_worker.py  |  34 +
+ .../test_driver_nonfinite_mask_and_diag.py    |   8 +-
+ ..._valid_validation_and_zero_signal_guard.py | 610 ++++++++++++++++++
+ 6 files changed, 908 insertions(+), 23 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_valid_validation_and_zero_signal_guard.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index fd6b98fd6..882eeb129 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -401,6 +401,13 @@ class GRPOConfig(BaseModel, extra="allow"):
+     # Optional deadline (seconds) for each NCCL collective weight refit.
+     # None leaves the refit watchdog disarmed (default).
+     refit_timeout_s: float | None = Field(default=None, gt=0)
++    # Emit unmasked validation metrics (valid_accuracy, valid_samples, masked_samples,
++    # mask_rate, plus per-agent valid metrics) alongside existing validation/accuracy.
++    log_valid_validation_metrics: bool = False
++    # Raise a RuntimeError before policy.train() when no prompt group has >=2 sample-valid
++    # rows with active assistant tokens and distinct rewards. Loss-side logprob-drift
++    # masking runs inside the policy loss (logged via log_is_and_entropy_diagnostics).
++    fail_on_zero_signal_batch: bool = False
+ 
+ 
+ @dataclass
+@@ -831,7 +838,9 @@ def setup(
+         )
+ 
+     loss_fn = ClippedPGLossFn(
+-        loss_config, use_fused_linear_logprobs=use_fused_linear_logprobs
++        loss_config,
++        use_fused_linear_logprobs=use_fused_linear_logprobs,
++        abort_on_zero_signal=bool(grpo_config.fail_on_zero_signal_batch),
+     )
+ 
+     # Validate force_on_policy_ratio
+@@ -2540,37 +2549,145 @@ def _finalize_entropy_metrics(metrics: dict[str, Any]) -> None:
+         metrics["entropy/neg_minus_pos_nll_gap"] = neg_val - pos_val
+ 
+ 
+-def _rows_to_train(
++def _group_reward_bounds(
+     rewards: torch.Tensor,
+     prompt_ids: torch.Tensor,
+-    loss_tokens: torch.Tensor,
+-    multiple: int,
+     valid_mask: Optional[torch.Tensor] = None,
+-) -> torch.Tensor:
+-    """Rows of the prompt groups whose valid rewards differ, padded to a multiple of ``multiple``.
+-
+-    A group whose valid rewards are all equal (or with fewer than two valid rows) has
+-    zero GRPO advantage, so its rows add nothing to the policy gradient. The padding
+-    takes rows of such groups, those with the fewest loss tokens first, so the count
+-    splits evenly into the optimizer steps and data-parallel ranks.
+-    """
++) -> tuple[torch.Tensor, int, torch.Tensor]:
++    """Return `(has_signal_per_row, num_groups, valid_bool)` for prompt groups with >=2 valid distinct rewards."""
++    r = rewards.float()
+     _, group = torch.unique(prompt_ids, dim=0, return_inverse=True)
+     num_groups = int(group.max().item()) + 1
+-    r = rewards.float()
+     if valid_mask is not None:
+         valid = valid_mask.to(device=r.device).float() > 0.5
+         r_for_min = torch.where(valid, r, torch.full_like(r, float("inf")))
+         r_for_max = torch.where(valid, r, torch.full_like(r, float("-inf")))
+     else:
++        valid = torch.ones(r.numel(), dtype=torch.bool, device=r.device)
+         r_for_min = r
+         r_for_max = r
++    group_dev = group.to(device=r.device)
+     group_min = torch.full((num_groups,), float("inf"), device=r.device).scatter_reduce(
+-        0, group.to(device=r.device), r_for_min, reduce="amin"
++        0, group_dev, r_for_min, reduce="amin"
+     )
+     group_max = torch.full(
+         (num_groups,), float("-inf"), device=r.device
+-    ).scatter_reduce(0, group.to(device=r.device), r_for_max, reduce="amax")
+-    has_signal = group_max[group.to(device=r.device)] > group_min[group.to(device=r.device)]
++    ).scatter_reduce(0, group_dev, r_for_max, reduce="amax")
++    return group_max[group_dev] > group_min[group_dev], num_groups, valid
++
++
++def _assert_nonzero_signal_batch(
++    rewards: torch.Tensor,
++    prompt_ids: torch.Tensor,
++    valid_mask: Optional[torch.Tensor],
++    *,
++    token_mask: Optional[torch.Tensor] = None,
++    step: int,
++) -> None:
++    """Raise RuntimeError if no prompt group has >=2 sample-valid rows with active assistant tokens
++    and distinct rewards. Loss-side drift masking (loss_fn.seq_logprob_error_threshold) runs inside
++    the policy loss."""
++    r = rewards.float()
++    total_rows = int(r.numel())
++    if total_rows == 0:
++        raise RuntimeError(f"Zero-signal batch at step {step}: empty batch (0 rows).")
++    effective_valid = (
++        valid_mask.to(device=r.device).float() > 0.5
++        if valid_mask is not None
++        else torch.ones(total_rows, dtype=torch.bool, device=r.device)
++    )
++    if token_mask is not None:
++        tm = token_mask.to(device=r.device).float()
++        shifted = tm[:, 1:] if tm.ndim >= 2 else tm
++        effective_valid = effective_valid & (shifted.sum(dim=-1) > 0)
++    has_signal, num_groups, valid = _group_reward_bounds(r, prompt_ids, effective_valid)
++    if not bool(has_signal.any().item()):
++        valid_rows = int(valid.sum().item())
++        valid_vals = r[valid]
++        masked_rows = total_rows - valid_rows
++        r_min = float(valid_vals.min().item()) if valid_rows > 0 else float("nan")
++        r_max = float(valid_vals.max().item()) if valid_rows > 0 else float("nan")
++        msg = (
++            f"Zero-signal batch at step {step}: 0/{num_groups} prompt groups have reward variance "
++            f"(total_rows={total_rows}, valid_rows={valid_rows}, masked_rows={masked_rows}, "
++            f"valid_reward_range=[{r_min:.4f}, {r_max:.4f}]). Aborting before policy.train()."
++        )
++        print(f"ERROR: {msg}", flush=True)
++        raise RuntimeError(msg)
++
++
++def _check_zero_signal_if_enabled(
++    master_config: MasterConfig,
++    rewards: torch.Tensor,
++    prompt_ids: torch.Tensor,
++    train_data: BatchedDataDict[Any],
++    repeated_batch: BatchedDataDict[Any],
++    *,
++    step: int,
++) -> None:
++    if not master_config.grpo.fail_on_zero_signal_batch:
++        return
++    _assert_nonzero_signal_batch(
++        rewards,
++        prompt_ids,
++        _combined_valid_mask(train_data["sample_mask"], repeated_batch),
++        token_mask=train_data["token_mask"],
++        step=step,
++    )
++
++
++def _valid_stats(rewards: list[float], masked: list[bool], prefix: str = "") -> dict[str, float]:
++    n_total = len(rewards)
++    valid = [float(r) for r, is_masked in zip(rewards, masked, strict=True) if not is_masked]
++    n_valid = len(valid)
++    n_masked = n_total - n_valid
++    return {
++        f"{prefix}valid_accuracy": (sum(valid) / n_valid) if n_valid > 0 else float("nan"),
++        f"{prefix}valid_samples": float(n_valid),
++        f"{prefix}masked_samples": float(n_masked),
++        f"{prefix}mask_rate": (n_masked / n_total) if n_total > 0 else 0.0,
++    }
++
++
++def _compute_valid_validation_metrics(
++    total_rewards: list[float],
++    total_masked: list[bool],
++    total_agent_names: Optional[list[Optional[str]]] = None,
++) -> dict[str, float]:
++    """Compute unmasked validation accuracy, valid/masked counts, and mask rate overall and per agent."""
++    metrics = _valid_stats(total_rewards, total_masked)
++    if total_rewards and metrics["valid_samples"] == 0.0:
++        print(
++            f"  WARNING: 0 valid validation samples (all {len(total_rewards)} masked); valid_accuracy=nan",
++            flush=True,
++        )
++    if total_agent_names and len(total_agent_names) == len(total_rewards):
++        by_agent: dict[str, tuple[list[float], list[bool]]] = {}
++        for agent, reward, is_masked in zip(total_agent_names, total_rewards, total_masked, strict=True):
++            if isinstance(agent, str) and agent:
++                r_list, m_list = by_agent.setdefault(agent, ([], []))
++                r_list.append(float(reward))
++                m_list.append(bool(is_masked))
++        for agent, (r_list, m_list) in sorted(by_agent.items()):
++            metrics.update(_valid_stats(r_list, m_list, prefix=f"{agent}/"))
++    return metrics
++
++
++def _rows_to_train(
++    rewards: torch.Tensor,
++    prompt_ids: torch.Tensor,
++    loss_tokens: torch.Tensor,
++    multiple: int,
++    valid_mask: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Rows of the prompt groups whose valid rewards differ, padded to a multiple of ``multiple``.
++
++    A group whose valid rewards are all equal (or with fewer than two valid rows) has
++    zero GRPO advantage, so its rows add nothing to the policy gradient. The padding
++    takes rows of such groups, those with the fewest loss tokens first, so the count
++    splits evenly into the optimizer steps and data-parallel ranks.
++    """
++    has_signal, _, _ = _group_reward_bounds(rewards, prompt_ids, valid_mask)
+     rows = torch.nonzero(has_signal).flatten()
+     padding = (-rows.numel()) % multiple if rows.numel() else multiple
+     if padding:
+@@ -3833,6 +3950,10 @@ def _grpo_train_impl(
+ 
+                     metrics_logging_data["content"] = flat_messages["content"]
+ 
++                _check_zero_signal_if_enabled(
++                    master_config, rewards, prompt_ids_for_adv, train_data, repeated_batch, step=total_steps + 1
++                )
++
+                 memory_tracker.snapshot_start_of_stage("Computing logprobs", dir())
+                 skip_prev_logprobs, skip_reference_logprobs = (
+                     _resolve_logprob_skip_flags(master_config)
+@@ -3959,6 +4080,9 @@ def _grpo_train_impl(
+                             valid_mask = (
+                                 ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
+                             ).float()
++                    _check_zero_signal_if_enabled(
++                        master_config, rewards, prompt_ids_for_adv, train_data, repeated_batch, step=total_steps + 1
++                    )
+                     if master_config.loss_fn.group_mean_length_normalization:
+                         train_data["group_mean_length"] = _compute_group_mean_lengths(
+                             prompt_ids_for_adv,
+@@ -4610,6 +4734,8 @@ def validate(
+         )
+ 
+         total_rewards = []
++        total_masked: list[bool] = []
++        total_agent_names: list[Optional[str]] = []
+         total_task_names = []
+         total_lengths = []
+         all_message_logs = []  # Collect all message logs
+@@ -4708,7 +4834,22 @@ def validate(
+                     ),
+                 )
+ 
+-            total_rewards.extend(val_batch["total_reward"].tolist())
++            batch_rewards = val_batch["total_reward"].tolist()
++            total_rewards.extend(batch_rewards)
++            if master_config.grpo.log_valid_validation_metrics:
++                if "mask_sample" in val_batch:
++                    total_masked.extend(
++                        torch.as_tensor(val_batch["mask_sample"], dtype=torch.bool).tolist()
++                    )
++                else:
++                    total_masked.extend([False] * len(batch_rewards))
++                if "agent_ref" in val_batch:
++                    total_agent_names.extend(
++                        ref.get("name") if isinstance(ref, dict) else None
++                        for ref in val_batch["agent_ref"]
++                    )
++                else:
++                    total_agent_names.extend([None] * len(batch_rewards))
+             if "task_name" in val_batch:
+                 total_task_names.extend(val_batch["task_name"])
+             total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
+@@ -4757,6 +4898,12 @@ def validate(
+             "avg_length": avg_length,
+             **additional_metrics_to_report,
+         }
++        if master_config.grpo.log_valid_validation_metrics:
++            val_metrics.update(
++                _compute_valid_validation_metrics(
++                    total_rewards, total_masked, total_agent_names
++                )
++            )
+         if pass_k is not None:
+             val_metrics["pass_k"] = pass_k
+         accuracy_by_task = _mean_by_task(total_task_names, total_rewards, "accuracy")
+@@ -4792,6 +4939,13 @@ def validate(
+     # Print summary of validation results
+     print("\n📊 Validation Results:")
+     print(f"    • Accuracy: {accuracy:.4f}")
++    if master_config.grpo.log_valid_validation_metrics:
++        print(
++            f"    • Valid accuracy: {val_metrics['valid_accuracy']:.4f} "
++            f"(valid={int(val_metrics['valid_samples'])}, "
++            f"masked={int(val_metrics['masked_samples'])}, "
++            f"mask_rate={val_metrics['mask_rate']:.4f})"
++        )
+     for name, value in accuracy_by_task.items():
+         print(f"    • {name}: {value:.4f}")
+     print(f"    • Average response length: {avg_length:.1f} tokens")
+@@ -5751,6 +5905,10 @@ def async_grpo_train(
+                             train_data
+                         )
+ 
++                    _check_zero_signal_if_enabled(
++                        master_config, rewards, prompt_ids_for_adv, train_data, repeated_batch, step=step + 1
++                    )
++
+                     train_rows = None
+                     if master_config.grpo.skip_zero_advantage_groups:
+                         num_optimizer_steps = (
+@@ -5913,6 +6071,9 @@ def async_grpo_train(
+                             valid_mask = (
+                                 ~torch.as_tensor(repeated_batch["mask_sample"]).bool()
+                             ).float()
++                    _check_zero_signal_if_enabled(
++                        master_config, rewards, prompt_ids_for_adv, train_data, repeated_batch, step=step + 1
++                    )
+                     if master_config.loss_fn.group_mean_length_normalization:
+                         train_data["group_mean_length"] = _compute_group_mean_lengths(
+                             prompt_ids_for_adv,
+diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
+index 09581fa6d..6e5207d18 100755
+--- a/nemo_rl/algorithms/loss/loss_functions.py
++++ b/nemo_rl/algorithms/loss/loss_functions.py
+@@ -14,9 +14,10 @@
+ 
+ import math
+ import warnings
+-from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, TypeVar
++from typing import TYPE_CHECKING, Any, Callable, NotRequired, Optional, TypedDict, TypeVar
+ 
+ import torch
++import torch.distributed
+ from pydantic import BaseModel, Field
+ 
+ from nemo_rl.algorithms.loss import logprob_dump
+@@ -70,6 +71,48 @@ _RATIO_SPIKE = math.exp(_LOG_RATIO_SPIKE)
+ _MAX_SPIKES_PER_MICROBATCH = 3
+ 
+ 
++def check_nonzero_loss_signal_or_abort(
++    local_signal_tokens: float,
++    *,
++    dp_group: Any,
++    cp_group: Any = None,
++    pp_group: Any = None,
++    pp_last_rank: Optional[int] = None,
++    device: torch.device | str = "cuda",
++    batch_idx: int = 0,
++    on_abort: Optional[Callable[[], Any]] = None,
++) -> float:
++    """Aggregate surviving nonzero-advantage valid tokens across PP, CP, and DP ranks and
++    abort before optimizer.step() / scheduler.step() when globally empty."""
++    signal_tokens = torch.tensor(
++        [float(local_signal_tokens)], dtype=torch.float64, device=device
++    )
++    if pp_group is not None and pp_last_rank is not None:
++        torch.distributed.broadcast(signal_tokens, src=pp_last_rank, group=pp_group)
++    if cp_group is not None:
++        torch.distributed.all_reduce(
++            signal_tokens,
++            op=torch.distributed.ReduceOp.SUM,
++            group=cp_group,
++        )
++    if dp_group is not None:
++        torch.distributed.all_reduce(
++            signal_tokens,
++            op=torch.distributed.ReduceOp.SUM,
++            group=dp_group,
++        )
++    total_signal = float(signal_tokens.item())
++    if total_signal <= 0.0:
++        if on_abort is not None:
++            on_abort()
++        raise RuntimeError(
++            "Loss-side masking left 0 nonzero-advantage valid tokens across all "
++            f"microbatches and DP ranks in global batch {batch_idx}. "
++            "Aborting before optimizer.step() and scheduler.step()."
++        )
++    return total_signal
++
++
+ def _report_ratio_spikes(
+     curr_logprobs: torch.Tensor,
+     prev_logprobs: torch.Tensor,
+@@ -305,6 +348,7 @@ class ClippedPGLossFn(LossFunction):
+         cfg: ClippedPGLossConfig,
+         use_fused_linear_logprobs: bool = False,
+         opd_full: Optional["OnPolicyDistillationFullConfig"] = None,
++        abort_on_zero_signal: bool = False,
+     ):
+         # When True, the model forward is patched to return precomputed next-token
+         # logprobs (via chunked linear CE fusion) instead of full logits. This is
+@@ -348,6 +392,7 @@ class ClippedPGLossFn(LossFunction):
+         self.group_mean_length_normalization = cfg.group_mean_length_normalization
+         self.group_mean_length_floor = cfg.group_mean_length_floor
+         self.seq_logprob_error_threshold = cfg.seq_logprob_error_threshold
++        self.abort_on_zero_signal = bool(abort_on_zero_signal)
+         self.log_is_and_entropy_diagnostics = cfg.log_is_and_entropy_diagnostics
+         if self.group_mean_length_normalization:
+             assert cfg.token_level_loss, (
+@@ -482,6 +527,10 @@ class ClippedPGLossFn(LossFunction):
+             self.metric_normalizations["num_masked_seqs_by_loss_logprob_error"] = (
+                 MetricNormalizer.NONE
+             )
++        if self.abort_on_zero_signal:
++            self.metric_normalizations["loss_nonzero_adv_valid_tokens"] = (
++                MetricNormalizer.NONE
++            )
+         if self.log_is_and_entropy_diagnostics:
+             self.metric_normalizations.update(
+                 {
+@@ -946,6 +995,19 @@ class ClippedPGLossFn(LossFunction):
+         else:
+             importance_weights_to_use = torch.ones_like(prev_logprobs)
+ 
++        if self.abort_on_zero_signal:
++            with torch.no_grad():
++                _loss_seq_guard_metrics["loss_nonzero_adv_valid_tokens"] = float(
++                    (
++                        (mask > 0.5)
++                        & torch.isfinite(advantages)
++                        & (advantages.abs() > 0)
++                        & (importance_weights_to_use > 0)
++                    )
++                    .sum()
++                    .item()
++                )
++
+         if self.group_mean_length_normalization:
+             assert inv_group_len is not None
+             actor_loss = masked_mean(
+diff --git a/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py b/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
+index e19234e19..66d3b1ad6 100644
+--- a/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
++++ b/nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py
+@@ -32,6 +32,7 @@ from torch.distributed.tensor import DTensor
+ 
+ from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+ from nemo_rl.algorithms.loss.interfaces import LossFunction
++from nemo_rl.algorithms.loss.loss_functions import check_nonzero_loss_signal_or_abort
+ from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
+ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+ from nemo_rl.models.automodel.checkpoint import (
+@@ -529,6 +530,25 @@ class DTensorPolicyWorkerV2Impl(
+                             mb_losses.append(loss.item())
+                             all_mb_metrics.append(loss_metrics)
+ 
++                if not eval_mode and getattr(loss_fn, "abort_on_zero_signal", False):
++                    local_signal_tokens = sum(
++                        float(loss_metrics.get("loss_nonzero_adv_valid_tokens", 0.0))
++                        for mb_idx, (_, loss_metrics) in enumerate(mb_results)
++                        if mb_idx < iterator_len
++                    )
++                    check_nonzero_loss_signal_or_abort(
++                        local_signal_tokens,
++                        dp_group=self.dp_mesh.get_group(),
++                        cp_group=(
++                            self.cp_mesh.get_group()
++                            if self.cp_size > 1 and self.cp_mesh is not None
++                            else None
++                        ),
++                        device="cuda",
++                        batch_idx=gb_idx,
++                        on_abort=self.optimizer.zero_grad,
++                    )
++
+                 grad_norm: Optional[float | torch.Tensor] = None
+                 if not eval_mode:
+                     grad_norm = scale_grads_and_clip_grad_norm(
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 83b841580..f5fb871f8 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -53,6 +53,7 @@ from transformers import PreTrainedTokenizerBase
+ 
+ from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+ from nemo_rl.algorithms.loss.interfaces import LossFunction
++from nemo_rl.algorithms.loss.loss_functions import check_nonzero_loss_signal_or_abort
+ from nemo_rl.data.multimodal_utils import (
+     attach_media_token_validity_mask,
+     chunks_accept_media_token_validity_mask,
+@@ -1187,6 +1188,39 @@ class MegatronPolicyWorkerImpl(
+                 if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+                     torch.cuda.empty_cache()
+ 
++                if not eval_mode and getattr(loss_fn, "abort_on_zero_signal", False):
++                    local_signal_tokens = (
++                        sum(
++                            float(x.get("loss_nonzero_adv_valid_tokens", 0.0))
++                            for x in losses_reduced
++                        )
++                        if parallel_state.is_pipeline_last_stage(ignore_virtual=True)
++                        else 0.0
++                    )
++                    pp_world = parallel_state.get_pipeline_model_parallel_world_size()
++                    check_nonzero_loss_signal_or_abort(
++                        local_signal_tokens,
++                        dp_group=parallel_state.get_data_parallel_group(
++                            with_context_parallel=True
++                        ),
++                        pp_group=(
++                            parallel_state.get_pipeline_model_parallel_group()
++                            if pp_world > 1
++                            else None
++                        ),
++                        pp_last_rank=(
++                            parallel_state.get_pipeline_model_parallel_last_rank()
++                            if pp_world > 1
++                            else None
++                        ),
++                        device="cuda",
++                        batch_idx=gb_idx,
++                        on_abort=lambda: (
++                            self.model.zero_grad_buffer(),
++                            self.optimizer.zero_grad(),
++                        ),
++                    )
++
+                 # Update parameters.
+                 if not eval_mode:
+                     update_successful, grad_norm, num_zeros_in_grad = (
+diff --git a/tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py b/tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py
+index 2186615b4..9b206fee2 100644
+--- a/tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py
++++ b/tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py
+@@ -76,13 +76,14 @@ def test_logprob_dump_captures_pre_guard_mask_before_seq_logprob_error_zeroing(m
+         disable_ppo_ratio=False,
+         use_on_policy_kl_approximation=False,
+         use_importance_sampling_correction=True,
++        truncated_importance_sampling_type="tis",
+         truncated_importance_sampling_ratio=2.0,
+         token_level_loss=True,
+         force_on_policy_ratio=True,
+         seq_logprob_error_threshold=1.5,
+     )
+     loss_fn = ClippedPGLossFn(cfg)
+-    logits = torch.zeros(1, 3, 4, requires_grad=True)
++    curr_lp = torch.full((1, 2), -1.3863, dtype=torch.float32, requires_grad=True)
+     data = BatchedDataDict(
+         {
+             "input_ids": torch.tensor([[0, 1, 2]]),
+@@ -94,13 +95,10 @@ def test_logprob_dump_captures_pre_guard_mask_before_seq_logprob_error_zeroing(m
+         }
+     )
+     _, metrics = loss_fn(
+-        next_token_logits=logits,
++        next_token_logprobs=curr_lp,
+         data=data,
+         global_valid_seqs=torch.tensor(1.0),
+         global_valid_toks=torch.tensor(2.0),
+-        vocab_parallel_rank=0,
+-        vocab_parallel_group=None,
+-        context_parallel_group=None,
+     )
+     assert metrics["num_masked_seqs_by_loss_logprob_error"] == 1.0
+     assert captured["mask_sum"] == 2.0
+diff --git a/tests/unit/algorithms/test_valid_validation_and_zero_signal_guard.py b/tests/unit/algorithms/test_valid_validation_and_zero_signal_guard.py
+new file mode 100644
+index 000000000..9e43f7ed6
+--- /dev/null
++++ b/tests/unit/algorithms/test_valid_validation_and_zero_signal_guard.py
+@@ -0,0 +1,610 @@
++"""Tests for opt-in valid-only validation metrics and zero-signal batch guard."""
++
++import ast
++import inspect
++import math
++import sys
++import types
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++import torch
++
++import nemo_rl.algorithms.grpo as grpo_mod
++from nemo_rl.algorithms.grpo import (
++    GRPOConfig,
++    GRPOSaveState,
++    _assert_nonzero_signal_batch,
++    _compute_valid_validation_metrics,
++)
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++
++
++def _base_grpo_cfg(**overrides: Any) -> GRPOConfig:
++    defaults: dict[str, Any] = dict(
++        num_prompts_per_step=2,
++        num_generations_per_prompt=2,
++        max_num_epochs=1,
++        max_num_steps=1,
++        normalize_rewards=False,
++        use_leave_one_out_baseline=False,
++        val_period=10,
++        val_at_start=False,
++        overlong_filtering=False,
++        max_val_samples=None,
++        val_batch_size=None,
++        seed=0,
++    )
++    return GRPOConfig(**(defaults | overrides))
++
++
++def test_valid_validation_metrics_and_opt_in_defaults():
++    cfg = _base_grpo_cfg()
++    assert cfg.log_valid_validation_metrics is False
++    assert cfg.fail_on_zero_signal_batch is False
++
++    metrics = _compute_valid_validation_metrics(
++        [1.0, 0.0, 0.0, 1.0, 0.0],
++        [False, True, False, False, True],
++        [
++            "web_search_live_val_agent",
++            "web_search_live_val_agent",
++            "web_search_live_val_agent",
++            "web_search_bare_val_agent",
++            "web_search_bare_val_agent",
++        ],
++    )
++    assert metrics["valid_accuracy"] == pytest.approx(2.0 / 3.0)
++    assert (metrics["valid_samples"], metrics["masked_samples"]) == (3.0, 2.0)
++    assert metrics["mask_rate"] == pytest.approx(0.4)
++    assert metrics["web_search_live_val_agent/valid_accuracy"] == pytest.approx(0.5)
++    assert metrics["web_search_live_val_agent/mask_rate"] == pytest.approx(1.0 / 3.0)
++    assert metrics["web_search_bare_val_agent/valid_accuracy"] == pytest.approx(1.0)
++    assert metrics["web_search_bare_val_agent/mask_rate"] == pytest.approx(0.5)
++
++    for rewards, masked, agents in (([0.0, 0.0], [True, True], ["a", "a"]), ([], [], [])):
++        out = _compute_valid_validation_metrics(rewards, masked, agents)
++        assert math.isnan(out["valid_accuracy"]) and out["valid_samples"] == 0.0
++
++
++@pytest.mark.parametrize(
++    ("rewards", "valid_mask", "token_mask"),
++    [
++        ([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0], [[0.0, 1.0]] * 4),
++        ([0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 1.0, 0.0], [[0.0, 1.0]] * 4),
++        ([0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0], [[0.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 0.0]]),
++        ([0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0], [[1.0, 0.0]] * 4),
++        ([0.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0], [[1.0]] * 4),
++    ],
++)
++def test_assert_nonzero_signal_batch_rejects_degenerate_batches(rewards, valid_mask, token_mask):
++    prompt_ids = torch.tensor([[0], [0], [1], [1]])
++    with pytest.raises(RuntimeError, match="Zero-signal batch at step 3"):
++        _assert_nonzero_signal_batch(
++            torch.tensor(rewards),
++            prompt_ids,
++            torch.tensor(valid_mask),
++            token_mask=torch.tensor(token_mask),
++            step=3,
++        )
++
++
++def test_assert_nonzero_signal_batch_empty_and_mixed():
++    with pytest.raises(RuntimeError, match="empty batch"):
++        _assert_nonzero_signal_batch(torch.empty(0), torch.empty((0, 1), dtype=torch.long), None, step=1)
++    _assert_nonzero_signal_batch(
++        torch.tensor([0.0, 0.0, 0.0, 1.0]),
++        torch.tensor([[0], [0], [1], [1]]),
++        torch.tensor([1.0, 1.0, 1.0, 1.0]),
++        token_mask=torch.tensor([[0.0, 1.0]] * 4),
++        step=5,
++    )
++
++
++def test_validate_wires_opt_in_valid_metrics(monkeypatch):
++    fake_batch = BatchedDataDict(
++        {
++            "total_reward": torch.tensor([1.0, 0.0, 0.0, 1.0]),
++            "mask_sample": torch.tensor([False, True, False, False]),
++            "agent_ref": [
++                {"name": "web_search_live_val_agent"},
++                {"name": "web_search_live_val_agent"},
++                {"name": "web_search_live_val_agent"},
++                {"name": "web_search_bare_val_agent"},
++            ],
++            "message_log": [[{"role": "user", "content": "q"}] for _ in range(4)],
++        }
++    )
++    for attr, fn in (
++        ("should_use_nemo_gym", lambda _c: True),
++        ("should_log_nemo_gym_full_result_tables", lambda **_kw: False),
++        ("should_mask_flagged_samples", lambda _e: True),
++        ("get_nemo_gym_thinking_tags", lambda _e: None),
++        ("nemo_gym_rollout_dump_path", lambda _e, _f: None),
++        ("_get_effort_config", lambda _c: None),
++        ("print_message_log_samples", lambda *_a, **_kw: None),
++        (
++            "run_nemo_gym_rollout_sync",
++            lambda **_kw: SimpleNamespace(final_batch=fake_batch, rollout_metrics={"mean_gen_tokens_per_sample": 12.0}),
++        ),
++    ):
++        monkeypatch.setattr(grpo_mod, attr, fn)
++
++    def _run(log_valid: bool) -> dict[str, Any]:
++        cfg = SimpleNamespace(
++            grpo=SimpleNamespace(
++                val_period=1, val_num_generations_per_prompt=1, max_val_samples=None, val_batch_size=None,
++                deduplicate_multimodal_data=False, debug_payload_metrics=False, log_valid_validation_metrics=log_valid,
++            ),
++            policy={"max_total_sequence_length": 4096, "generation": {"val_temperature": 0.6, "val_top_p": 0.95, "val_top_k": None}},
++            logger={"wandb_enabled": False, "wandb": {}, "num_val_samples_to_print": 0},
++            env={}, reward_penalties=None,
++        )
++        metrics, _ = grpo_mod.validate(None, [fake_batch], None, None, 0, cfg)  # type: ignore[arg-type]
++        return metrics
++
++    legacy = _run(False)
++    assert legacy["accuracy"] == pytest.approx(0.5) and "valid_accuracy" not in legacy
++    valid = _run(True)
++    assert valid["accuracy"] == pytest.approx(0.5) and valid["valid_accuracy"] == pytest.approx(2.0 / 3.0)
++    assert valid["web_search_live_val_agent/valid_accuracy"] == pytest.approx(0.5)
++    assert valid["web_search_bare_val_agent/valid_accuracy"] == pytest.approx(1.0)
++
++
++def test_sync_and_async_guard_wiring(monkeypatch):
++    # Verify AST step-variable wiring in both sync _grpo_train_impl (total_steps) and async_grpo_train (step).
++    for fn, expected_var, expected_calls in (
++        (grpo_mod._grpo_train_impl, "total_steps", 2),
++        (grpo_mod.async_grpo_train, "step", 2),
++    ):
++        calls = [
++            n
++            for n in ast.walk(ast.parse(inspect.getsource(fn)))
++            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_check_zero_signal_if_enabled"
++        ]
++        assert len(calls) == expected_calls
++        for call in calls:
++            step_kw = next(kw for kw in call.keywords if kw.arg == "step")
++            assert expected_var in {n.id for n in ast.walk(step_kw.value) if isinstance(n, ast.Name)}
++
++    class _StopAfterTrain(Exception):
++        pass
++
++    rem = lambda fn: SimpleNamespace(remote=fn)
++
++    def _run_async(rewards_vals: list[float], *, mask_all: bool = False) -> dict[str, int]:
++        counts = {"get_logprobs": 0, "train": 0}
++        groups = [
++            BatchedDataDict(
++                {
++                    "total_reward": torch.tensor(rewards_vals[i : i + 2], dtype=torch.float32),
++                    "loss_multiplier": torch.ones(2, dtype=torch.float32),
++                    "truncated": [False, False],
++                    "mask_sample": [False, False],
++                    "message_log": [[{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{j}"}] for j in range(2)],
++                }
++            )
++            for i in (0, 2)
++        ]
++        sample_res = {"trajectories": [{"batch": g, "rollout_metrics": {"mean_reward": float(g["total_reward"].mean())}} for g in groups], "avg_trajectory_age": 0.0}
++        fake_rb = SimpleNamespace(
++            size=rem(lambda: 2), has_complete_batch=rem(lambda *_a, **_k: True),
++            get_trajectories_needed=rem(lambda *_a, **_k: 0), sample=rem(lambda **_k: sample_res),
++        )
++        fake_tc = SimpleNamespace(
++            check_health=rem(lambda: None), get_status=rem(lambda: {"running": True, "generating_targets": (1,)}),
++            set_weight_version=rem(lambda _v: None), start_collection=rem(lambda _d: None),
++            flush_telemetry=rem(lambda **_k: None), prepare_for_refit=rem(lambda: None), resume_after_refit=rem(lambda: None),
++        )
++        async_mod = types.ModuleType("nemo_rl.algorithms.async_utils")
++        async_mod.ReplayBuffer = SimpleNamespace(options=lambda **_k: SimpleNamespace(remote=lambda **_r: fake_rb))  # type: ignore[attr-defined]
++        async_mod.AsyncTrajectoryCollector = SimpleNamespace(options=lambda **_k: SimpleNamespace(remote=lambda **_r: fake_tc))  # type: ignore[attr-defined]
++        monkeypatch.setitem(sys.modules, "nemo_rl.algorithms.async_utils", async_mod)
++        for attr, val in (
++            ("ray", SimpleNamespace(get=lambda x, **_k: x, kill=lambda _x: None)),
++            ("should_use_async_rollouts", lambda _c: True), ("router_replay_enabled", lambda _c: False),
++            ("make_actor_runtime_env", lambda *_a, **_k: {}), ("current_trace_carrier", lambda: {}),
++            ("get_telemetry_handle", lambda: None), ("maybe_gpu_profile_step", lambda *_a, **_k: None),
++            ("_startup_pipeline_ready", lambda *_a, **_k: True), ("backfill_missing_routed_experts", lambda *_a, **_k: None),
++            ("_apply_mask_sample_filter", lambda _rb: 0), ("add_grpo_token_loss_masks_and_generation_logprobs", lambda _ml: None),
++            ("batched_message_log_to_flat_message", lambda _ml, **_k: (BatchedDataDict({"token_ids": torch.zeros((4, 4), dtype=torch.long)}), torch.full((4,), 4))),
++            ("_build_async_grpo_train_data", lambda *_a, **_k: BatchedDataDict({
++                "input_ids": torch.zeros((4, 4), dtype=torch.long),
++                "token_mask": torch.tensor([[0.0, 1.0, 1.0, 0.0]] * 4),
++                "sample_mask": torch.ones(4, dtype=torch.float32),
++                "generation_logprobs": torch.full((4, 4), -0.5, dtype=torch.float32),
++            })),
++            ("_resolve_logprob_skip_flags", lambda _c: (False, True)),
++            ("compute_and_apply_seq_logprob_error_masking", lambda *, train_data, **_k: (
++                train_data.__setitem__("sample_mask", torch.zeros_like(train_data["sample_mask"])) or {"num_masked_seqs": 4}
++                if mask_all else {"num_masked_seqs": 0}
++            )),
++            ("_create_advantage_estimator", lambda _c: SimpleNamespace(compute_advantage=lambda **k: torch.zeros_like(k["mask"]), last_metrics={})),
++            ("_apply_configured_message_level_advantage_penalties", lambda *_a, **_k: {}),
++            ("_clip_grpo_advantages", lambda adv, _c: adv), ("refit_policy_generation", lambda *_a, **_k: {}),
++        ):
++            monkeypatch.setattr(grpo_mod, attr, val)
++
++        def _lp(data, timer=None):
++            counts["get_logprobs"] += 1
++            return {"logprobs": torch.full_like(data["generation_logprobs"], -0.5)}
++
++        def _train(*_a, **_k):
++            counts["train"] += 1
++            raise _StopAfterTrain()
++
++        policy = SimpleNamespace(
++            sharding_annotations=SimpleNamespace(get_axis_size=lambda _a: 1),
++            prepare_for_lp_inference=lambda: None, get_logprobs=_lp, prepare_for_training=lambda: None, train=_train,
++        )
++        gen = SimpleNamespace(
++            prepare_for_generation=lambda: None, clear_logger_metrics=lambda: None,
++            blocks_training=lambda: False, get_logger_metrics=lambda: {},
++        )
++        cfg = SimpleNamespace(
++            grpo=_base_grpo_cfg(mask_invalid_samples_in_advantage=True, fail_on_zero_signal_batch=True, skip_zero_advantage_groups=True),
++            loss_fn=SimpleNamespace(use_importance_sampling_correction=True, seq_logprob_error_threshold=1.5, group_mean_length_normalization=False, group_mean_length_floor=256.0, token_level_loss=True),
++            policy={"train_global_batch_size": 4, "make_sequence_length_divisible_by": 1, "generation": {"backend": "vllm", "colocated": {"enabled": False}}},
++            data={"use_multiple_dataloader": False}, data_plane={"enabled": False},
++            checkpointing={"checkpoint_must_save_by": None, "enabled": False, "save_period": 10}, env={}, logger={},
++        )
++        state = GRPOSaveState(consumed_samples=0, current_step=0, current_epoch=0, total_steps=0, total_valid_tokens=0, val_reward=0.0)
++        try:
++            grpo_mod.async_grpo_train(
++                policy=policy, policy_generation=gen, dataloader=[0], val_dataloader=None,  # type: ignore[arg-type]
++                tokenizer=SimpleNamespace(pad_token_id=0), loss_fn=None, task_to_env={}, val_task_to_env=None,  # type: ignore[arg-type]
++                logger=SimpleNamespace(), checkpointer=SimpleNamespace(get_latest_checkpoint_path=lambda: None, shutdown=lambda: None),  # type: ignore[arg-type]
++                grpo_save_state=state, master_config=cfg, max_trajectory_age_steps=1,  # type: ignore[arg-type]
++            )
++        except _StopAfterTrain:
++            return counts
++        except RuntimeError:
++            counts["aborted"] = 1
++            return counts
++        return counts
++
++    assert _run_async([0.0, 1.0, 0.0, 0.0]) == {"get_logprobs": 1, "train": 1}
++    assert _run_async([0.0, 0.0, 0.0, 0.0]) == {"get_logprobs": 0, "train": 0, "aborted": 1}
++    assert _run_async([0.0, 1.0, 0.0, 0.0], mask_all=True) == {"get_logprobs": 1, "train": 0, "aborted": 1}
++
++
++def test_sync_guard_aborts_before_logprobs(monkeypatch):
++    counts = {"get_logprobs": 0, "train": 0}
++    repeated = BatchedDataDict(
++        {
++            "total_reward": torch.zeros(4, dtype=torch.float32),
++            "baseline": torch.zeros(4, dtype=torch.float32),
++            "std": torch.zeros(4, dtype=torch.float32),
++            "loss_multiplier": torch.ones(4, dtype=torch.float32),
++            "truncated": [False] * 4,
++            "mask_sample": [False] * 4,
++            grpo_mod.PROMPT_GROUP_IDS_KEY: torch.tensor([[0], [0], [1], [1]]),
++            "message_log": [
++                [{"role": "user", "content": f"q{i // 2}"}, {"role": "assistant", "content": f"a{i}"}]
++                for i in range(4)
++            ],
++        }
++    )
++    flat = BatchedDataDict(
++        {
++            "token_ids": torch.zeros((4, 4), dtype=torch.long),
++            "generation_logprobs": torch.full((4, 4), -0.5, dtype=torch.float32),
++            "token_loss_mask": torch.tensor([[0.0, 1.0, 1.0, 0.0]] * 4),
++            "content": ["a"] * 4,
++        }
++    )
++    flat.get_multimodal_dict = lambda **_k: {}  # type: ignore[method-assign]
++    for attr, val in (
++        ("MemoryTracker", lambda: SimpleNamespace(snapshot_start_of_stage=lambda *_a, **_k: None)),
++        ("get_telemetry_handle", lambda: None),
++        ("maybe_gpu_profile_step", lambda *_a, **_k: None),
++        ("should_use_nemo_gym", lambda _c: False),
++        ("refit_policy_generation", lambda *_a, **_k: {}),
++        ("run_multi_turn_rollout", lambda **_k: (repeated, {"mean_gen_tokens_per_sample": 4.0})),
++        ("dynamic_sampling", lambda rb, _r, _s, _b, n, *_a, **_k: (rb, True, n, {})),
++        ("backfill_missing_routed_experts", lambda *_a, **_k: None),
++        ("_apply_mask_sample_filter", lambda _rb: 0),
++        ("add_grpo_token_loss_masks_and_generation_logprobs", lambda _ml: None),
++        ("batched_message_log_to_flat_message", lambda _ml, **_k: (flat, torch.full((4,), 4))),
++        ("_preserve_router_replay_routed_experts", lambda *_a, **_k: None),
++        ("collect_multimodal_payload_metrics", lambda *_a, **_k: {}),
++        ("print_multimodal_payload_metrics", lambda *_a, **_k: None),
++        ("_resolve_logprob_skip_flags", lambda _c: (False, True)),
++    ):
++        monkeypatch.setattr(grpo_mod, attr, val)
++    policy = SimpleNamespace(
++        prepare_for_lp_inference=lambda: None,
++        get_logprobs=lambda *_a, **_k: counts.__setitem__("get_logprobs", counts["get_logprobs"] + 1) or {},
++        prepare_for_training=lambda: None,
++        train=lambda *_a, **_k: counts.__setitem__("train", counts["train"] + 1),
++        finish_training=lambda: None,
++    )
++    gen = SimpleNamespace(
++        prepare_for_generation=lambda: None,
++        finish_generation=lambda: None,
++        clear_logger_metrics=lambda: None,
++        get_logger_metrics=lambda: {},
++        get_step_metrics=lambda: {},
++    )
++    batch = BatchedDataDict({"message_log": repeated["message_log"][:2]})
++    cfg = SimpleNamespace(
++        grpo=_base_grpo_cfg(
++            val_at_start=False,
++            val_at_end=False,
++            use_dynamic_sampling=False,
++            debug_payload_metrics=False,
++            mask_invalid_samples_in_advantage=True,
++            fail_on_zero_signal_batch=True,
++            seq_logprob_error_threshold=None,
++            max_rollout_turns=1,
++            use_dynamic_sampling_cache=False,
++            reward_shaping={"enabled": False},
++            reward_scaling={"enabled": False},
++            adv_estimator={"name": "grpo"},
++        ),
++        loss_fn=SimpleNamespace(
++            use_importance_sampling_correction=True,
++            seq_logprob_error_threshold=1.5,
++            group_mean_length_normalization=False,
++            group_mean_length_floor=256.0,
++            token_level_loss=False,
++        ),
++        policy={
++            "make_sequence_length_divisible_by": 1,
++            "precision": "bfloat16",
++            "max_total_sequence_length": 128,
++            "generation": {"backend": "vllm", "colocated": {"enabled": False}},
++        },
++        data={"use_multiple_dataloader": False},
++        checkpointing={"enabled": False, "save_period": 10, "checkpoint_must_save_by": None},
++        env={},
++        logger={"wandb_enabled": False, "num_val_samples_to_print": 0},
++        reward_penalties=None,
++    )
++    state = GRPOSaveState(
++        consumed_samples=0, current_step=0, current_epoch=0, total_steps=0, total_valid_tokens=0, val_reward=0.0
++    )
++    with pytest.raises(RuntimeError, match="Zero-signal batch at step 1"):
++        grpo_mod._grpo_train_impl(
++            policy=policy, policy_generation=gen, wrapped_dataloader=[batch], val_dataloader=None,  # type: ignore[arg-type]
++            tokenizer=SimpleNamespace(pad_token_id=0), loss_fn=None, task_to_env={}, val_task_to_env=None,  # type: ignore[arg-type]
++            logger=SimpleNamespace(log_metrics=lambda *_a, **_k: None), checkpointer=SimpleNamespace(), grpo_save_state=state, master_config=cfg,  # type: ignore[arg-type]
++        )
++    assert counts == {"get_logprobs": 0, "train": 0}
++
++
++def test_loss_side_zero_signal_guard_and_pre_optimizer_abort(monkeypatch):
++    from pathlib import Path
++
++    from nemo_rl.algorithms.loss.loss_functions import (
++        ClippedPGLossConfig,
++        ClippedPGLossFn,
++        check_nonzero_loss_signal_or_abort,
++    )
++    from nemo_rl.algorithms.loss.wrapper import SequencePackingLossWrapper
++
++    cfg = ClippedPGLossConfig(
++        reference_policy_kl_penalty=0.0,
++        ratio_clip_min=0.2,
++        ratio_clip_max=0.2,
++        ratio_clip_c=None,
++        use_on_policy_kl_approximation=False,
++        use_importance_sampling_correction=True,
++        truncated_importance_sampling_type="tis",
++        truncated_importance_sampling_ratio=2.0,
++        truncated_importance_sampling_ratio_min=0.0,
++        sequence_level_importance_ratios=False,
++        token_level_loss=False,
++        force_on_policy_ratio=True,
++        seq_logprob_error_threshold=1.5,
++    )
++    loss_default = ClippedPGLossFn(cfg, abort_on_zero_signal=False)
++    loss_guarded = ClippedPGLossFn(cfg, abort_on_zero_signal=True)
++    assert "loss_nonzero_adv_valid_tokens" not in loss_default.metric_normalizations
++    assert "loss_nonzero_adv_valid_tokens" in loss_guarded.metric_normalizations
++
++    # Initially informative batch: seq 0 has adv=+1, seq 1 has adv=-1, BOTH exceed seq_logprob_error_threshold=1.5
++    data = BatchedDataDict(
++        {
++            "input_ids": torch.zeros((2, 4), dtype=torch.long),
++            "token_mask": torch.tensor([[0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]]),
++            "sample_mask": torch.tensor([1.0, 1.0]),
++            "advantages": torch.tensor([[0.0, 1.0, 1.0, 0.0], [0.0, -1.0, -1.0, 0.0]]),
++            "generation_logprobs": torch.full((2, 4), -3.0),
++        }
++    )
++    curr_lp = torch.full((2, 3), -0.5, requires_grad=True)  # exp(|-3.0 - -0.5|) = exp(2.5) > 1.5 -> masked!
++    _, metrics_off = loss_default(
++        data=data,
++        global_valid_seqs=torch.tensor(2.0),
++        global_valid_toks=torch.tensor(4.0),
++        next_token_logprobs=curr_lp,
++    )
++    assert "loss_nonzero_adv_valid_tokens" not in metrics_off
++    _, metrics_all_rejected = loss_guarded(
++        data=data,
++        global_valid_seqs=torch.tensor(2.0),
++        global_valid_toks=torch.tensor(4.0),
++        next_token_logprobs=curr_lp,
++    )
++    assert metrics_all_rejected["num_masked_seqs_by_loss_logprob_error"] == 2.0
++    assert metrics_all_rejected["loss_nonzero_adv_valid_tokens"] == 0.0
++
++    # When seq 0 is rejected by drift and seq 1 survives (0-advantage seq 1 still has 0 signal; nonzero-adv seq 1 has 2)
++    data_partial = BatchedDataDict(
++        {
++            "input_ids": torch.zeros((2, 4), dtype=torch.long),
++            "token_mask": torch.tensor([[0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]]),
++            "sample_mask": torch.tensor([1.0, 1.0]),
++            "advantages": torch.tensor([[0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0]]),
++            "generation_logprobs": torch.tensor([[-3.0, -3.0, -3.0, -3.0], [-0.5, -0.5, -0.5, -0.5]]),
++        }
++    )
++    _, metrics_only_zero_adv_left = loss_guarded(
++        data=data_partial,
++        global_valid_seqs=torch.tensor(2.0),
++        global_valid_toks=torch.tensor(4.0),
++        next_token_logprobs=curr_lp,
++    )
++    assert metrics_only_zero_adv_left["num_masked_seqs_by_loss_logprob_error"] == 1.0
++    assert metrics_only_zero_adv_left["loss_nonzero_adv_valid_tokens"] == 0.0
++
++    data_surviving = BatchedDataDict(
++        {
++            "input_ids": torch.zeros((2, 4), dtype=torch.long),
++            "token_mask": torch.tensor([[0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]]),
++            "sample_mask": torch.tensor([1.0, 1.0]),
++            "advantages": torch.tensor([[0.0, 1.0, 1.0, 0.0], [0.0, -1.0, -1.0, 0.0]]),
++            "generation_logprobs": torch.tensor([[-3.0, -3.0, -3.0, -3.0], [-0.5, -0.5, -0.5, -0.5]]),
++        }
++    )
++    _, metrics_surviving = loss_guarded(
++        data=data_surviving,
++        global_valid_seqs=torch.tensor(2.0),
++        global_valid_toks=torch.tensor(4.0),
++        next_token_logprobs=curr_lp,
++    )
++    assert metrics_surviving["loss_nonzero_adv_valid_tokens"] == 2.0
++
++    # SequencePackingLossWrapper sums loss_nonzero_adv_valid_tokens across packed sequences
++    packed = SequencePackingLossWrapper(
++        loss_fn=loss_guarded,
++        prepare_fn=lambda logits, data, **_k: ({"next_token_logprobs": logits[:, :-1]}, data),
++        cu_seqlens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
++    )
++    packed_lp = torch.full((1, 8), -0.5, requires_grad=True)
++    _, packed_metrics = packed(
++        packed_lp, data_surviving, torch.tensor(2.0), torch.tensor(4.0)
++    )
++    assert packed_metrics["loss_nonzero_adv_valid_tokens"] == 2.0
++
++    # check_nonzero_loss_signal_or_abort reduces across PP broadcast and DP all_reduce, aborting BEFORE optimizer/scheduler
++    events: list[str] = []
++
++    def fake_broadcast(tensor: torch.Tensor, src: int, group: Any) -> None:
++        events.append(f"broadcast:{src}:{group}")
++        tensor.fill_(0.0)
++
++    def fake_all_reduce_zero(tensor: torch.Tensor, op: Any, group: Any) -> None:
++        events.append(f"all_reduce:{group}")
++        tensor.add_(0.0)
++
++    def fake_all_reduce_peer_has_signal(tensor: torch.Tensor, op: Any, group: Any) -> None:
++        events.append(f"all_reduce:{group}")
++        tensor.add_(4.0)
++
++    monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
++    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce_zero)
++    aborted = {"zero_grad": 0, "opt_step": 0, "sched_step": 0}
++    with pytest.raises(RuntimeError, match="Aborting before optimizer.step\\(\\) and scheduler.step\\(\\)"):
++        check_nonzero_loss_signal_or_abort(
++            0.0,
++            dp_group="dp",
++            cp_group="cp",
++            pp_group="pp",
++            pp_last_rank=3,
++            device="cpu",
++            batch_idx=0,
++            on_abort=lambda: aborted.__setitem__("zero_grad", aborted["zero_grad"] + 1),
++        )
++        aborted["opt_step"] += 1
++        aborted["sched_step"] += 1
++    assert events == ["broadcast:3:pp", "all_reduce:cp", "all_reduce:dp"]
++    assert aborted == {"zero_grad": 1, "opt_step": 0, "sched_step": 0}
++
++    # Peer DP rank having surviving signal allows the step to proceed
++    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce_peer_has_signal)
++    assert check_nonzero_loss_signal_or_abort(0.0, dp_group="dp", device="cpu", batch_idx=0) == 4.0
++
++    # Verify BOTH MegatronPolicyWorker.train and DTensorPolicyWorkerV2.train invoke the guard BEFORE optimizer.step()
++    # and scheduler.step(), and setup() wires fail_on_zero_signal_batch into ClippedPGLossFn(abort_on_zero_signal=...).
++    repo_root = Path(grpo_mod.__file__).resolve().parents[2]
++    for rel_path in (
++        "nemo_rl/models/policy/workers/megatron_policy_worker.py",
++        "nemo_rl/models/policy/workers/dtensor_policy_worker_v2.py",
++    ):
++        src = (repo_root / rel_path).read_text(encoding="utf-8")
++        tree = ast.parse(src)
++        train_fn = next(
++            n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "train"
++        )
++        guard_lines = [
++            n.lineno
++            for n in ast.walk(train_fn)
++            if isinstance(n, ast.Call)
++            and isinstance(n.func, ast.Name)
++            and n.func.id == "check_nonzero_loss_signal_or_abort"
++        ]
++        opt_lines = [
++            n.lineno
++            for n in ast.walk(train_fn)
++            if isinstance(n, ast.Call)
++            and isinstance(n.func, ast.Attribute)
++            and n.func.attr == "step"
++            and isinstance(n.func.value, ast.Attribute)
++            and n.func.value.attr == "optimizer"
++        ]
++        sched_lines = [
++            n.lineno
++            for n in ast.walk(train_fn)
++            if isinstance(n, ast.Call)
++            and isinstance(n.func, ast.Attribute)
++            and n.func.attr == "step"
++            and isinstance(n.func.value, ast.Attribute)
++            and n.func.value.attr == "scheduler"
++        ]
++        assert len(guard_lines) == 1 and len(opt_lines) == 1 and len(sched_lines) == 1
++        assert guard_lines[0] < opt_lines[0] < sched_lines[0]
++        if rel_path.endswith("megatron_policy_worker.py"):
++            guard_call = next(
++                n
++                for n in ast.walk(train_fn)
++                if isinstance(n, ast.Call)
++                and isinstance(n.func, ast.Name)
++                and n.func.id == "check_nonzero_loss_signal_or_abort"
++            )
++            dp_kw = next(kw for kw in guard_call.keywords if kw.arg == "dp_group")
++            assert isinstance(dp_kw.value, ast.Call) and any(
++                k.arg == "with_context_parallel"
++                and isinstance(k.value, ast.Constant)
++                and k.value.value is True
++                for k in dp_kw.value.keywords
++            )
++
++    # Verify setup() passes abort_on_zero_signal into ClippedPGLossFn
++    setup_tree = ast.parse(inspect.getsource(grpo_mod.setup))
++    pg_calls = [
++        n
++        for n in ast.walk(setup_tree)
++        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "ClippedPGLossFn"
++    ]
++    assert len(pg_calls) == 1
++    assert any(kw.arg == "abort_on_zero_signal" for kw in pg_calls[0].keywords)
++
++    # ICE-POP zeroing all informative sequences also produces loss_nonzero_adv_valid_tokens == 0.0
++    icepop_loss = ClippedPGLossFn(
++        ClippedPGLossConfig(
++            reference_policy_kl_penalty=0.0,
++            ratio_clip_min=0.2,
++            ratio_clip_max=0.2,
++            ratio_clip_c=None,
++            use_on_policy_kl_approximation=False,
++            use_importance_sampling_correction=True,
++            truncated_importance_sampling_type="icepop",
++            truncated_importance_sampling_ratio=2.0,
++            truncated_importance_sampling_ratio_min=0.5,
++            sequence_level_importance_ratios=False,
++            token_level_loss=False,
++            force_on_policy_ratio=True,
++            seq_logprob_error_threshold=None,
++        ),
++        abort_on_zero_signal=True,
++    )
++    _, icepop_metrics = icepop_loss(
++        data=data,
++        global_valid_seqs=torch.tensor(2.0),
++        global_valid_toks=torch.tensor(4.0),
++        next_token_logprobs=curr_lp,
++    )
++    assert icepop_metrics["loss_nonzero_adv_valid_tokens"] == 0.0
+-- 
+2.54.0
+
