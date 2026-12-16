@@ -1,0 +1,16 @@
+# The tools layout (8 trainer and 4 vLLM nodes) on chonk-lc-16k-v0.1-ep1 iter_0019374, the SFT v0.1
+# export. Trained at 16K context: config.json has max_position_embeddings 16384 and no rope scaling
+# (rope_type default, theta 10000), so this checkpoint CANNOT be used with the 128K task file —
+# vLLM refuses a max_model_len above the config's derived maximum. Same architecture as v0.2/v0.3
+# (Apertus2KDAForCausalLM, linear_num_key_heads 28). The export carries no modeling code, so run.sh
+# stages a copy next to the base model with the shards linked.
+defaults: apertus2-chonk-sft-vllm-adamw-tools.yaml
+
+# Absolute: the export stays in the store (run.sh reads a relative path under SCRATCH).
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-16k-v0.1-ep1-iter_0019374
+
+cluster:
+  num_nodes: 12
+
+policy:
+  model_name: ${oc.env:SCRATCH}/models/chonk-lc-16k-v0.1-ep1-iter_0019374
