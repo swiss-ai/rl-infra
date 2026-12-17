@@ -10,20 +10,24 @@ context: 65536
 
 grpo:
   num_prompts_per_step: 128  # 128 x 8 = 1,024 rollouts/step
-  max_num_steps: 120  # single pass over the 15,360-prompt mix
+  max_num_steps: 120  # 120 steps (~1 epoch's worth of prompts across the 15,360-prompt mix)
+  val_period: 10  # validate every 10 steps
   refit_timeout_s: 300.0  # fail stalled NCCL weight refits after 5 minutes
-  mask_invalid_samples_in_advantage: true  # exclude sample_mask==0 and mask_sample rows from sibling baselines and _rows_to_train
-  log_valid_validation_metrics: true  # log unmasked valid_accuracy, valid_samples, masked_samples, and mask_rate overall and per agent
+  seq_logprob_error_threshold: 1.5  # driver-side drift masking before advantage estimation so masked rows leave sibling baselines
+  mask_invalid_samples_in_advantage: true  # exclude sample_mask==0 and mask_sample rows from sibling baselines and mixed-group detection
+  log_valid_validation_metrics: true  # log unmasked valid_accuracy, valid_samples, masked_samples, and mask_rate overall, per agent, and per source
   fail_on_zero_signal_batch: true  # abort before policy.train() and optimizer.step() if no valid nonzero-advantage signal remains
   async_grpo:
-    max_trajectory_age_steps: 2  # absorbs long-tail 40-turn stragglers across 1,024 rollouts without buffer starvation while bounding staleness
+    max_trajectory_age_steps: 2  # bounds off-policy staleness while allowing async overlap for long-tail 40-turn trajectories
   reward_shaping:
     enabled: true
     use_final_turn_truncated: true  # zero reward when the episode ends incomplete or reaches max_total_sequence_length
 
 loss_fn:
+  force_on_policy_ratio: false  # share driver-computed prev_logprobs across drift masking, PPO ratio diagnostics, and TIS
   token_level_loss: false  # sequence-level averaging prevents longer failed rollouts from outweighing shorter correct ones
-  seq_logprob_error_threshold: 1.5  # mask sequences with severe trainer/vLLM logprob divergence
+  group_mean_length_normalization: false  # explicit sequence-level objective (requires token_level_loss: true when enabled)
+  seq_logprob_error_threshold: null  # driver-side grpo.seq_logprob_error_threshold owns drift masking
   log_is_and_entropy_diagnostics: true
 
 policy:
@@ -48,8 +52,8 @@ policy:
       NRL_MEM_HISTORY: "0"
 
 checkpointing:
-  # Inherits save_period: 20 (1:1 with val_period: 20); ft_save_period: 10 bounds crash loss to <=10 steps (12 scheduled saves over 120 steps).
-  ft_save_period: 10
+  save_period: 20  # durable optimizer checkpoints (steps 20, 40, ..., 120); val_period: 10 logs intermediate curves
+  ft_save_period: 5  # rotating crash-recovery checkpoint (bounds lost optimizer progress to <=5 steps)
 
 env:
   train_off_head: true  # keep trainer workers off the Ray head node at 64K
