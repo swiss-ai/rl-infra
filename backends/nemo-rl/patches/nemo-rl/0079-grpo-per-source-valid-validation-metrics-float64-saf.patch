@@ -1,0 +1,1431 @@
+From 73516b3edfe29c49d56094e3fc06f31233e4c151 Mon Sep 17 00:00:00 2001
+From: Ramon Kaspar <ramonkaspar@gmail.com>
+Date: Thu, 17 Dec 2026 12:53:51 +0100
+Subject: [PATCH] grpo: per-source valid validation metrics, float64-safe drift
+ masking, and masked-safe loss math
+
+Add four targeted fixes for multi-source async GRPO with driver-side sequence drift masking:
+
+1. Per-source valid validation metrics (gated on grpo.log_valid_validation_metrics):
+   Capture per-row extra_env_info['source'] (falling back per-row to top-level 'source')
+   in validate() before run_nemo_gym_rollout_sync replaces val_batch, assert alignment,
+   and emit source/<name>/{valid_accuracy,valid_samples,masked_samples,mask_rate}.
+2. Float64-safe driver drift masking and effective learning-population telemetry:
+   Optionally fail fast on non-finite trainer prev_logprobs on active tokens when
+   fail_on_zero_signal_batch is enabled, accumulate seq_mult_prob_error via float64 sum
+   reduction with masked-safe torch.where + clamp(max=80.0), emit masked_correct_rate /
+   masked_incorrect_rate alongside exact drift_evaluated_{rows,winners,losers} and
+   drift_masked_{winners,losers} counts, and log mixed_groups_before_drift,
+   mixed_groups_after_drift, groups_collapsed_by_drift, and valid_nonzero_advantage_seqs
+   when mask_invalid_samples_in_advantage is enabled.
+3. Masked-safe loss and diagnostic arithmetic in ClippedPGLossFn:
+   Zero inactive (mask == 0) positions via torch.where before PPO ratios, IS weights,
+   KL/entropy/token_mult_prob_error diagnostics, and logaddexp-based JS divergence so
+   masked padding NaNs or driver-rejected extreme-drift rows never poison loss, backward
+   gradients, or diagnostics while finite active-token values remain bit-identical.
+4. Async GRPO telemetry:
+   Preserve driver_nonfinite_gen_seqs on the skip_prev_logprobs=False branch and filter
+   advantages/{mean,max,min} by active unmasked samples when
+   mask_invalid_samples_in_advantage is enabled.
+---
+ nemo_rl/algorithms/grpo.py                    | 258 ++++++-
+ nemo_rl/algorithms/loss/loss_functions.py     |  85 ++-
+ .../test_source_val_and_seq_drift_masking.py  | 701 ++++++++++++++++++
+ 3 files changed, 978 insertions(+), 66 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_source_val_and_seq_drift_masking.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 882eeb129..984c1abf9 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -2616,6 +2616,30 @@ def _assert_nonzero_signal_batch(
+         raise RuntimeError(msg)
+ 
+ 
++def _count_mixed_groups(
++    rewards: torch.Tensor,
++    prompt_ids: torch.Tensor,
++    valid_mask: Optional[torch.Tensor],
++    token_mask: Optional[torch.Tensor] = None,
++) -> int:
++    """Count prompt groups with >=2 valid active-token rows and distinct rewards."""
++    r = rewards.float()
++    if r.numel() == 0:
++        return 0
++    eff = (
++        valid_mask.to(device=r.device).float() > 0.5
++        if valid_mask is not None
++        else torch.ones(r.numel(), dtype=torch.bool, device=r.device)
++    )
++    if token_mask is not None:
++        tm = token_mask.to(device=r.device).float()
++        shifted = tm[:, 1:] if tm.ndim >= 2 else tm
++        eff = eff & (shifted.sum(dim=-1) > 0)
++    has_signal, _, _ = _group_reward_bounds(r, prompt_ids, eff)
++    _, group = torch.unique(prompt_ids, dim=0, return_inverse=True)
++    return int(torch.unique(group[has_signal.to(device=group.device)]).numel())
++
++
+ def _check_zero_signal_if_enabled(
+     master_config: MasterConfig,
+     rewards: torch.Tensor,
+@@ -2653,23 +2677,29 @@ def _compute_valid_validation_metrics(
+     total_rewards: list[float],
+     total_masked: list[bool],
+     total_agent_names: Optional[list[Optional[str]]] = None,
++    total_source_names: Optional[list[Optional[str]]] = None,
+ ) -> dict[str, float]:
+-    """Compute unmasked validation accuracy, valid/masked counts, and mask rate overall and per agent."""
++    """Compute unmasked validation accuracy, valid/masked counts, and mask rate overall, per agent, and per source."""
+     metrics = _valid_stats(total_rewards, total_masked)
+     if total_rewards and metrics["valid_samples"] == 0.0:
+         print(
+             f"  WARNING: 0 valid validation samples (all {len(total_rewards)} masked); valid_accuracy=nan",
+             flush=True,
+         )
+-    if total_agent_names and len(total_agent_names) == len(total_rewards):
+-        by_agent: dict[str, tuple[list[float], list[bool]]] = {}
+-        for agent, reward, is_masked in zip(total_agent_names, total_rewards, total_masked, strict=True):
+-            if isinstance(agent, str) and agent:
+-                r_list, m_list = by_agent.setdefault(agent, ([], []))
++    for names, prefix_fmt in ((total_agent_names, "{}/"), (total_source_names, "source/{}/")):
++        if names is None:
++            continue
++        assert len(names) == len(total_rewards), (
++            f"Validation metadata length mismatch: {len(names)} != {len(total_rewards)}"
++        )
++        by_group: dict[str, tuple[list[float], list[bool]]] = {}
++        for name, reward, is_masked in zip(names, total_rewards, total_masked, strict=True):
++            if isinstance(name, str) and name:
++                r_list, m_list = by_group.setdefault(name, ([], []))
+                 r_list.append(float(reward))
+                 m_list.append(bool(is_masked))
+-        for agent, (r_list, m_list) in sorted(by_agent.items()):
+-            metrics.update(_valid_stats(r_list, m_list, prefix=f"{agent}/"))
++        for name, (r_list, m_list) in sorted(by_group.items()):
++            metrics.update(_valid_stats(r_list, m_list, prefix=prefix_fmt.format(name)))
+     return metrics
+ 
+ 
+@@ -3104,6 +3134,13 @@ def _placeholder_seq_logprob_error_metrics() -> dict[str, float]:
+         "min_seq_mult_prob_error_after_mask": 0.0,
+         "num_masked_seqs_by_logprob_error": 0,
+         "masked_correct_pct": 0.0,
++        "masked_correct_rate": 0.0,
++        "masked_incorrect_rate": 0.0,
++        "drift_evaluated_rows": 0,
++        "drift_evaluated_winners": 0,
++        "drift_evaluated_losers": 0,
++        "drift_masked_winners": 0,
++        "drift_masked_losers": 0,
+         "num_nonfinite_generation_seqs": 0,
+     }
+ 
+@@ -3188,6 +3225,7 @@ def compute_and_apply_seq_logprob_error_masking(
+     train_data: BatchedDataDict,
+     rewards: torch.Tensor,
+     seq_logprob_error_threshold: Optional[float],
++    fail_on_nonfinite_prev_logprobs: bool = False,
+ ) -> dict:
+     """Compute sequence-level logprob error metrics and optionally mask high-error sequences.
+ 
+@@ -3206,7 +3244,8 @@ def compute_and_apply_seq_logprob_error_masking(
+     Returns:
+         Dict with keys: max_seq_mult_prob_error, mean_seq_mult_prob_error,
+         min_seq_mult_prob_error, max/mean/min_seq_mult_prob_error_after_mask,
+-        num_masked_seqs, masked_correct_pct, num_nonfinite_generation_seqs
++        num_masked_seqs, masked_correct_pct, masked_correct_rate,
++        masked_incorrect_rate, num_nonfinite_generation_seqs
+     """
+     # Compute sequence-level logprob error metrics (always)
+     token_mask = train_data["token_mask"][:, 1:]
+@@ -3229,26 +3268,33 @@ def compute_and_apply_seq_logprob_error_masking(
+             flush=True,
+         )
+ 
+-    lp_error = torch.abs(generation_logprobs - prev_logprobs)
+-
+     # Use combined mask exactly as in loss function
+     mask = token_mask * sample_mask.unsqueeze(-1)
+ 
+-    # Calculate sequence-level multiplicative prob error.
+-    #
+-    # NOTE: When a sequence is fully masked (mask.sum == 0), it should not contribute to
+-    # min/mean/max statistics; otherwise, it would yield a spurious 0 due to denominator
+-    # clamping and incorrectly drag min_seq_mult_prob_error to 0.
+-    denom = mask.sum(dim=-1)
++    # A non-finite trainer forward is a training-health failure, not rollout drift.
++    if (
++        fail_on_nonfinite_prev_logprobs
++        and ((~torch.isfinite(prev_logprobs)) & (mask > 0)).any().item()
++    ):
++        raise RuntimeError(
++            "Non-finite trainer prev_logprobs on active tokens in "
++            "compute_and_apply_seq_logprob_error_masking."
++        )
++
++    # Calculate sequence-level multiplicative prob error with a float64 sum reduction
++    # so long contexts with extreme clamped token errors cannot overflow without
++    # allocating dense [B, T] float64 tensors, and masked positions never NaN*0.
++    denom = mask.sum(dim=-1, dtype=torch.float64)
+     valid_seq_mask = denom > 0
+ 
+-    # EXACT same calculation as token_mult_prob_error but per-sequence (for valid sequences)
+-    seq_mult_prob_error = torch.zeros_like(denom, dtype=lp_error.dtype)
++    seq_mult_prob_error = torch.zeros(denom.shape, dtype=torch.float64, device=denom.device)
+     if valid_seq_mask.any():
+-        num = (torch.exp(lp_error * mask) * mask).sum(dim=-1)
+-        seq_mult_prob_error[valid_seq_mask] = num[valid_seq_mask] / denom[
+-            valid_seq_mask
+-        ].clamp(min=1)
++        lp_error = torch.abs(generation_logprobs.float() - prev_logprobs.float())
++        safe_lp_error = torch.where(mask > 0, lp_error, torch.zeros_like(lp_error))
++        num = (torch.exp(safe_lp_error.clamp(max=80.0)) * mask.float()).sum(
++            dim=-1, dtype=torch.float64
++        )
++        seq_mult_prob_error[valid_seq_mask] = num[valid_seq_mask] / denom[valid_seq_mask]
+ 
+         valid_errors = seq_mult_prob_error[valid_seq_mask]
+         max_seq_mult_prob_error = valid_errors.max().item()
+@@ -3262,6 +3308,17 @@ def compute_and_apply_seq_logprob_error_masking(
+     # Apply sequence-level masking if configured
+     num_masked_seqs = 0
+     masked_correct_pct = 0.0
++    masked_correct_rate = 0.0
++    masked_incorrect_rate = 0.0
++    rewards_flat = rewards.view(-1).to(device=valid_seq_mask.device)
++    active_before = (sample_mask > 0) & valid_seq_mask
++    correct_before = active_before & (rewards_flat > 0)
++    incorrect_before = active_before & (rewards_flat <= 0)
++    drift_evaluated_rows = int(active_before.sum().item())
++    drift_evaluated_winners = int(correct_before.sum().item())
++    drift_evaluated_losers = int(incorrect_before.sum().item())
++    drift_masked_winners = 0
++    drift_masked_losers = 0
+ 
+     # After-mask metrics (same as before if no threshold)
+     max_seq_mult_prob_error_after_mask = max_seq_mult_prob_error
+@@ -3279,7 +3336,7 @@ def compute_and_apply_seq_logprob_error_masking(
+         # Create mask for sequences below threshold
+         seq_error_mask = (
+             seq_mult_prob_error <= seq_logprob_error_threshold
+-        ).float() * original_sample_mask
++        ).to(original_sample_mask.dtype) * original_sample_mask
+ 
+         diff_mask = original_sample_mask - seq_error_mask
+         num_masked_seqs = int(diff_mask.sum().item())
+@@ -3287,9 +3344,15 @@ def compute_and_apply_seq_logprob_error_masking(
+         if num_masked_seqs > 0:
+             diff_mask_bool = diff_mask.bool()
+             masked_correct_count = int(
+-                (rewards.view(-1)[diff_mask_bool] == 1).sum().item()
++                (rewards_flat[diff_mask_bool] == 1).sum().item()
+             )
+             masked_correct_pct = masked_correct_count / num_masked_seqs
++            drift_masked_winners = int((diff_mask_bool & correct_before).sum().item())
++            drift_masked_losers = int((diff_mask_bool & incorrect_before).sum().item())
++            if drift_evaluated_winners > 0:
++                masked_correct_rate = drift_masked_winners / drift_evaluated_winners
++            if drift_evaluated_losers > 0:
++                masked_incorrect_rate = drift_masked_losers / drift_evaluated_losers
+ 
+         # Compute after-mask metrics (only for sequences that passed the threshold)
+         kept_mask = seq_error_mask.bool() & valid_seq_mask
+@@ -3314,7 +3377,8 @@ def compute_and_apply_seq_logprob_error_masking(
+         if num_masked_seqs > 0:
+             print(
+                 f"  • {masked_correct_count}/{num_masked_seqs} masked sequences were correct (reward=1)"
+-                f" → {masked_correct_pct:.2%}",
++                f" → {masked_correct_pct:.2%}"
++                f" (winner_mask_rate={masked_correct_rate:.2%}, loser_mask_rate={masked_incorrect_rate:.2%})",
+                 flush=True,
+             )
+ 
+@@ -3327,6 +3391,13 @@ def compute_and_apply_seq_logprob_error_masking(
+         "min_seq_mult_prob_error_after_mask": min_seq_mult_prob_error_after_mask,
+         "num_masked_seqs": num_masked_seqs,
+         "masked_correct_pct": masked_correct_pct,
++        "masked_correct_rate": masked_correct_rate,
++        "masked_incorrect_rate": masked_incorrect_rate,
++        "drift_evaluated_rows": drift_evaluated_rows,
++        "drift_evaluated_winners": drift_evaluated_winners,
++        "drift_evaluated_losers": drift_evaluated_losers,
++        "drift_masked_winners": drift_masked_winners,
++        "drift_masked_losers": drift_masked_losers,
+         "num_nonfinite_generation_seqs": num_nonfinite_generation_seqs,
+     }
+ 
+@@ -4041,12 +4112,37 @@ def _grpo_train_impl(
+                             _mask_nonfinite_generation_logprobs(train_data)
+                         )
+                 else:
++                    mixed_before_drift = (
++                        _count_mixed_groups(
++                            rewards,
++                            prompt_ids_for_adv,
++                            _combined_valid_mask(train_data["sample_mask"], repeated_batch),
++                            train_data["token_mask"],
++                        )
++                        if master_config.grpo.mask_invalid_samples_in_advantage
++                        else None
++                    )
+                     seq_error_result = compute_and_apply_seq_logprob_error_masking(
+                         train_data=train_data,
+                         rewards=rewards,
+                         seq_logprob_error_threshold=seq_logprob_error_threshold,
++                        fail_on_nonfinite_prev_logprobs=bool(
++                            master_config.grpo.fail_on_zero_signal_batch
++                        ),
+                     )
+                     seq_logprob_error_metrics = seq_error_result
++                    if mixed_before_drift is not None:
++                        mixed_after_drift = _count_mixed_groups(
++                            rewards,
++                            prompt_ids_for_adv,
++                            _combined_valid_mask(train_data["sample_mask"], repeated_batch),
++                            train_data["token_mask"],
++                        )
++                        seq_logprob_error_metrics["mixed_groups_before_drift"] = mixed_before_drift
++                        seq_logprob_error_metrics["mixed_groups_after_drift"] = mixed_after_drift
++                        seq_logprob_error_metrics["groups_collapsed_by_drift"] = max(
++                            0, mixed_before_drift - mixed_after_drift
++                        )
+                     if "num_masked_seqs" in seq_logprob_error_metrics:
+                         seq_logprob_error_metrics[
+                             "num_masked_seqs_by_logprob_error"
+@@ -4123,6 +4219,17 @@ def _grpo_train_impl(
+                     train_data["advantages"] = _clip_grpo_advantages(
+                         train_data["advantages"], master_config.grpo
+                     )
++                    if master_config.grpo.mask_invalid_samples_in_advantage:
++                        assert valid_mask is not None
++                        eff_tok = (train_data["token_mask"][:, 1:] > 0) & (
++                            valid_mask.to(device=train_data["token_mask"].device).unsqueeze(-1) > 0.5
++                        )
++                        seq_logprob_error_metrics["valid_nonzero_advantage_seqs"] = int(
++                            (eff_tok & (train_data["advantages"][:, 1:].abs() > 0))
++                            .any(dim=-1)
++                            .sum()
++                            .item()
++                        )
+ 
+                 memory_tracker.snapshot_start_of_stage("Policy train", dir())
+                 print("▶ Preparing for training...", flush=True)
+@@ -4233,9 +4340,15 @@ def _grpo_train_impl(
+                 flat_advantages = train_data["advantages"]
+                 flat_token_mask = flat_messages["token_loss_mask"]
+ 
+-                # Filter advantages using token mask (only valid response tokens)
++                # Filter advantages using the effective mask (exclude masked samples when opt-in is enabled)
++                effective_adv_mask = (
++                    (flat_token_mask > 0)
++                    & (train_data["sample_mask"].unsqueeze(-1) > 0)
++                    if master_config.grpo.mask_invalid_samples_in_advantage
++                    else flat_token_mask.bool()
++                )
+                 response_advantages = torch.masked_select(
+-                    flat_advantages, flat_token_mask.bool()
++                    flat_advantages, effective_adv_mask
+                 )
+ 
+                 memory_tracker.snapshot_start_of_stage("Metrics", dir())
+@@ -4736,6 +4849,7 @@ def validate(
+         total_rewards = []
+         total_masked: list[bool] = []
+         total_agent_names: list[Optional[str]] = []
++        total_source_names: list[Optional[str]] = []
+         total_task_names = []
+         total_lengths = []
+         all_message_logs = []  # Collect all message logs
+@@ -4755,6 +4869,27 @@ def validate(
+             if val_num_generations_per_prompt > 1:
+                 val_batch = val_batch.repeat_interleave(val_num_generations_per_prompt)
+ 
++            input_sources: list[Optional[str]] | None = None
++            if master_config.grpo.log_valid_validation_metrics:
++                extra_infos = (
++                    val_batch["extra_env_info"] if "extra_env_info" in val_batch else None
++                )
++                top_sources = val_batch["source"] if "source" in val_batch else None
++                if extra_infos is not None or top_sources is not None:
++                    n_rows = len(extra_infos) if extra_infos is not None else len(top_sources)
++                    input_sources = []
++                    for i in range(n_rows):
++                        src: Optional[str] = None
++                        if extra_infos is not None and isinstance(extra_infos[i], dict):
++                            cand = extra_infos[i].get("source")
++                            if isinstance(cand, str) and cand:
++                                src = cand
++                        if src is None and top_sources is not None and i < len(top_sources):
++                            cand = top_sources[i]
++                            if isinstance(cand, str) and cand:
++                                src = cand
++                        input_sources.append(src)
++
+             additional_metrics_to_report = dict()
+             # Generate responses (updates the LLMMessageLogType in batch_with_msg_logs)
+             # Use async rollouts when enabled by config/backend defaults.
+@@ -4850,6 +4985,18 @@ def validate(
+                     )
+                 else:
+                     total_agent_names.extend([None] * len(batch_rewards))
++                if input_sources is not None:
++                    assert len(input_sources) == len(batch_rewards), (
++                        f"Validation source metadata length mismatch: {len(input_sources)} != {len(batch_rewards)}"
++                    )
++                    total_source_names.extend(input_sources)
++                elif "source" in val_batch:
++                    total_source_names.extend(
++                        src if isinstance(src, str) and src else None
++                        for src in val_batch["source"]
++                    )
++                else:
++                    total_source_names.extend([None] * len(batch_rewards))
+             if "task_name" in val_batch:
+                 total_task_names.extend(val_batch["task_name"])
+             total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
+@@ -4901,7 +5048,7 @@ def validate(
+         if master_config.grpo.log_valid_validation_metrics:
+             val_metrics.update(
+                 _compute_valid_validation_metrics(
+-                    total_rewards, total_masked, total_agent_names
++                    total_rewards, total_masked, total_agent_names, total_source_names
+                 )
+             )
+         if pass_k is not None:
+@@ -6015,11 +6162,24 @@ def async_grpo_train(
+                         driver_nonfinite_gen_seqs
+                     )
+                 else:
++                    mixed_before_drift = (
++                        _count_mixed_groups(
++                            rewards,
++                            prompt_ids_for_adv,
++                            _combined_valid_mask(train_data["sample_mask"], repeated_batch),
++                            train_data["token_mask"],
++                        )
++                        if master_config.grpo.mask_invalid_samples_in_advantage
++                        else None
++                    )
+                     if train_rows is None:
+                         seq_error_result = compute_and_apply_seq_logprob_error_masking(
+                             train_data=train_data,
+                             rewards=rewards,
+                             seq_logprob_error_threshold=seq_logprob_error_threshold,
++                            fail_on_nonfinite_prev_logprobs=bool(
++                                master_config.grpo.fail_on_zero_signal_batch
++                            ),
+                         )
+                     else:
+                         trained_data = train_data.select_indices(train_rows)
+@@ -6027,11 +6187,30 @@ def async_grpo_train(
+                             train_data=trained_data,
+                             rewards=rewards[train_rows],
+                             seq_logprob_error_threshold=seq_logprob_error_threshold,
++                            fail_on_nonfinite_prev_logprobs=bool(
++                                master_config.grpo.fail_on_zero_signal_batch
++                            ),
+                         )
+                         sample_mask = train_data["sample_mask"].clone()
+                         sample_mask[train_rows] = trained_data["sample_mask"]
+                         train_data["sample_mask"] = sample_mask
+                     seq_logprob_error_metrics = seq_error_result
++                    if mixed_before_drift is not None:
++                        mixed_after_drift = _count_mixed_groups(
++                            rewards,
++                            prompt_ids_for_adv,
++                            _combined_valid_mask(train_data["sample_mask"], repeated_batch),
++                            train_data["token_mask"],
++                        )
++                        seq_logprob_error_metrics["mixed_groups_before_drift"] = mixed_before_drift
++                        seq_logprob_error_metrics["mixed_groups_after_drift"] = mixed_after_drift
++                        seq_logprob_error_metrics["groups_collapsed_by_drift"] = max(
++                            0, mixed_before_drift - mixed_after_drift
++                        )
++                    seq_logprob_error_metrics["num_nonfinite_generation_seqs"] = (
++                        seq_logprob_error_metrics.get("num_nonfinite_generation_seqs", 0)
++                        + driver_nonfinite_gen_seqs
++                    )
+                     if "num_masked_seqs" in seq_logprob_error_metrics:
+                         seq_logprob_error_metrics[
+                             "num_masked_seqs_by_logprob_error"
+@@ -6131,6 +6310,17 @@ def async_grpo_train(
+                     train_data["advantages"] = _clip_grpo_advantages(
+                         train_data["advantages"], master_config.grpo
+                     )
++                    if master_config.grpo.mask_invalid_samples_in_advantage:
++                        assert valid_mask is not None
++                        eff_tok = (train_data["token_mask"][:, 1:] > 0) & (
++                            valid_mask.to(device=train_data["token_mask"].device).unsqueeze(-1) > 0.5
++                        )
++                        seq_logprob_error_metrics["valid_nonzero_advantage_seqs"] = int(
++                            (eff_tok & (train_data["advantages"][:, 1:].abs() > 0))
++                            .any(dim=-1)
++                            .sum()
++                            .item()
++                        )
+ 
+                 print("▶ Preparing for training...")
+                 with timer.time("training_prep"):
+@@ -6409,9 +6599,15 @@ def async_grpo_train(
+                 flat_messages_content = flat_messages.get("content", [])
+                 del flat_messages
+ 
+-                # Filter advantages using token mask (only valid response tokens)
++                # Filter advantages using the effective mask (exclude masked samples when opt-in is enabled)
++                effective_adv_mask = (
++                    (flat_token_mask > 0)
++                    & (train_data["sample_mask"].unsqueeze(-1) > 0)
++                    if master_config.grpo.mask_invalid_samples_in_advantage
++                    else flat_token_mask.bool()
++                )
+                 response_advantages = torch.masked_select(
+-                    flat_advantages, flat_token_mask.bool()
++                    flat_advantages, effective_adv_mask
+                 )
+ 
+                 metrics = {
+diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
+index 6e5207d18..b4f89c425 100755
+--- a/nemo_rl/algorithms/loss/loss_functions.py
++++ b/nemo_rl/algorithms/loss/loss_functions.py
+@@ -663,24 +663,24 @@ class ClippedPGLossFn(LossFunction):
+         _loss_seq_guard_metrics: dict[str, float] = {}
+         if self.seq_logprob_error_threshold is not None:
+             with torch.no_grad():
+-                seq_denom = mask.sum(dim=-1)
++                seq_denom = mask.sum(dim=-1, dtype=torch.float64)
+                 valid_seq_mask = seq_denom > 0
+                 nonfinite_gen = (
+                     (~torch.isfinite(generation_logprobs)) & (mask > 0)
+                 ).any(dim=-1) & valid_seq_mask
+                 safe_lp_error = torch.where(
+-                    mask > 0, lp_error, torch.zeros_like(lp_error)
++                    mask > 0, lp_error.float(), torch.zeros_like(lp_error, dtype=torch.float32)
+                 )
+-                seq_mult_prob_error = torch.zeros_like(
+-                    seq_denom, dtype=lp_error.dtype
++                seq_mult_prob_error = torch.zeros(
++                    seq_denom.shape, dtype=torch.float64, device=seq_denom.device
+                 )
+                 if valid_seq_mask.any():
+                     seq_num = (
+-                        torch.exp(safe_lp_error.clamp(max=80.0)) * mask
+-                    ).sum(dim=-1)
++                        torch.exp(safe_lp_error.clamp(max=80.0)) * mask.float()
++                    ).sum(dim=-1, dtype=torch.float64)
+                     seq_mult_prob_error[valid_seq_mask] = seq_num[
+                         valid_seq_mask
+-                    ] / seq_denom[valid_seq_mask].clamp(min=1)
++                    ] / seq_denom[valid_seq_mask]
+                 finite_valid = valid_seq_mask & (~nonfinite_gen)
+                 if finite_valid.any():
+                     loss_seq_mult_prob_error_max = (
+@@ -716,9 +716,19 @@ class ClippedPGLossFn(LossFunction):
+             )
+             inv_group_len = (1.0 / group_mean_length).unsqueeze(-1)
+ 
++        # Zero inactive positions (mask == 0) before reductions, exponentials, and PPO ratios so
++        # masked padding NaNs or driver-rejected extreme-drift rows never poison loss/gradients or
++        # diagnostics via NaN*0 / inf*0, while active tokens remain raw and fail loudly if non-finite.
++        active_mask = mask > 0
++        zeros_lp = torch.zeros_like(curr_logprobs)
++        curr_logprobs_safe = torch.where(active_mask, curr_logprobs, zeros_lp)
++        prev_logprobs_safe = torch.where(active_mask, prev_logprobs, zeros_lp)
++        gen_logprobs_safe = torch.where(active_mask, finite_generation_logprobs, zeros_lp)
++        lp_error_safe = torch.where(active_mask, lp_error, zeros_lp)
++
+         # average over all tokens in the microbatch
+         mult_prob_error = masked_mean(
+-            torch.exp(lp_error * mask),
++            torch.exp(lp_error_safe),
+             mask,
+             global_normalization_factor=global_valid_toks,
+         ).item()
+@@ -726,8 +736,8 @@ class ClippedPGLossFn(LossFunction):
+         # gen-kl: kl(P_gen || P_train)
+         # where log_ratio = prev_logprobs - generation_logprobs
+         gen_kl_error = calculate_kl(
+-            logprobs=finite_generation_logprobs,
+-            logprobs_reference=prev_logprobs,
++            logprobs=gen_logprobs_safe,
++            logprobs_reference=prev_logprobs_safe,
+             kl_type=self.reference_policy_kl_type,
+             input_clamp_value=None,
+             output_clamp_value=None,
+@@ -741,8 +751,8 @@ class ClippedPGLossFn(LossFunction):
+         # policy-kl: kl(P_train || P_gen)
+         # where log_ratio = generation_logprobs - prev_logprobs
+         policy_kl_error = calculate_kl(
+-            logprobs=prev_logprobs,
+-            logprobs_reference=finite_generation_logprobs,
++            logprobs=prev_logprobs_safe,
++            logprobs_reference=gen_logprobs_safe,
+             kl_type=self.reference_policy_kl_type,
+             input_clamp_value=None,
+             output_clamp_value=None,
+@@ -753,22 +763,23 @@ class ClippedPGLossFn(LossFunction):
+             global_normalization_factor=global_valid_toks,
+         ).item()
+ 
+-        # Jensen-Shannon divergence
++        # Jensen-Shannon divergence (logaddexp avoids underflow on low-probability tokens)
+         # M = 0.5 * (P_train + P_gen)
+         # JSD = 0.5 * KL(P_train || M) + 0.5 * KL(P_gen || M)
+-        log_mixture = torch.log(
+-            0.5 * torch.exp(prev_logprobs)
+-            + 0.5 * torch.exp(finite_generation_logprobs)
++        log_mixture = (
++            torch.logaddexp(prev_logprobs_safe, gen_logprobs_safe) - math.log(2.0)
+         )
+         # KL(P_train || M)
+         kl_prev_to_mixture = (
+-            torch.exp(prev_logprobs - log_mixture) - (prev_logprobs - log_mixture) - 1
++            torch.exp(prev_logprobs_safe - log_mixture)
++            - (prev_logprobs_safe - log_mixture)
++            - 1
+         )
+ 
+         # KL(P_gen || M)
+         kl_gen_to_mixture = (
+-            torch.exp(finite_generation_logprobs - log_mixture)
+-            - (finite_generation_logprobs - log_mixture)
++            torch.exp(gen_logprobs_safe - log_mixture)
++            - (gen_logprobs_safe - log_mixture)
+             - 1
+         )
+ 
+@@ -780,6 +791,10 @@ class ClippedPGLossFn(LossFunction):
+ 
+         # Calculate KL regularization.
+         if self.reference_policy_kl_penalty != 0:
++            curr_unfiltered_safe = torch.where(
++                active_mask, curr_logprobs_unfiltered, zeros_lp
++            )
++            ref_lp_safe = torch.where(active_mask, reference_policy_logprobs, zeros_lp)
+             # When top-k/top-p filtering is enabled, we need special handling for KL:
+             # - reference_policy_logprobs is computed **without** filtering (see use_reference_model)
+             # - curr_logprobs/prev_logprobs are computed **with** filtering (for actor loss compatibility)
+@@ -795,11 +810,11 @@ class ClippedPGLossFn(LossFunction):
+             if self.use_on_policy_kl_approximation:
+                 # See: docs/guides/grpo.md#on-policy-kl-approximation
+                 kl_importance_weights = torch.exp(
+-                    curr_logprobs_unfiltered - generation_logprobs
++                    curr_unfiltered_safe - gen_logprobs_safe
+                 )
+             else:
+                 kl_importance_weights = torch.exp(
+-                    curr_logprobs_unfiltered - curr_logprobs_unfiltered.detach()
++                    curr_unfiltered_safe - curr_unfiltered_safe.detach()
+                 )
+             kl_importance_weights = torch.nan_to_num(
+                 kl_importance_weights, nan=0.0, posinf=0.0, neginf=0.0
+@@ -807,8 +822,8 @@ class ClippedPGLossFn(LossFunction):
+ 
+             # Compute KL loss
+             kl = self.reference_policy_kl_penalty * calculate_kl(
+-                logprobs=curr_logprobs_unfiltered,
+-                logprobs_reference=reference_policy_logprobs,
++                logprobs=curr_unfiltered_safe,
++                logprobs_reference=ref_lp_safe,
+                 kl_type=self.reference_policy_kl_type,
+                 input_clamp_value=self.kl_input_clamp_value,
+                 output_clamp_value=self.kl_output_clamp_value,
+@@ -840,11 +855,11 @@ class ClippedPGLossFn(LossFunction):
+         if self.force_on_policy_ratio:
+             # Force ratio to 1.0 for truly on-policy behavior
+             # Use curr_logprobs twice so ratio=1 but gradients still flow
+-            log_ratios = curr_logprobs - curr_logprobs.detach()
++            log_ratios = curr_logprobs_safe - curr_logprobs_safe.detach()
+             ratios = log_ratios.exp()  # = exp(0) = 1.0, but depends on curr_logprobs
+             ratios_clamped = ratios
+         elif not self.disable_ppo_ratio:
+-            log_ratios = curr_logprobs - prev_logprobs
++            log_ratios = curr_logprobs_safe - prev_logprobs_safe
+             if self.sequence_level_importance_ratios:
+                 seq_log_ratio_mean = masked_mean(
+                     log_ratios,
+@@ -859,11 +874,11 @@ class ClippedPGLossFn(LossFunction):
+                 1.0 - self.ratio_clip_min, 1.0 + self.ratio_clip_max
+             )
+         else:
+-            ratios = curr_logprobs
+-            ratios_clamped = curr_logprobs
++            ratios = curr_logprobs_safe
++            ratios_clamped = curr_logprobs_safe
+ 
+         if self.use_cispo:
+-            clip_loss = -advantages * ratios_clamped.detach() * curr_logprobs
++            clip_loss = -advantages * ratios_clamped.detach() * curr_logprobs_safe
+         else:
+             loss1 = -advantages * ratios
+             loss2 = -advantages * ratios_clamped
+@@ -887,7 +902,7 @@ class ClippedPGLossFn(LossFunction):
+         # See: docs/guides/grpo.md#importance-sampling-correction
+         if self.sequence_level_importance_ratios:
+             # importance weight w_i = exp(Σ_t (log π_actor − log π_behaviour))
+-            seq_lp_diff = ((prev_logprobs - generation_logprobs) * mask).sum(dim=-1)
++            seq_lp_diff = ((prev_logprobs_safe - gen_logprobs_safe) * mask).sum(dim=-1)
+             actor_importance_weights = torch.exp(seq_lp_diff).detach()
+             actor_importance_weights = torch.nan_to_num(
+                 actor_importance_weights, nan=0.0, posinf=0.0, neginf=0.0
+@@ -897,7 +912,7 @@ class ClippedPGLossFn(LossFunction):
+         else:
+             # Token-level correction
+             actor_importance_weights_expanded = torch.exp(
+-                prev_logprobs - generation_logprobs
++                prev_logprobs_safe - gen_logprobs_safe
+             )
+             actor_importance_weights_expanded = torch.nan_to_num(
+                 actor_importance_weights_expanded, nan=0.0, posinf=0.0, neginf=0.0
+@@ -957,7 +972,7 @@ class ClippedPGLossFn(LossFunction):
+             elif self.truncated_importance_sampling_type == "seq-mask-tis":
+                 # geo_mean_i = exp( mean_t( log(π_prev / π_gen) ) )
+                 log_is_ratio = torch.nan_to_num(
+-                    prev_logprobs - generation_logprobs,
++                    prev_logprobs_safe - gen_logprobs_safe,
+                     nan=0.0,
+                     posinf=0.0,
+                     neginf=0.0,
+@@ -1051,19 +1066,19 @@ class ClippedPGLossFn(LossFunction):
+         # See more details and other metrics in docs/guides/grpo.md#metrics
+         with torch.no_grad():
+             seq_entropy_approx = -masked_mean(
+-                torch.exp(curr_logprobs - finite_generation_logprobs) * curr_logprobs,
++                torch.exp(curr_logprobs_safe - gen_logprobs_safe) * curr_logprobs_safe,
+                 mask,
+                 global_normalization_factor=global_valid_toks,
+             )
+             _extra_diag_metrics: dict[str, float] = {}
+             if self.log_is_and_entropy_diagnostics:
+                 _raw_is_diag = torch.nan_to_num(
+-                    torch.exp(prev_logprobs.detach() - finite_generation_logprobs.detach()),
++                    torch.exp(prev_logprobs_safe.detach() - gen_logprobs_safe.detach()),
+                     nan=0.0,
+                     posinf=0.0,
+                     neginf=0.0,
+                 )
+-                _curr_lp_diag = curr_logprobs.detach()
++                _curr_lp_diag = curr_logprobs_safe.detach()
+                 _adv_diag = advantages.detach()
+                 _pos_adv_ind = (_adv_diag > 0.0).float()
+                 _neg_adv_ind = (_adv_diag < 0.0).float()
+@@ -1136,7 +1151,7 @@ class ClippedPGLossFn(LossFunction):
+             correct_valid_toks = correct_mask.sum()
+             if correct_valid_toks > 0:
+                 nll_loss = masked_mean(
+-                    -curr_logprobs,
++                    -curr_logprobs_safe,
+                     correct_mask,
+                     global_normalization_factor=correct_valid_toks,
+                 )
+diff --git a/tests/unit/algorithms/test_source_val_and_seq_drift_masking.py b/tests/unit/algorithms/test_source_val_and_seq_drift_masking.py
+new file mode 100644
+index 000000000..e5740548d
+--- /dev/null
++++ b/tests/unit/algorithms/test_source_val_and_seq_drift_masking.py
+@@ -0,0 +1,701 @@
++"""Tests for per-source valid validation metrics, float64-safe drift masking, and masked-safe loss math."""
++
++import math
++import sys
++import types
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++import torch
++
++import nemo_rl.algorithms.grpo as grpo_mod
++from nemo_rl.algorithms.advantage_estimator import (
++    AdvEstimatorConfig,
++    GRPOAdvantageEstimator,
++)
++from nemo_rl.algorithms.grpo import (
++    GRPOConfig,
++    GRPOSaveState,
++    _compute_valid_validation_metrics,
++    compute_and_apply_seq_logprob_error_masking,
++)
++from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++
++
++def _noop(*_a: Any, **_k: Any) -> None:
++    return None
++
++
++def _rem(fn: Any) -> SimpleNamespace:
++    return SimpleNamespace(remote=fn)
++
++
++def _loss_cfg(**overrides: Any) -> ClippedPGLossConfig:
++    base: dict[str, Any] = {
++        "ratio_clip_min": 0.2,
++        "ratio_clip_max": 0.2,
++        "ratio_clip_c": 3.0,
++        "reference_policy_kl_penalty": 0.0,
++        "disable_ppo_ratio": False,
++        "use_on_policy_kl_approximation": False,
++        "use_importance_sampling_correction": True,
++        "truncated_importance_sampling_type": "tis",
++        "truncated_importance_sampling_ratio": 2.0,
++        "token_level_loss": False,
++        "force_on_policy_ratio": False,
++    }
++    return ClippedPGLossConfig(**(base | overrides))
++
++
++def _drift_batch(
++    prev: torch.Tensor, gen: torch.Tensor, tok: torch.Tensor
++) -> BatchedDataDict:
++    return BatchedDataDict(
++        {
++            "token_mask": tok,
++            "sample_mask": torch.ones(prev.shape[0], dtype=torch.float32),
++            "prev_logprobs": prev,
++            "generation_logprobs": gen,
++        }
++    )
++
++
++def test_per_source_valid_validation_metrics_multi_batch_grouped_and_row_fallback(
++    monkeypatch,
++):
++    m = _compute_valid_validation_metrics(
++        [1.0, 0.0, 0.0, 1.0, 1.0],
++        [False, True, False, False, False],
++        ["live", "live", "bare", "bare", "bare"],
++        ["deepforge", "deepforge", "duetqa", None, ""],
++    )
++    assert m["source/deepforge/valid_accuracy"] == pytest.approx(1.0)
++    assert (
++        m["source/deepforge/valid_samples"],
++        m["source/deepforge/masked_samples"],
++    ) == (1.0, 1.0)
++    assert m["source/deepforge/mask_rate"] == pytest.approx(0.5)
++    assert m["source/duetqa/valid_accuracy"] == pytest.approx(0.0)
++    assert "source/None/valid_accuracy" not in m
++    with pytest.raises(AssertionError, match="length mismatch"):
++        _compute_valid_validation_metrics(
++            [1.0, 0.0], [False, False], ["a", "a"], ["deepforge"]
++        )
++
++    # Two batches with val_num_generations_per_prompt=2 and per-row fallback to top-level source
++    batch0 = BatchedDataDict(
++        {
++            "extra_env_info": [{"source": "deepforge"}, {}],
++            "source": ["deepforge", "duetqa"],
++            "loss_multiplier": torch.ones(2),
++        }
++    )
++    batch1 = BatchedDataDict(
++        {
++            "extra_env_info": [{"source": "infoseek_hard"}],
++            "loss_multiplier": torch.ones(1),
++        }
++    )
++    live, bare = (
++        {"name": "web_search_live_val_agent"},
++        {"name": "web_search_bare_val_agent"},
++    )
++
++    def _out(
++        rewards: list[float], masked: list[bool], agents: list[dict[str, str]]
++    ) -> BatchedDataDict:
++        return BatchedDataDict(
++            {
++                "total_reward": torch.tensor(rewards),
++                "mask_sample": torch.tensor(masked),
++                "agent_ref": agents,
++                "message_log": [[{"role": "user", "content": "q"}]] * len(rewards),
++            }
++        )
++
++    outputs = [
++        _out(
++            [1.0, 0.0, 0.0, 1.0], [False, True, False, False], [live, live, bare, bare]
++        ),
++        _out([1.0, 1.0], [False, False], [live, live]),
++    ]
++    idx = {"i": 0}
++
++    def _fake_rollout(**_kw):
++        out = outputs[idx["i"]]
++        idx["i"] += 1
++        return SimpleNamespace(
++            final_batch=out, rollout_metrics={"mean_gen_tokens_per_sample": 10.0}
++        )
++
++    for attr, fn in (
++        ("should_use_nemo_gym", lambda _c: True),
++        ("should_log_nemo_gym_full_result_tables", lambda **_kw: False),
++        ("should_mask_flagged_samples", lambda _e: True),
++        ("get_nemo_gym_thinking_tags", _noop),
++        ("nemo_gym_rollout_dump_path", _noop),
++        ("_get_effort_config", _noop),
++        ("print_message_log_samples", _noop),
++        ("run_nemo_gym_rollout_sync", _fake_rollout),
++    ):
++        monkeypatch.setattr(grpo_mod, attr, fn)
++
++    def _run(log_valid: bool) -> dict[str, Any]:
++        idx["i"] = 0
++        gen_cfg = {"val_temperature": 0.6, "val_top_p": 0.95, "val_top_k": None}
++        cfg = SimpleNamespace(
++            grpo=SimpleNamespace(
++                val_period=1,
++                val_num_generations_per_prompt=2,
++                max_val_samples=None,
++                val_batch_size=None,
++                deduplicate_multimodal_data=False,
++                debug_payload_metrics=False,
++                log_valid_validation_metrics=log_valid,
++            ),
++            policy={"max_total_sequence_length": 4096, "generation": gen_cfg},
++            logger={"wandb_enabled": False, "wandb": {}, "num_val_samples_to_print": 0},
++            env={},
++            reward_penalties=None,
++        )
++        return grpo_mod.validate(None, [batch0, batch1], None, None, 0, cfg)[0]  # type: ignore[arg-type]
++
++    assert "source/deepforge/valid_accuracy" not in _run(False)
++    valid = _run(True)
++    assert valid["source/deepforge/valid_accuracy"] == pytest.approx(1.0)
++    assert valid["source/deepforge/mask_rate"] == pytest.approx(0.5)
++    assert valid["source/duetqa/valid_accuracy"] == pytest.approx(0.5)
++    assert valid["source/duetqa/valid_samples"] == 2.0
++    assert valid["source/infoseek_hard/valid_accuracy"] == pytest.approx(1.0)
++    assert valid["web_search_live_val_agent/valid_accuracy"] == pytest.approx(1.0)
++    assert valid["web_search_bare_val_agent/valid_accuracy"] == pytest.approx(0.5)
++
++    # Verify NeMo-Gym sync accumulator restores exact input-row order under permuted completion
++    from nemo_rl.experience.rollouts import _NemoGymStreamAccumulator
++
++    rows = [
++        {"agent_ref": live, "source": "deepforge"},
++        {"agent_ref": bare, "source": "duetqa"},
++        {"agent_ref": live, "source": "infoseek_hard"},
++    ]
++    acc = _NemoGymStreamAccumulator(
++        rows=rows, num_generations=3, allow_mixed_agents=True
++    )
++    completed = None
++    for idx, src in ((2, "infoseek_hard"), (0, "deepforge"), (1, "duetqa")):
++        completed = acc.add(idx, {"id": src}, rows[idx]["agent_ref"])
++    assert completed is not None
++    assert [r["id"] for r in completed.results] == [r["source"] for r in rows]
++
++
++def test_seq_drift_masking_float64_overflow_masked_nan_trainer_nan_and_rates():
++    # 1. 8,000 active tokens at lp_error=500 + masked padding NaN stay finite with winner/loser rates
++    n = 8002
++    tok = torch.ones(4, n, dtype=torch.float32)
++    tok[:, 0] = tok[:, -1] = 0.0
++    gen = torch.zeros(4, n, dtype=torch.float32)
++    gen[0, -1], gen[1, 1:-1], gen[2, 1:4], gen[3, 1:-1] = (
++        float("nan"),
++        -500.0,
++        -0.1,
++        -2.0,
++    )
++    data = _drift_batch(torch.zeros(4, n), gen, tok)
++    res = compute_and_apply_seq_logprob_error_masking(
++        data, torch.tensor([1.0, 1.0, 0.0, 0.0]), seq_logprob_error_threshold=1.5
++    )
++    assert math.isfinite(res["max_seq_mult_prob_error"]) and math.isfinite(
++        res["mean_seq_mult_prob_error"]
++    )
++    assert res["num_masked_seqs"] == 2 and data["sample_mask"].tolist() == [
++        1.0,
++        0.0,
++        1.0,
++        0.0,
++    ]
++    assert res["masked_correct_pct"] == pytest.approx(0.5)
++    assert res["masked_correct_rate"] == pytest.approx(0.5)
++    assert res["masked_incorrect_rate"] == pytest.approx(0.5)
++    assert (
++        res["drift_evaluated_rows"],
++        res["drift_evaluated_winners"],
++        res["drift_evaluated_losers"],
++        res["drift_masked_winners"],
++        res["drift_masked_losers"],
++    ) == (4, 2, 2, 1, 1)
++
++    # 2. FP16 logprobs promote before exp(); active trainer prev_logprobs NaN fails fast
++    fp16 = _drift_batch(
++        torch.zeros(1, 4, dtype=torch.float16),
++        torch.tensor([[0.0, -20.0, -20.0, 0.0]], dtype=torch.float16),
++        torch.tensor([[0.0, 1.0, 1.0, 0.0]]),
++    )
++    fp16_res = compute_and_apply_seq_logprob_error_masking(
++        fp16, torch.tensor([1.0]), seq_logprob_error_threshold=1.5
++    )
++    assert (
++        math.isfinite(fp16_res["max_seq_mult_prob_error"])
++        and fp16_res["num_masked_seqs"] == 1
++    )
++
++    bad_prev = torch.zeros(2, 4)
++    bad_prev[0, 2] = float("nan")
++    bad = _drift_batch(
++        bad_prev, torch.zeros(2, 4), torch.tensor([[0.0, 1.0, 1.0, 0.0]] * 2)
++    )
++    # Default preserves legacy non-throwing behavior for other experts; opt-in fails fast.
++    compute_and_apply_seq_logprob_error_masking(
++        bad.copy(), torch.tensor([1.0, 0.0]), seq_logprob_error_threshold=1.5
++    )
++    with pytest.raises(RuntimeError, match="Non-finite trainer prev_logprobs"):
++        compute_and_apply_seq_logprob_error_masking(
++            bad,
++            torch.tensor([1.0, 0.0]),
++            seq_logprob_error_threshold=1.5,
++            fail_on_nonfinite_prev_logprobs=True,
++        )
++
++
++def test_loss_masked_nonfinite_and_extreme_drift_backward_and_diagnostics():
++    loss_fn = ClippedPGLossFn(_loss_cfg(log_is_and_entropy_diagnostics=True))
++    # Row 0 (active): -100 logprob tests logaddexp JSD; masked padding pos -1 has NaN.
++    # Row 1 (sample_mask=0): driver-rejected extreme gen_lp=-500 + NaN prev/curr logprobs.
++    curr = torch.tensor(
++        [
++            [-1.0, -100.0, -1.0, -0.5, float("nan")],
++            [-1.0, float("nan"), -1.0, -1.0, -1.0],
++        ],
++        requires_grad=True,
++    )
++    prev = torch.tensor(
++        [
++            [0.0, -1.0, -100.0, -1.0, -0.5, float("nan")],
++            [0.0, -1.0, float("nan"), -1.0, -1.0, -1.0],
++        ]
++    )
++    gen = torch.tensor(
++        [
++            [0.0, -1.0, -100.0, -1.0, -0.5, -500.0],
++            [0.0, -500.0, -500.0, -500.0, -500.0, -500.0],
++        ]
++    )
++    data = BatchedDataDict(
++        {
++            "input_ids": torch.zeros((2, 6), dtype=torch.long),
++            "token_mask": torch.tensor([[0.0, 1.0, 1.0, 1.0, 1.0, 0.0]] * 2),
++            "sample_mask": torch.tensor([1.0, 0.0]),
++            "advantages": torch.tensor(
++                [[0.0, 0.5, 0.5, 0.5, 0.5, 0.5], [0.0, 1.0, 1.0, 1.0, 1.0, 1.0]]
++            ),
++            "prev_logprobs": prev,
++            "generation_logprobs": gen,
++        }
++    )
++    loss, metrics = loss_fn(curr, data, torch.tensor(1.0), torch.tensor(4.0))
++    assert torch.isfinite(loss)
++    loss.backward()
++    assert curr.grad is not None and torch.isfinite(curr.grad).all()
++    assert curr.grad[0, 4].item() == 0.0 and curr.grad[1].abs().max().item() == 0.0
++    assert curr.grad[0, :4].abs().min().item() > 0.0
++    diag_keys = (
++        "loss",
++        "token_mult_prob_error",
++        "gen_kl_error",
++        "policy_kl_error",
++        "js_divergence_error",
++        "approx_entropy",
++        "probs_ratio",
++        "probs_ratio_clamped",
++        "entropy/mc_nll_unweighted",
++    )
++    assert all(math.isfinite(metrics[k]) for k in diag_keys)
++
++    # Active finite errors above 60 remain unclamped (exact parity with upstream token_mult_prob_error)
++    hi_gen = gen.clone()
++    hi_gen[0, 1:5] = prev[0, 1:5] - 70.0
++    _, hi_m = loss_fn(
++        curr.detach().clone().requires_grad_(True),
++        BatchedDataDict(dict(data) | {"generation_logprobs": hi_gen}),
++        torch.tensor(1.0),
++        torch.tensor(4.0),
++    )
++    assert hi_m["token_mult_prob_error"] == pytest.approx(math.exp(70.0), rel=1e-4)
++
++    # Active-token trainer NaN stays non-finite (never silently hidden)
++    active_nan = prev.clone()
++    active_nan[0, 1] = float("nan")
++    bad_loss, _ = loss_fn(
++        curr.detach().clone().requires_grad_(True),
++        BatchedDataDict(dict(data) | {"prev_logprobs": active_nan}),
++        torch.tensor(1.0),
++        torch.tensor(4.0),
++    )
++    assert not torch.isfinite(bad_loss)
++
++    # Reference KL + on-policy KL approx + loss-side drift guard stay finite on masked NaN & 8k drift
++    kl_fn = ClippedPGLossFn(
++        _loss_cfg(
++            reference_policy_kl_penalty=0.01,
++            use_on_policy_kl_approximation=True,
++            seq_logprob_error_threshold=1.5,
++        )
++    )
++    kl_curr = curr.detach().clone().requires_grad_(True)
++    kl_loss, kl_m = kl_fn(
++        kl_curr,
++        BatchedDataDict(dict(data) | {"reference_policy_logprobs": prev.clone()}),
++        torch.tensor(1.0),
++        torch.tensor(4.0),
++    )
++    assert torch.isfinite(kl_loss) and math.isfinite(kl_m["kl_penalty"])
++    kl_loss.backward()
++    assert kl_curr.grad is not None and torch.isfinite(kl_curr.grad).all()
++    assert (
++        kl_curr.grad[0, 4].item() == 0.0 and kl_curr.grad[1].abs().max().item() == 0.0
++    )
++
++    long_n = 8002
++    long_tok = torch.ones((1, long_n))
++    long_tok[:, 0] = 0.0
++    _, long_m = kl_fn(
++        torch.zeros((1, long_n - 1), requires_grad=True),
++        BatchedDataDict(
++            {
++                "input_ids": torch.zeros((1, long_n), dtype=torch.long),
++                "token_mask": long_tok,
++                "sample_mask": torch.ones(1),
++                "advantages": torch.ones((1, long_n)),
++                "prev_logprobs": torch.zeros((1, long_n)),
++                "generation_logprobs": torch.full((1, long_n), -500.0),
++                "reference_policy_logprobs": torch.zeros((1, long_n)),
++            }
++        ),
++        torch.tensor(1.0),
++        torch.tensor(float(long_n - 1)),
++    )
++    assert math.isfinite(long_m["loss_seq_mult_prob_error_max"])
++    assert long_m["num_masked_seqs_by_loss_logprob_error"] == 1.0
++
++
++class _NullActor:
++    """Minimal remote-actor stub whose unset methods return a no-op remote handle."""
++
++    def __init__(self, **methods: Any) -> None:
++        self._methods = {k: _rem(v) for k, v in methods.items()}
++
++    def __getattr__(self, name: str) -> SimpleNamespace:
++        return self._methods.get(name, _rem(_noop))
++
++
++def _run_async_drift_step(
++    monkeypatch,
++    *,
++    group_rewards: list[list[float]],
++    gen_lp: torch.Tensor,
++    skip_zero_advantage_groups: bool,
++    mask_invalid_samples_in_advantage: bool = True,
++    fail_on_zero_signal_batch: bool = True,
++) -> dict[str, Any]:
++    """Run one async_grpo_train step with real GRPOAdvantageEstimator and driver drift masking."""
++    captured: dict[str, Any] = {"logged": []}
++    n_groups, g_size = len(group_rewards), len(group_rewards[0])
++    total = n_groups * g_size
++    trajectories = [
++        {
++            "batch": BatchedDataDict(
++                {
++                    "total_reward": torch.tensor(rvals, dtype=torch.float32),
++                    "length": torch.full((g_size,), 2, dtype=torch.long),
++                    "loss_multiplier": torch.ones(g_size),
++                    "truncated": [False] * g_size,
++                    "mask_sample": [False] * g_size,
++                    "message_log": [
++                        [
++                            {"role": "user", "content": f"q{gi}"},
++                            {"role": "assistant", "content": f"a{j}"},
++                        ]
++                        for j in range(g_size)
++                    ],
++                }
++            ),
++            "rollout_metrics": {"mean_reward": float(sum(rvals) / g_size)},
++        }
++        for gi, rvals in enumerate(group_rewards)
++    ]
++    fake_rb = _NullActor(
++        size=lambda: n_groups,
++        has_complete_batch=lambda *_a, **_k: True,
++        get_trajectories_needed=lambda *_a, **_k: 0,
++        sample=lambda **_k: {"trajectories": trajectories, "avg_trajectory_age": 0.0},
++    )
++    fake_tc = _NullActor(
++        get_status=lambda: {"running": True, "generating_targets": (1,)},
++        get_efficiency_metrics=lambda: {},
++    )
++    async_mod = types.ModuleType("nemo_rl.algorithms.async_utils")
++    async_mod.ReplayBuffer = SimpleNamespace(
++        options=lambda **_k: _rem(lambda **_r: fake_rb)
++    )  # type: ignore[attr-defined]
++    async_mod.AsyncTrajectoryCollector = SimpleNamespace(
++        options=lambda **_k: _rem(lambda **_r: fake_tc)
++    )  # type: ignore[attr-defined]
++    monkeypatch.setitem(sys.modules, "nemo_rl.algorithms.async_utils", async_mod)
++
++    loss_cfg = _loss_cfg()
++    adv_est = GRPOAdvantageEstimator(
++        AdvEstimatorConfig(
++            name="grpo", normalize_rewards=False, use_leave_one_out_baseline=False
++        ),
++        loss_cfg,
++    )
++    tok_mask = torch.tensor([[0.0, 1.0, 1.0, 0.0]] * total)
++    for attr in (
++        "get_telemetry_handle",
++        "maybe_gpu_profile_step",
++        "backfill_missing_routed_experts",
++        "add_grpo_token_loss_masks_and_generation_logprobs",
++    ):
++        monkeypatch.setattr(grpo_mod, attr, _noop)
++    for attr in (
++        "make_actor_runtime_env",
++        "current_trace_carrier",
++        "_apply_configured_message_level_advantage_penalties",
++        "refit_policy_generation",
++        "print_performance_metrics",
++        "print_efficiency_summary",
++    ):
++        monkeypatch.setattr(grpo_mod, attr, lambda *_a, **_k: {})
++    monkeypatch.setattr(
++        grpo_mod, "ray", SimpleNamespace(get=lambda x, **_k: x, kill=_noop)
++    )
++    monkeypatch.setattr(grpo_mod, "should_use_async_rollouts", lambda _c: True)
++    monkeypatch.setattr(grpo_mod, "router_replay_enabled", lambda _c: False)
++    monkeypatch.setattr(grpo_mod, "_startup_pipeline_ready", lambda *_a, **_k: True)
++    monkeypatch.setattr(grpo_mod, "_apply_mask_sample_filter", lambda _rb: 0)
++    monkeypatch.setattr(grpo_mod, "_create_advantage_estimator", lambda _c: adv_est)
++    monkeypatch.setattr(grpo_mod, "_clip_grpo_advantages", lambda adv, _c: adv)
++    monkeypatch.setattr(
++        grpo_mod,
++        "batched_message_log_to_flat_message",
++        lambda _ml, **_k: (
++            BatchedDataDict(
++                {
++                    "token_ids": torch.zeros((total, 4), dtype=torch.long),
++                    "token_loss_mask": tok_mask.clone(),
++                }
++            ),
++            torch.full((total,), 4),
++        ),
++    )
++    monkeypatch.setattr(
++        grpo_mod,
++        "_build_async_grpo_train_data",
++        lambda *_a, **_k: BatchedDataDict(
++            {
++                "input_ids": torch.zeros((total, 4), dtype=torch.long),
++                "token_mask": tok_mask.clone(),
++                "sample_mask": torch.ones(total),
++                "generation_logprobs": gen_lp.clone(),
++            }
++        ),
++    )
++
++    def _train(trained_data, *_a, **_k):
++        captured["num_trained_rows"] = trained_data.size
++        captured["sample_mask"] = trained_data["sample_mask"].clone()
++        captured["advantages"] = trained_data["advantages"].clone()
++        vt = (
++            trained_data["token_mask"] * trained_data["sample_mask"].unsqueeze(-1)
++        ).sum()
++        return {
++            "loss": torch.tensor(0.0),
++            "grad_norm": torch.tensor(0.0),
++            "all_mb_metrics": {
++                "gen_kl_error": [0.0],
++                "global_valid_seqs": [float(trained_data["sample_mask"].sum().item())],
++                "global_valid_toks": [float(vt.item())],
++            },
++        }
++
++    policy = SimpleNamespace(
++        sharding_annotations=SimpleNamespace(get_axis_size=lambda _a: 1),
++        prepare_for_lp_inference=_noop,
++        get_logprobs=lambda d, timer=None: {
++            "logprobs": torch.full_like(d["generation_logprobs"], -0.5)
++        },
++        prepare_for_training=_noop,
++        train=_train,
++        shutdown=_noop,
++    )
++    gen = SimpleNamespace(
++        prepare_for_generation=_noop,
++        clear_logger_metrics=_noop,
++        blocks_training=lambda: False,
++        get_logger_metrics=lambda: {},
++        shutdown=_noop,
++    )
++    logger = SimpleNamespace(
++        log_metrics=lambda m, step, prefix="", **_k: captured["logged"].append(
++            (prefix, step, dict(m))
++        ),
++        log_hyperparams=_noop,
++        log_batched_dict_as_jsonl=_noop,
++    )
++    cfg = SimpleNamespace(
++        grpo=GRPOConfig(
++            num_prompts_per_step=n_groups,
++            num_generations_per_prompt=g_size,
++            max_num_epochs=1,
++            max_num_steps=1,
++            normalize_rewards=False,
++            use_leave_one_out_baseline=False,
++            val_period=10,
++            val_at_start=False,
++            overlong_filtering=False,
++            max_val_samples=None,
++            val_batch_size=None,
++            seed=0,
++            skip_zero_advantage_groups=skip_zero_advantage_groups,
++            mask_invalid_samples_in_advantage=mask_invalid_samples_in_advantage,
++            fail_on_zero_signal_batch=fail_on_zero_signal_batch,
++            seq_logprob_error_threshold=1.5,
++            skip_reference_policy_logprobs_calculation=True,
++            async_grpo={
++                "enabled": True,
++                "max_trajectory_age_steps": 2,
++                "in_flight_weight_updates": True,
++            },
++        ),
++        loss_fn=loss_cfg,
++        policy={
++            "train_global_batch_size": total,
++            "generation": {"backend": "vllm", "colocated": {"enabled": False}},
++            "reward_model_cfg": {"enabled": False},
++            "make_sequence_length_divisible_by": 1,
++        },
++        env={},
++        checkpointing={
++            "checkpoint_must_save_by": None,
++            "enabled": False,
++            "save_period": 100,
++            "metric_name": None,
++        },
++        logger={"log_dir": "/tmp", "wandb_enabled": False},
++        data={"shuffle": False, "use_multiple_dataloader": False},
++        data_plane={"enabled": False},
++        cluster={"gpus_per_node": 1, "num_nodes": 1},
++        reward_penalties=None,
++    )
++    grpo_mod.async_grpo_train(
++        policy=policy,  # type: ignore[arg-type]
++        policy_generation=gen,  # type: ignore[arg-type]
++        dataloader=[BatchedDataDict({"idx": torch.arange(n_groups)})],  # type: ignore[list-item]
++        val_dataloader=None,
++        tokenizer=SimpleNamespace(pad_token_id=0),  # type: ignore[arg-type]
++        loss_fn=None,  # type: ignore[arg-type]
++        task_to_env={},
++        val_task_to_env=None,
++        logger=logger,  # type: ignore[arg-type]
++        checkpointer=SimpleNamespace(
++            get_latest_checkpoint_path=_noop, finalize_pending=_noop, shutdown=_noop
++        ),  # type: ignore[arg-type]
++        grpo_save_state=GRPOSaveState(0, 0, 0, 0, 0, 0.0),
++        master_config=cfg,  # type: ignore[arg-type]
++        max_trajectory_age_steps=2,
++    )
++    return captured
++
++
++@pytest.mark.parametrize("skip_zero_adv", [False, True])
++def test_async_driver_drift_masking_skipped_group_rescaling_and_telemetry(
++    monkeypatch, skip_zero_adv
++):
++    # G0 ([1,0,0,0]): lone winner drifts -> masked before advantages -> 3 active losers get 0.0.
++    # G1 ([1,1,1,0]): lone loser drifts -> masked before advantages -> 3 active winners get 0.0.
++    # G2 ([1,0,0,0]): non-finite gen logprob on row 11 -> 3 active siblings (+2/3, -1/3, -1/3).
++    # G3 ([1,1,1,1]): all-1 group -> skipped when skip_zero_adv=True (trained rows = 12 < 16).
++    gen_lp = torch.full((16, 4), -0.5)
++    gen_lp[0, 1:3] = gen_lp[7, 1:3] = -5.0
++    gen_lp[11, 1] = float("nan")
++    captured = _run_async_drift_step(
++        monkeypatch,
++        group_rewards=[
++            [1.0, 0.0, 0.0, 0.0],
++            [1.0, 1.0, 1.0, 0.0],
++            [1.0, 0.0, 0.0, 0.0],
++            [1.0, 1.0, 1.0, 1.0],
++        ],
++        gen_lp=gen_lp,
++        skip_zero_advantage_groups=skip_zero_adv,
++    )
++    assert captured["num_trained_rows"] == (12 if skip_zero_adv else 16)
++    assert [captured["sample_mask"][i].item() for i in (0, 7, 11)] == [0.0, 0.0, 0.0]
++
++    eff_adv = captured["advantages"] * captured["sample_mask"].unsqueeze(-1)
++    assert captured["advantages"][1:7].abs().max().item() == pytest.approx(0.0)
++    assert eff_adv[0:8].abs().max().item() == pytest.approx(0.0)
++    assert eff_adv[11].abs().max().item() == pytest.approx(0.0)
++
++    scale = (9.0 / 13.0) if skip_zero_adv else 1.0
++    assert captured["advantages"][8, 1].item() == pytest.approx((2.0 / 3.0) * scale)
++    assert captured["advantages"][9, 1].item() == pytest.approx((-1.0 / 3.0) * scale)
++    assert captured["advantages"][10, 1].item() == pytest.approx((-1.0 / 3.0) * scale)
++
++    tm = next(m for p, _s, m in captured["logged"] if p == "train")
++    assert (
++        tm["num_nonfinite_generation_seqs"] == 1
++        and tm["num_masked_seqs_by_logprob_error"] == 2
++    )
++    assert tm["advantages/max"] == pytest.approx(2.0 / 3.0) and tm[
++        "advantages/min"
++    ] == pytest.approx(-1.0 / 3.0)
++    if skip_zero_adv:
++        assert tm["zero_advantage_seq_share"] == pytest.approx(4.0 / 13.0)
++        assert tm["masked_correct_rate"] == pytest.approx(1.0 / 5.0)
++        assert (tm["drift_evaluated_rows"], tm["drift_evaluated_winners"]) == (11, 5)
++    else:
++        assert tm["masked_correct_rate"] == pytest.approx(1.0 / 9.0)
++        assert (tm["drift_evaluated_rows"], tm["drift_evaluated_winners"]) == (15, 9)
++    assert tm["masked_incorrect_rate"] == pytest.approx(1.0 / 6.0)
++    assert (
++        tm["drift_evaluated_losers"],
++        tm["drift_masked_winners"],
++        tm["drift_masked_losers"],
++    ) == (6, 1, 1)
++    assert (
++        tm["mixed_groups_before_drift"],
++        tm["mixed_groups_after_drift"],
++        tm["groups_collapsed_by_drift"],
++        tm["valid_nonzero_advantage_seqs"],
++    ) == (3, 1, 2, 3)
++
++
++def test_async_driver_drift_masking_aborts_when_all_groups_become_zero_signal(
++    monkeypatch,
++):
++    gen_lp = torch.full((8, 4), -0.5)
++    gen_lp[0, 1:3] = gen_lp[4, 1:3] = -5.0
++    with pytest.raises(RuntimeError, match="Zero-signal batch at step 1"):
++        _run_async_drift_step(
++            monkeypatch,
++            group_rewards=[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
++            gen_lp=gen_lp,
++            skip_zero_advantage_groups=True,
++        )
++
++    # With mask_invalid_samples_in_advantage=False and fail_on_zero_signal_batch=False,
++    # legacy advantage stats and keys stay unchanged.
++    legacy = _run_async_drift_step(
++        monkeypatch,
++        group_rewards=[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
++        gen_lp=gen_lp,
++        skip_zero_advantage_groups=False,
++        mask_invalid_samples_in_advantage=False,
++        fail_on_zero_signal_batch=False,
++    )
++    tm = next(m for p, _s, m in legacy["logged"] if p == "train")
++    assert "mixed_groups_before_drift" not in tm
++    assert tm["advantages/max"] == pytest.approx(0.75)
++    assert tm["advantages/min"] == pytest.approx(-0.25)
+-- 
+2.54.0
+
