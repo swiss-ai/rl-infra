@@ -1,0 +1,276 @@
+From d5e3f1b118ffd6624edb3281ba5f9b93960393bc Mon Sep 17 00:00:00 2001
+From: Ramon Kaspar <ramonkaspar@gmail.com>
+Date: Fri, 11 Dec 2026 21:31:31 +0100
+Subject: [PATCH] grpo: driver-mask non-finite gen logprobs under
+ force_on_policy_ratio and fix diagnostics
+
+---
+ nemo_rl/algorithms/grpo.py                    |  58 ++++++++++
+ nemo_rl/algorithms/loss/loss_functions.py     |  19 ++--
+ .../test_driver_nonfinite_mask_and_diag.py    | 106 ++++++++++++++++++
+ 3 files changed, 174 insertions(+), 9 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 744af1270..fd6b98fd6 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -3036,6 +3036,37 @@ def _resolve_logprob_skip_flags(
+     )
+ 
+ 
++def _mask_nonfinite_generation_logprobs(train_data: BatchedDataDict[Any]) -> int:
++    """Zero sample_mask on rows with non-finite generation_logprobs on active tokens.
++
++    Under force_on_policy_ratio=True, compute_and_apply_seq_logprob_error_masking is
++    skipped. Masking non-finite vLLM rows on the driver keeps them out of _rows_to_train,
++    sibling LOO baselines, group_mean_length, and kept_share before reaching the loss.
++    """
++    if (
++        "generation_logprobs" not in train_data
++        or "token_mask" not in train_data
++        or "sample_mask" not in train_data
++    ):
++        return 0
++    gen_lp = train_data["generation_logprobs"]
++    tok_mask = train_data["token_mask"]
++    if gen_lp.ndim != 2 or gen_lp.shape[1] <= 1:
++        return 0
++    sample_mask = train_data["sample_mask"]
++    nonfinite = ((~torch.isfinite(gen_lp[:, 1:])) & (tok_mask[:, 1:] > 0)).any(dim=-1) & (
++        sample_mask > 0
++    )
++    count = int(nonfinite.sum().item())
++    if count > 0:
++        train_data["sample_mask"] = sample_mask * (~nonfinite).to(sample_mask.dtype)
++        print(
++            f"  Masked {count} sequences with non-finite generation logprobs (driver)",
++            flush=True,
++        )
++    return count
++
++
+ def compute_and_apply_seq_logprob_error_masking(
+     train_data: BatchedDataDict,
+     rewards: torch.Tensor,
+@@ -3881,6 +3912,13 @@ def _grpo_train_impl(
+                 if skip_prev_logprobs:
+                     # Cannot compute seq-level metrics with placeholder prev_logprobs
+                     seq_logprob_error_metrics = _placeholder_seq_logprob_error_metrics()
++                    if (
++                        master_config.grpo.mask_invalid_samples_in_advantage
++                        or master_config.loss_fn.seq_logprob_error_threshold is not None
++                    ):
++                        seq_logprob_error_metrics["num_nonfinite_generation_seqs"] = (
++                            _mask_nonfinite_generation_logprobs(train_data)
++                        )
+                 else:
+                     seq_error_result = compute_and_apply_seq_logprob_error_masking(
+                         train_data=train_data,
+@@ -5704,6 +5742,15 @@ def async_grpo_train(
+                     )
+                     train_data.to("cpu")
+ 
++                    driver_nonfinite_gen_seqs = 0
++                    if (
++                        master_config.grpo.mask_invalid_samples_in_advantage
++                        or master_config.loss_fn.seq_logprob_error_threshold is not None
++                    ):
++                        driver_nonfinite_gen_seqs = _mask_nonfinite_generation_logprobs(
++                            train_data
++                        )
++
+                     train_rows = None
+                     if master_config.grpo.skip_zero_advantage_groups:
+                         num_optimizer_steps = (
+@@ -5806,6 +5853,9 @@ def async_grpo_train(
+                 if skip_prev_logprobs:
+                     # Cannot compute seq-level metrics with placeholder prev_logprobs
+                     seq_logprob_error_metrics = _placeholder_seq_logprob_error_metrics()
++                    seq_logprob_error_metrics["num_nonfinite_generation_seqs"] = (
++                        driver_nonfinite_gen_seqs
++                    )
+                 else:
+                     if train_rows is None:
+                         seq_error_result = compute_and_apply_seq_logprob_error_masking(
+@@ -5936,6 +5986,7 @@ def async_grpo_train(
+                         **{"rl.iteration": step + 1},
+                     ),
+                 ):
++                    kept_share_scale: float | None = None
+                     if train_rows is None:
+                         train_results = policy.train(
+                             train_data,
+@@ -5967,6 +6018,7 @@ def async_grpo_train(
+                             )
+                         else:
+                             kept_share = kept_tok_share
++                        kept_share_scale = float(kept_share.item())
+                         trained_data["advantages"] = (
+                             trained_data["advantages"] * kept_share
+                         )
+@@ -6260,6 +6312,12 @@ def async_grpo_train(
+                     else:
+                         metrics[k] = np.sum(v).item()
+                 _finalize_entropy_metrics(metrics)
++                if (
++                    kept_share_scale is not None
++                    and kept_share_scale > 0.0
++                    and "entropy/logprob_adv_cov" in metrics
++                ):
++                    metrics["entropy/logprob_adv_cov"] /= kept_share_scale
+                 metrics.update(rollout_metrics)
+                 if generation_logger_metrics is not None:
+                     metrics["generation_logger_metrics"] = generation_logger_metrics
+diff --git a/nemo_rl/algorithms/loss/loss_functions.py b/nemo_rl/algorithms/loss/loss_functions.py
+index a8b5acd7f..09581fa6d 100755
+--- a/nemo_rl/algorithms/loss/loss_functions.py
++++ b/nemo_rl/algorithms/loss/loss_functions.py
+@@ -599,6 +599,16 @@ class ClippedPGLossFn(LossFunction):
+         # See more details and other metrics in docs/guides/grpo.md#metrics
+         lp_error = torch.abs(finite_generation_logprobs - prev_logprobs)  # noqa: F841  (precommit ignore for now)
+ 
++        if logprob_dump.enabled():
++            logprob_dump.dump(
++                input_ids=data.get("input_ids"),
++                generation_logprobs=finite_generation_logprobs,
++                prev_logprobs=prev_logprobs,
++                curr_logprobs=curr_logprobs,
++                mask=mask,
++                advantages=advantages,
++            )
++
+         # Optional loss-side sequence logprob error guard (avoids an extra
+         # get_logprobs pass when force_on_policy_ratio=True).
+         _loss_seq_guard_metrics: dict[str, float] = {}
+@@ -657,15 +667,6 @@ class ClippedPGLossFn(LossFunction):
+             )
+             inv_group_len = (1.0 / group_mean_length).unsqueeze(-1)
+ 
+-        if logprob_dump.enabled():
+-            logprob_dump.dump(
+-                input_ids=data.get("input_ids"),
+-                generation_logprobs=finite_generation_logprobs,
+-                prev_logprobs=prev_logprobs,
+-                curr_logprobs=curr_logprobs,
+-                mask=mask,
+-                advantages=advantages,
+-            )
+         # average over all tokens in the microbatch
+         mult_prob_error = masked_mean(
+             torch.exp(lp_error * mask),
+diff --git a/tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py b/tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py
+new file mode 100644
+index 000000000..2186615b4
+--- /dev/null
++++ b/tests/unit/algorithms/test_driver_nonfinite_mask_and_diag.py
+@@ -0,0 +1,106 @@
++"""Tests for driver-side non-finite generation_logprobs masking and pre-guard logprob_dump."""
++
++import torch
++
++from nemo_rl.algorithms.grpo import (
++    _combined_valid_mask,
++    _compute_group_mean_lengths,
++    _mask_nonfinite_generation_logprobs,
++    _rows_to_train,
++)
++from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++
++
++def test_mask_nonfinite_generation_logprobs_cleans_baselines_and_rows_to_train():
++    data = BatchedDataDict(
++        {
++            "generation_logprobs": torch.tensor(
++                [
++                    [0.0, float("nan"), -1.0, -1.0],
++                    [0.0, -0.5, -0.5, 0.0],
++                    [0.0, -0.4, -0.4, 0.0],
++                    [0.0, -0.3, -0.3, 0.0],
++                ]
++            ),
++            "token_mask": torch.tensor(
++                [
++                    [0.0, 1.0, 1.0, 1.0],
++                    [0.0, 1.0, 1.0, 0.0],
++                    [0.0, 1.0, 1.0, 0.0],
++                    [0.0, 1.0, 1.0, 0.0],
++                ]
++            ),
++            "sample_mask": torch.tensor([1.0, 1.0, 1.0, 1.0]),
++        }
++    )
++    masked = _mask_nonfinite_generation_logprobs(data)
++    assert masked == 1
++    assert data["sample_mask"].tolist() == [0.0, 1.0, 1.0, 1.0]
++
++    repeated_batch = {"mask_sample": [False, False, False, False]}
++    valid_mask = _combined_valid_mask(data["sample_mask"], repeated_batch)
++    assert valid_mask.tolist() == [0.0, 1.0, 1.0, 1.0]
++
++    prompt_ids = torch.tensor([0, 0, 1, 1])
++    rewards = torch.tensor([0.0, 1.0, 0.0, 1.0])
++    gml = _compute_group_mean_lengths(prompt_ids, data["token_mask"], valid_mask, floor=1.0)
++    assert gml[1].item() == 2.0
++
++    rows = _rows_to_train(
++        rewards,
++        prompt_ids,
++        (data["token_mask"] * data["sample_mask"].unsqueeze(-1)).sum(dim=-1),
++        multiple=2,
++        valid_mask=valid_mask,
++    )
++    assert rows.tolist() == [2, 3]
++
++
++def test_logprob_dump_captures_pre_guard_mask_before_seq_logprob_error_zeroing(monkeypatch):
++    import nemo_rl.algorithms.loss.loss_functions as lf
++
++    captured = {}
++    monkeypatch.setattr(lf.logprob_dump, "enabled", lambda: True)
++    monkeypatch.setattr(
++        lf.logprob_dump,
++        "dump",
++        lambda **kwargs: captured.update({"mask_sum": kwargs["mask"].sum().item()}),
++    )
++
++    cfg = ClippedPGLossConfig(
++        ratio_clip_min=0.2,
++        ratio_clip_max=0.2,
++        ratio_clip_c=None,
++        reference_policy_kl_penalty=0.0,
++        disable_ppo_ratio=False,
++        use_on_policy_kl_approximation=False,
++        use_importance_sampling_correction=True,
++        truncated_importance_sampling_ratio=2.0,
++        token_level_loss=True,
++        force_on_policy_ratio=True,
++        seq_logprob_error_threshold=1.5,
++    )
++    loss_fn = ClippedPGLossFn(cfg)
++    logits = torch.zeros(1, 3, 4, requires_grad=True)
++    data = BatchedDataDict(
++        {
++            "input_ids": torch.tensor([[0, 1, 2]]),
++            "token_mask": torch.tensor([[0.0, 1.0, 1.0]]),
++            "sample_mask": torch.tensor([1.0]),
++            "advantages": torch.tensor([[0.0, 1.0, 1.0]]),
++            "prev_logprobs": torch.tensor([[0.0, -1.3863, -1.3863]]),
++            "generation_logprobs": torch.tensor([[0.0, -10.0, -10.0]]),
++        }
++    )
++    _, metrics = loss_fn(
++        next_token_logits=logits,
++        data=data,
++        global_valid_seqs=torch.tensor(1.0),
++        global_valid_toks=torch.tensor(2.0),
++        vocab_parallel_rank=0,
++        vocab_parallel_group=None,
++        context_parallel_group=None,
++    )
++    assert metrics["num_masked_seqs_by_loss_logprob_error"] == 1.0
++    assert captured["mask_sum"] == 2.0
+-- 
+2.43.0
+

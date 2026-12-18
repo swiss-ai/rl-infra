@@ -1,0 +1,761 @@
+From 8784c0672c16b352f6976096d3ff24fee6e17957 Mon Sep 17 00:00:00 2001
+From: Ramon Kaspar <ramonkaspar@gmail.com>
+Date: Thu, 10 Dec 2026 23:51:00 +0100
+Subject: [PATCH 76/76] grpo: multi-turn multiplicative overlong shaping,
+ final-turn truncation, and telemetry fixes
+
+---
+ examples/nemo_gym/run_grpo_nemo_gym.py        |  17 +-
+ nemo_rl/algorithms/grpo.py                    |  20 +-
+ nemo_rl/algorithms/reward_functions.py        | 171 ++++++++++++-
+ nemo_rl/algorithms/utils.py                   |  12 +-
+ nemo_rl/experience/rollouts.py                | 110 +++++++--
+ ..._multiturn_reward_shaping_and_telemetry.py | 233 ++++++++++++++++++
+ 6 files changed, 523 insertions(+), 40 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_multiturn_reward_shaping_and_telemetry.py
+
+diff --git a/examples/nemo_gym/run_grpo_nemo_gym.py b/examples/nemo_gym/run_grpo_nemo_gym.py
+index 98e6e57a9..0608b47d9 100644
+--- a/examples/nemo_gym/run_grpo_nemo_gym.py
++++ b/examples/nemo_gym/run_grpo_nemo_gym.py
+@@ -158,6 +158,17 @@ def main() -> None:
+     # next exp_<n> folder of env.rollout_dir; off, all starts write to env.rollout_dir.
+     if config.env.get("rollout_dir") and config.env.get("rollout_dir_per_start"):
+         config.env["rollout_dir"] = get_next_experiment_dir(config.env["rollout_dir"])
++    # env.judge_pool_stats_per_start: scope each judge pool's stats_path into this
++    # driver start's exp_<n> log_dir so restarts never mix stats in one file.
++    if config.env.get("judge_pool_stats_per_start"):
++        for pool_cfg in [
++            config.env.get("judge_pool"),
++            *((config.env.get("extra_judge_pools") or {}).values()),
++        ]:
++            if isinstance(pool_cfg, dict) and pool_cfg.get("stats_path"):
++                pool_cfg["stats_path"] = os.path.join(
++                    config.logger["log_dir"], os.path.basename(pool_cfg["stats_path"])
++                )
+     if config.checkpointing["enabled"]:
+         print(
+             f"📊 Using checkpoint directory: {config.checkpointing['checkpoint_dir']}"
+@@ -292,7 +303,7 @@ The validation set you pass in will directly be used for validation with no addi
+             )
+         # Check if async mode is enabled
+         elif config.grpo.async_grpo.enabled:
+-            # Async GRPO does not support dynamic sampling, reward scaling, or reward shaping (DAPO features)
++            # Async GRPO does not support dynamic sampling or reward scaling
+             if config.grpo.use_dynamic_sampling:
+                 raise NotImplementedError(
+                     "use_dynamic_sampling is not supported with async GRPO"
+@@ -301,10 +312,6 @@ The validation set you pass in will directly be used for validation with no addi
+                 raise NotImplementedError(
+                     "reward_scaling is not supported with async GRPO"
+                 )
+-            if config.grpo.reward_shaping.enabled:
+-                raise NotImplementedError(
+-                    "reward_shaping is not supported with async GRPO"
+-                )
+ 
+             # Async GRPO does not support multiple dataloaders
+             if config.data["use_multiple_dataloader"]:
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index d7ecf6d67..744af1270 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -398,6 +398,9 @@ class GRPOConfig(BaseModel, extra="allow"):
+     # Exclude sample_mask==0 rows alongside env mask_sample from GRPO baselines and
+     # skip_zero_advantage_groups selection (off by default to preserve legacy runs).
+     mask_invalid_samples_in_advantage: bool = False
++    # Optional deadline (seconds) for each NCCL collective weight refit.
++    # None leaves the refit watchdog disarmed (default).
++    refit_timeout_s: float | None = Field(default=None, gt=0)
+ 
+ 
+ @dataclass
+@@ -2833,6 +2836,7 @@ def refit_policy_generation(
+     _refit_buffer_size_gb: Optional[float] = None,
+     timer: Optional[Timer] = None,
+     kv_scales: Optional[dict[str, float]] = None,
++    refit_timeout_s: Optional[float] = None,
+ ) -> dict[str, float]:
+     """Refit the policy generation interface with the latest policy weights.
+ 
+@@ -2909,10 +2913,15 @@ def refit_policy_generation(
+             update_success = all(result for result in results if result is not None)
+         else:
+             # update weights through nccl (vLLM)
+-            futures_train = policy.broadcast_weights_for_collective(
+-                kv_scales=kv_scales,
++            broadcast_kwargs: dict[str, Any] = {"kv_scales": kv_scales}
++            update_kwargs: dict[str, Any] = {}
++            if refit_timeout_s is not None:
++                broadcast_kwargs["refit_timeout_s"] = refit_timeout_s
++                update_kwargs["refit_timeout_s"] = refit_timeout_s
++            futures_train = policy.broadcast_weights_for_collective(**broadcast_kwargs)
++            futures_inference = policy_generation.update_weights_from_collective(
++                **update_kwargs
+             )
+-            futures_inference = policy_generation.update_weights_from_collective()
+             # wait for all futures to complete
+             ray.get(futures_train)
+             results = ray.get(futures_inference)
+@@ -3288,6 +3297,7 @@ def _grpo_train_impl(
+                 policy_generation,
+                 colocated_inference,
+                 _refit_buffer_size_gb=refit_buffer_size_gb,
++                refit_timeout_s=master_config.grpo.refit_timeout_s,
+             )
+             POLICY_GENERATION_STALE = False
+         else:
+@@ -3469,6 +3479,7 @@ def _grpo_train_impl(
+                             _refit_buffer_size_gb=refit_buffer_size_gb,
+                             timer=timer,
+                             kv_scales=kv_scales_cache if sync_kv_scales else None,
++                            refit_timeout_s=master_config.grpo.refit_timeout_s,
+                         )
+                         POLICY_GENERATION_STALE = False
+                     else:
+@@ -4015,6 +4026,7 @@ def _grpo_train_impl(
+                             colocated_inference,
+                             _refit_buffer_size_gb=refit_buffer_size_gb,
+                             kv_scales=kv_scales_cache if sync_kv_scales else None,
++                            refit_timeout_s=master_config.grpo.refit_timeout_s,
+                         )
+                         POLICY_GENERATION_STALE = False
+                     else:
+@@ -5221,6 +5233,7 @@ def async_grpo_train(
+                 policy,
+                 policy_generation,
+                 colocated_inference,
++                refit_timeout_s=master_config.grpo.refit_timeout_s,
+             )
+             print("✅ Policy generation refit completed successfully", flush=True)
+             POLICY_GENERATION_STALE = False
+@@ -6037,6 +6050,7 @@ def async_grpo_train(
+                                 policy,
+                                 policy_generation,
+                                 colocated_inference,
++                                refit_timeout_s=master_config.grpo.refit_timeout_s,
+                             )
+                             POLICY_GENERATION_STALE = False
+ 
+diff --git a/nemo_rl/algorithms/reward_functions.py b/nemo_rl/algorithms/reward_functions.py
+index 644a2aa70..d3ffed3ad 100644
+--- a/nemo_rl/algorithms/reward_functions.py
++++ b/nemo_rl/algorithms/reward_functions.py
+@@ -46,6 +46,62 @@ class RewardShapingConfig(BaseModel, extra="allow"):
+     # When set to 1, no penalty is applied (default behavior).
+     stop_properly_penalty_coef: float | None = None
+ 
++    # --- Multi-turn multiplicative overlong shaping (off by default) ---
++    # When True, stop_properly_penalty_coef reads final_turn_truncated (per-turn
++    # max_output_tokens or context-length cutoff) instead of only total-context truncated.
++    use_final_turn_truncated: bool = False
++    # Linear ramp over max_turn_assistant_tokens in [turn_overlong_start, turn_overlong_end].
++    turn_overlong_start: int | None = None
++    turn_overlong_end: int | None = None
++    turn_overlong_penalty: float | None = None
++    # Linear ramp over sum_assistant_tokens in [episode_overlong_start, episode_overlong_end].
++    episode_overlong_start: int | None = None
++    episode_overlong_end: int | None = None
++    episode_overlong_penalty: float | None = None
++    # Cap on combined multiplicative penalty and floor preserving passing > failing contrast.
++    max_overlong_penalty: float = 0.50
++    min_passing_reward: float = 0.25
++
++
++def _extract_multiturn_assistant_lengths(
++    batch: BatchedDataDict,
++) -> tuple[list[int], list[int]]:
++    """Return per-sample `(max_turn_assistant_tokens, sum_assistant_tokens)`."""
++    max_turn = batch.get("max_turn_assistant_tokens")
++    sum_toks = batch.get("sum_assistant_tokens")
++    if max_turn is not None and sum_toks is not None:
++        max_list = (
++            max_turn.tolist() if isinstance(max_turn, torch.Tensor) else list(max_turn)
++        )
++        sum_list = (
++            sum_toks.tolist() if isinstance(sum_toks, torch.Tensor) else list(sum_toks)
++        )
++        return [int(x) for x in max_list], [int(x) for x in sum_list]
++    max_list = []
++    sum_list = []
++    for message_log in batch["message_log"]:
++        has_gen_lp = any(
++            m["role"] == "assistant" and "generation_logprobs" in m
++            for m in message_log
++        )
++        turn_lens = [
++            int(len(message["token_ids"]))
++            for message in message_log
++            if message["role"] == "assistant"
++            and (not has_gen_lp or "generation_logprobs" in message)
++        ]
++        max_list.append(max(turn_lens, default=0))
++        sum_list.append(sum(turn_lens))
++    return max_list, sum_list
++
++
++def _linear_ramp(length: int, start: int, end: int, penalty: float) -> float:
++    if length <= start:
++        return 0.0
++    if length >= end:
++        return penalty
++    return penalty * (length - start) / (end - start)
++
+ 
+ def apply_reward_shaping(
+     batch: BatchedDataDict, cfg: RewardShapingConfig
+@@ -63,13 +119,31 @@ def apply_reward_shaping(
+     # rather than on length-dependent shaped rewards.
+     batch["unshaped_total_reward"] = rewards.clone()
+ 
++    has_turn_ramp = any(
++        x is not None
++        for x in (
++            cfg.turn_overlong_start,
++            cfg.turn_overlong_end,
++            cfg.turn_overlong_penalty,
++        )
++    )
++    has_episode_ramp = any(
++        x is not None
++        for x in (
++            cfg.episode_overlong_start,
++            cfg.episode_overlong_end,
++            cfg.episode_overlong_penalty,
++        )
++    )
++    has_multiturn = has_turn_ramp or has_episode_ramp
++
+     # Apply stop properly penalty if configured
+     if cfg.stop_properly_penalty_coef is not None:
+         stop_properly_penalty_coef = cfg.stop_properly_penalty_coef
+         assert 0 <= stop_properly_penalty_coef <= 1, (
+             f"stop_properly_penalty_coef must be in [0, 1], got {stop_properly_penalty_coef}"
+         )
+-        # Warn user that DAPO overlong parameters are ignored when stop_properly_penalty_coef is set
++        # Warn user that legacy DAPO overlong parameters are ignored when stop_properly_penalty_coef is set
+         ignored_params = []
+         if cfg.overlong_buffer_length is not None:
+             ignored_params.append("overlong_buffer_length")
+@@ -84,12 +158,17 @@ def apply_reward_shaping(
+                 f"Set stop_properly_penalty_coef=null to use DAPO overlong reward shaping instead.",
+                 flush=True,
+             )
+-        truncated = batch.get("truncated")
+-        assert truncated is not None, "truncated field not found in batch"
++        trunc_key = (
++            "final_turn_truncated"
++            if cfg.use_final_turn_truncated and "final_turn_truncated" in batch
++            else "truncated"
++        )
++        truncated = batch.get(trunc_key)
++        assert truncated is not None, f"{trunc_key} field not found in batch"
+         if isinstance(truncated, list):
+             truncated = torch.tensor(truncated, dtype=torch.bool, device=rewards.device)
+         else:
+-            truncated = truncated.to(device=rewards.device)
++            truncated = truncated.to(dtype=torch.bool, device=rewards.device)
+ 
+         num_truncated = truncated.sum().item()
+         if num_truncated > 0:
+@@ -100,7 +179,8 @@ def apply_reward_shaping(
+             )
+             batch["total_reward"] = rewards
+             print(
+-                f"[INFO] stop properly penalty applied: {num_truncated}/{len(truncated)} samples truncated, "
++                f"[INFO] stop properly penalty applied ({trunc_key}): "
++                f"{num_truncated}/{len(truncated)} samples truncated, "
+                 f"coef={stop_properly_penalty_coef}, "
+                 f"original_reward_mean={original_rewards[truncated].mean().item():.4f}, "
+                 f"shaped_reward_mean={rewards[truncated].mean().item():.4f}",
+@@ -108,10 +188,89 @@ def apply_reward_shaping(
+             )
+         else:
+             print(
+-                "[INFO] stop properly penalty: no truncated samples (truncation_rate=0)",
++                f"[INFO] stop properly penalty ({trunc_key}): no truncated samples (truncation_rate=0)",
+                 flush=True,
+             )
+ 
++        if not has_multiturn:
++            return batch
++
++    if has_multiturn:
++        if has_turn_ramp:
++            if (
++                cfg.turn_overlong_start is None
++                or cfg.turn_overlong_end is None
++                or cfg.turn_overlong_penalty is None
++            ):
++                raise ValueError(
++                    "turn_overlong_start, turn_overlong_end, and turn_overlong_penalty must all be set together"
++                )
++            assert 0 <= cfg.turn_overlong_start < cfg.turn_overlong_end, (
++                f"Expected 0 <= turn_overlong_start < turn_overlong_end, "
++                f"got {cfg.turn_overlong_start} and {cfg.turn_overlong_end}"
++            )
++            assert 0.0 <= cfg.turn_overlong_penalty <= 1.0, (
++                f"turn_overlong_penalty must be in [0, 1], got {cfg.turn_overlong_penalty}"
++            )
++        if has_episode_ramp:
++            if (
++                cfg.episode_overlong_start is None
++                or cfg.episode_overlong_end is None
++                or cfg.episode_overlong_penalty is None
++            ):
++                raise ValueError(
++                    "episode_overlong_start, episode_overlong_end, and episode_overlong_penalty must all be set together"
++                )
++            assert 0 <= cfg.episode_overlong_start < cfg.episode_overlong_end, (
++                f"Expected 0 <= episode_overlong_start < episode_overlong_end, "
++                f"got {cfg.episode_overlong_start} and {cfg.episode_overlong_end}"
++            )
++            assert 0.0 <= cfg.episode_overlong_penalty <= 1.0, (
++                f"episode_overlong_penalty must be in [0, 1], got {cfg.episode_overlong_penalty}"
++            )
++        assert 0.0 <= cfg.max_overlong_penalty <= 1.0, (
++            f"max_overlong_penalty must be in [0, 1], got {cfg.max_overlong_penalty}"
++        )
++        assert 0.0 <= cfg.min_passing_reward <= 1.0, (
++            f"min_passing_reward must be in [0, 1], got {cfg.min_passing_reward}"
++        )
++
++        max_turn_lens, sum_lens = _extract_multiturn_assistant_lengths(batch)
++        assert len(max_turn_lens) == len(rewards) == len(sum_lens), (
++            "The number of messages in the batch must match the number of rewards"
++        )
++
++        updated_rewards = rewards.clone().float()
++        for i in range(len(rewards)):
++            r = float(updated_rewards[i].item())
++            if r <= 0.0:
++                continue
++            turn_pen = (
++                _linear_ramp(
++                    max_turn_lens[i],
++                    cfg.turn_overlong_start,  # type: ignore[arg-type]
++                    cfg.turn_overlong_end,  # type: ignore[arg-type]
++                    cfg.turn_overlong_penalty,  # type: ignore[arg-type]
++                )
++                if has_turn_ramp
++                else 0.0
++            )
++            ep_pen = (
++                _linear_ramp(
++                    sum_lens[i],
++                    cfg.episode_overlong_start,  # type: ignore[arg-type]
++                    cfg.episode_overlong_end,  # type: ignore[arg-type]
++                    cfg.episode_overlong_penalty,  # type: ignore[arg-type]
++                )
++                if has_episode_ramp
++                else 0.0
++            )
++            total_pen = min(cfg.max_overlong_penalty, turn_pen + ep_pen)
++            if total_pen > 0.0:
++                updated_rewards[i] = min(
++                    r, max(cfg.min_passing_reward, r * (1.0 - total_pen))
++                )
++        batch["total_reward"] = updated_rewards.to(dtype=rewards.dtype)
+         return batch
+ 
+     # DAPO reward shaping requires overlong_buffer_length, overlong_buffer_penalty, and max_response_length to be set.
+diff --git a/nemo_rl/algorithms/utils.py b/nemo_rl/algorithms/utils.py
+index a9fa43706..def4ac54c 100644
+--- a/nemo_rl/algorithms/utils.py
++++ b/nemo_rl/algorithms/utils.py
+@@ -845,7 +845,17 @@ def print_performance_metrics(
+             ]
+             * generation_num_nodes
+         )
+-        training_num_gpus = total_num_gpus - generation_num_gpus
++        from nemo_rl.environments.judge_pool import judge_pool_num_nodes
++
++        judge_num_nodes = judge_pool_num_nodes(getattr(master_config, "env", None) or {})
++        judge_num_gpus = (
++            judge_num_nodes * master_config.cluster["gpus_per_node"]
++            if judge_num_nodes > 0
++            else 0
++        )
++        training_num_gpus = max(
++            1, total_num_gpus - generation_num_gpus - judge_num_gpus
++        )
+ 
+     total_num_tokens = metrics.get("total_num_tokens", 0)
+ 
+diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
+index 0f2ad7fb3..a011829dc 100644
+--- a/nemo_rl/experience/rollouts.py
++++ b/nemo_rl/experience/rollouts.py
+@@ -3143,31 +3143,66 @@ def _postprocess_single_nemo_gym_group(
+             max_total_tokens_per_sample = policy_generation.cfg[
+                 "max_total_sequence_length"
+             ]
+-        all_sample_metrics = [
+-            {
+-                "total_reward": r["full_result"]["reward"],
+-                "assistant_tokens": sum(
+-                    len(m["token_ids"])
+-                    for m in r["message_log"]
+-                    if m["role"] == "assistant"
+-                ),
+-                "total_tokens": sum(len(m["token_ids"]) for m in r["message_log"]),
+-                "turn_count": sum(1 for m in r["message_log"] if m["role"] == "user"),
+-                "hit_max_tokens": sum(len(m["token_ids"]) for m in r["message_log"])
+-                == max_total_tokens_per_sample,
+-                # max_gen_tokens_per_turn: Diagnostic for long single generations
+-                "max_gen_tokens_per_turn": max(
+-                    (
+-                        len(m["token_ids"])
+-                        for m in r["message_log"]
+-                        if m["role"] == "assistant"
+-                    ),
+-                    default=0,
+-                ),
+-                **_tool_call_counts(r["full_result"]),
+-            }
+-            for r in results
+-        ]
++        default_max_new_tokens = policy_generation.cfg.get("max_new_tokens")
++        all_sample_metrics = []
++        for r in results:
++            msg_log = r["message_log"]
++            assistant_turn_lens = [
++                len(m["token_ids"])
++                for m in msg_log
++                if m["role"] == "assistant" and "generation_logprobs" in m
++            ]
++            all_assistant_tokens = sum(
++                len(m["token_ids"]) for m in msg_log if m["role"] == "assistant"
++            )
++            gen_assistant_tokens = sum(assistant_turn_lens)
++            total_tokens = sum(len(m["token_ids"]) for m in msg_log)
++            hit_max_tokens = total_tokens == max_total_tokens_per_sample
++            full_result = r["full_result"]
++            resp = full_result.get("response")
++            is_incomplete_resp = isinstance(resp, dict) and (
++                resp.get("status") == "incomplete"
++                or bool(resp.get("incomplete_details"))
++            )
++            params = full_result.get("responses_create_params")
++            row_max_out = (
++                params.get("max_output_tokens")
++                if isinstance(params, dict) and params.get("max_output_tokens") is not None
++                else default_max_new_tokens
++            )
++            last_assistant_tokens = assistant_turn_lens[-1] if assistant_turn_lens else 0
++            final_turn_truncated = (
++                total_tokens >= max_total_tokens_per_sample or is_incomplete_resp
++            )
++            true_max_tokens_truncated = total_tokens >= max_total_tokens_per_sample or (
++                is_incomplete_resp
++                and (
++                    total_tokens >= max_total_tokens_per_sample - 16
++                    or (
++                        row_max_out is not None
++                        and last_assistant_tokens >= max(1, int(row_max_out) - 4)
++                    )
++                )
++            )
++            empty_or_malformed_truncated = (
++                is_incomplete_resp and not true_max_tokens_truncated
++            )
++            all_sample_metrics.append(
++                {
++                    "total_reward": full_result["reward"],
++                    "assistant_tokens": all_assistant_tokens,
++                    "gen_assistant_tokens": gen_assistant_tokens,
++                    "total_tokens": total_tokens,
++                    "turn_count": sum(1 for m in msg_log if m["role"] == "user"),
++                    "hit_max_tokens": hit_max_tokens,
++                    "final_turn_truncated": final_turn_truncated,
++                    "true_max_tokens_truncated": true_max_tokens_truncated,
++                    "empty_or_malformed_truncated": empty_or_malformed_truncated,
++                    # max_gen_tokens_per_turn: Diagnostic for long single generations
++                    "max_gen_tokens_per_turn": max(assistant_turn_lens, default=0),
++                    **_tool_call_counts(full_result),
++                }
++            )
+ 
+     # Aggregate metrics across all samples
+     with timer.time(f"{timer_prefix}/aggregate_metrics"):
+@@ -3226,6 +3261,18 @@ def _postprocess_single_nemo_gym_group(
+             / batch_size,
+             "truncation_rate": sum(m["hit_max_tokens"] for m in all_sample_metrics)
+             / batch_size,
++            "final_turn_truncation_rate": sum(
++                m["final_turn_truncated"] for m in all_sample_metrics
++            )
++            / batch_size,
++            "true_max_tokens_truncation_rate": sum(
++                m["true_max_tokens_truncated"] for m in all_sample_metrics
++            )
++            / batch_size,
++            "empty_or_malformed_truncation_rate": sum(
++                m["empty_or_malformed_truncated"] for m in all_sample_metrics
++            )
++            / batch_size,
+             # TODO enable this metric. We don't have a clear handle on which tokens are user or tool role.
+             # We would probably need to re-tokenize the messages post-hoc to kind of figure this out.
+             # "mean_env_tokens_per_sample": sum(
+@@ -3306,6 +3353,19 @@ def _postprocess_single_nemo_gym_group(
+             "truncated": torch.tensor(
+                 [m["hit_max_tokens"] for m in all_sample_metrics], dtype=torch.bool
+             ),
++            # Per-turn / episode assistant lengths and final-turn cutoff flags for multi-turn shaping
++            "max_turn_assistant_tokens": torch.tensor(
++                [m["max_gen_tokens_per_turn"] for m in all_sample_metrics],
++                dtype=torch.long,
++            ),
++            "sum_assistant_tokens": torch.tensor(
++                [m["gen_assistant_tokens"] for m in all_sample_metrics],
++                dtype=torch.long,
++            ),
++            "final_turn_truncated": torch.tensor(
++                [m["final_turn_truncated"] for m in all_sample_metrics],
++                dtype=torch.bool,
++            ),
+         }
+     )
+     # Carry the raw env/agent flag downstream; the advantage stage composes it
+diff --git a/tests/unit/algorithms/test_multiturn_reward_shaping_and_telemetry.py b/tests/unit/algorithms/test_multiturn_reward_shaping_and_telemetry.py
+new file mode 100644
+index 000000000..7475c75ec
+--- /dev/null
++++ b/tests/unit/algorithms/test_multiturn_reward_shaping_and_telemetry.py
+@@ -0,0 +1,233 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++import torch
++
++from nemo_rl.algorithms.grpo import GRPOConfig, refit_policy_generation
++from nemo_rl.algorithms.reward_functions import (
++    RewardShapingConfig,
++    apply_reward_shaping,
++)
++from nemo_rl.algorithms.utils import print_performance_metrics
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++from nemo_rl.experience.rollouts import _postprocess_single_nemo_gym_group
++from nemo_rl.utils.timer import Timer
++
++
++def test_multiturn_multiplicative_shaping_floor_and_zero_group_invariance():
++    cfg = RewardShapingConfig(
++        enabled=True,
++        stop_properly_penalty_coef=0.0,
++        use_final_turn_truncated=True,
++        turn_overlong_start=3584,
++        turn_overlong_end=6144,
++        turn_overlong_penalty=0.40,
++        episode_overlong_start=14336,
++        episode_overlong_end=20480,
++        episode_overlong_penalty=0.25,
++        max_overlong_penalty=0.50,
++        min_passing_reward=0.25,
++    )
++    batch = BatchedDataDict(
++        {
++            "total_reward": torch.tensor([1.0, 0.85, 0.30, 0.10, 0.0, 1.0]),
++            "truncated": torch.tensor([False, False, False, False, False, False]),
++            "final_turn_truncated": torch.tensor([False, False, False, False, False, True]),
++            # 0: concise (0 pen -> 1.0)
++            # 1: efficiency-shaped pass hitting both ramps -> min(0.50, 0.40+0.25)=0.50 -> 0.85*0.5=0.425
++            # 2: small passing reward -> 0.30*0.50=0.15 -> floored to 0.25
++            # 3: tiny positive reward below floor -> stays 0.10 (never inflated!)
++            # 4: failure (0.0) despite huge length -> stays 0.0 (preserves 0/8 std==0!)
++            # 5: final_turn_truncated=True -> stop_properly zeros to 0.0 before ramp
++            "max_turn_assistant_tokens": torch.tensor([2000, 7000, 7000, 7000, 8000, 8192]),
++            "sum_assistant_tokens": torch.tensor([5000, 22000, 22000, 22000, 30000, 8192]),
++        }
++    )
++    out = apply_reward_shaping(batch, cfg)
++    assert out["unshaped_total_reward"].tolist() == pytest.approx([1.0, 0.85, 0.30, 0.10, 0.0, 1.0])
++    assert out["total_reward"].tolist() == pytest.approx([1.0, 0.425, 0.25, 0.10, 0.0, 0.0])
++
++
++def test_multiturn_shaping_ignores_prompt_history_assistant_turns():
++    cfg = RewardShapingConfig(
++        enabled=True,
++        turn_overlong_start=100,
++        turn_overlong_end=200,
++        turn_overlong_penalty=0.40,
++    )
++    # Prompt history assistant message has 500 tokens (no generation_logprobs);
++    # generated assistant turn has only 50 tokens (<= 100 -> zero penalty).
++    batch = BatchedDataDict(
++        {
++            "total_reward": torch.tensor([1.0]),
++            "message_log": [
++                [
++                    {"role": "user", "token_ids": torch.ones(10, dtype=torch.long)},
++                    {"role": "assistant", "token_ids": torch.ones(500, dtype=torch.long)},
++                    {"role": "user", "token_ids": torch.ones(10, dtype=torch.long)},
++                    {
++                        "role": "assistant",
++                        "token_ids": torch.ones(50, dtype=torch.long),
++                        "generation_logprobs": torch.zeros(50),
++                    },
++                ]
++            ],
++        }
++    )
++    out = apply_reward_shaping(batch, cfg)
++    assert out["total_reward"].item() == pytest.approx(1.0)
++
++
++def test_legacy_stop_properly_and_disabled_unchanged():
++    # Disabled is a pure no-op
++    b0 = BatchedDataDict({"total_reward": torch.tensor([1.0, 0.5])})
++    apply_reward_shaping(b0, RewardShapingConfig(enabled=False))
++    assert "unshaped_total_reward" not in b0
++    assert b0["total_reward"].tolist() == [1.0, 0.5]
++
++    # Legacy stop_properly_penalty_coef reads `truncated` (not final_turn_truncated) and returns early
++    b1 = BatchedDataDict(
++        {
++            "total_reward": torch.tensor([1.0, 1.0]),
++            "truncated": torch.tensor([True, False]),
++            "final_turn_truncated": torch.tensor([True, True]),
++        }
++    )
++    apply_reward_shaping(
++        b1, RewardShapingConfig(enabled=True, stop_properly_penalty_coef=0.0)
++    )
++    assert b1["total_reward"].tolist() == [0.0, 1.0]
++
++
++def test_nemo_gym_postprocess_splits_true_max_tokens_vs_empty_malformed():
++    tokenizer = SimpleNamespace(pad_token_id=0)
++    policy_gen = SimpleNamespace(cfg={"vllm_cfg": {"max_model_len": 1000}, "max_new_tokens": 100})
++    input_batch = BatchedDataDict({"loss_multiplier": torch.ones(3)})
++    rows = [{"agent_ref": {"name": "a"}} for _ in range(3)]
++    results = [
++        # 0: clean stop (40 generated tokens)
++        {
++            "input_message_log": [{"role": "user", "token_ids": torch.ones(20, dtype=torch.long)}],
++            "message_log": [
++                {"role": "user", "token_ids": torch.ones(20, dtype=torch.long)},
++                {"role": "assistant", "token_ids": torch.ones(40, dtype=torch.long), "generation_logprobs": torch.zeros(40)},
++            ],
++            "full_result": {"reward": 1.0, "response": {"status": "completed"}, "responses_create_params": {"max_output_tokens": 100}},
++        },
++        # 1: true max_output_tokens cutoff (98 generated tokens, within 4-token EOS tolerance of 100)
++        {
++            "input_message_log": [{"role": "user", "token_ids": torch.ones(20, dtype=torch.long)}],
++            "message_log": [
++                {"role": "user", "token_ids": torch.ones(20, dtype=torch.long)},
++                {"role": "assistant", "token_ids": torch.ones(98, dtype=torch.long), "generation_logprobs": torch.zeros(98)},
++            ],
++            "full_result": {"reward": 0.0, "response": {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}, "responses_create_params": {"max_output_tokens": 100}},
++        },
++        # 2: empty/malformed finish_reason=length at only 25 tokens (< 100 and < 1000)
++        {
++            "input_message_log": [{"role": "user", "token_ids": torch.ones(20, dtype=torch.long)}],
++            "message_log": [
++                {"role": "user", "token_ids": torch.ones(20, dtype=torch.long)},
++                {"role": "assistant", "token_ids": torch.ones(25, dtype=torch.long), "generation_logprobs": torch.zeros(25)},
++            ],
++            "full_result": {"reward": 0.0, "response": {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}, "responses_create_params": {"max_output_tokens": 100}},
++        },
++    ]
++    res = _postprocess_single_nemo_gym_group(
++        nemo_gym_rows=rows,
++        results=results,
++        timer=Timer(),
++        timer_prefix="test",
++        policy_generation=policy_gen,
++        input_batch=input_batch,
++        tokenizer=tokenizer,
++        log_full_result_tables=False,
++    )
++    assert res.final_batch["truncated"].tolist() == [False, False, False]
++    assert res.final_batch["final_turn_truncated"].tolist() == [False, True, True]
++    assert res.final_batch["max_turn_assistant_tokens"].tolist() == [40, 98, 25]
++    assert res.final_batch["sum_assistant_tokens"].tolist() == [40, 98, 25]
++    assert res.rollout_metrics["final_turn_truncation_rate"] == pytest.approx(2 / 3)
++    assert res.rollout_metrics["true_max_tokens_truncation_rate"] == pytest.approx(1 / 3)
++    assert res.rollout_metrics["empty_or_malformed_truncation_rate"] == pytest.approx(1 / 3)
++
++
++def test_refit_timeout_and_judge_pool_training_gpu_accounting():
++    assert GRPOConfig().refit_timeout_s is None
++
++    policy = MagicMock()
++    policy_gen = MagicMock(weight_synchronizer=None)
++    policy.broadcast_weights_for_collective.return_value = []
++    policy_gen.update_weights_from_collective.return_value = []
++
++    # Default None omits refit_timeout_s kwarg
++    refit_policy_generation(policy, policy_gen, colocated_inference=False)
++    policy.broadcast_weights_for_collective.assert_called_with(kv_scales=None)
++    policy_gen.update_weights_from_collective.assert_called_with()
++
++    # Configured timeout forwards to both policy and generation
++    refit_policy_generation(
++        policy, policy_gen, colocated_inference=False, refit_timeout_s=300.0
++    )
++    policy.broadcast_weights_for_collective.assert_called_with(
++        kv_scales=None, refit_timeout_s=300.0
++    )
++    policy_gen.update_weights_from_collective.assert_called_with(refit_timeout_s=300.0)
++
++    # Judge pool GPU subtraction in print_performance_metrics: 17 nodes = 8 train + 8 gen + 1 judge
++    cfg = SimpleNamespace(
++        cluster={"num_nodes": 17, "gpus_per_node": 4},
++        grpo=SimpleNamespace(num_prompts_per_step=128, num_generations_per_prompt=8),
++        policy={
++            "generation": {
++                "colocated": {
++                    "enabled": False,
++                    "resources": {"num_nodes": 8, "gpus_per_node": 4},
++                }
++            }
++        },
++        env={"judge_pool": {"num_nodes": 1}},
++    )
++    perf = print_performance_metrics(
++        train_results={},
++        metrics={"total_num_tokens": 320_000},
++        timing_metrics={"total_step_time": 10.0, "policy_training": 10.0},
++        master_config=cfg,
++        num_prompts_per_step=128,
++        num_generations_per_prompt=8,
++        is_async_rl=True,
++    )
++    # 320,000 / 10s / 32 train GPUs = 1,000 tok/s/gpu (not 320,000 / 10 / 36 = 888.9!)
++    assert perf["policy_training_tokens_per_sec_per_gpu"] == pytest.approx(1000.0)
++
++    # MasterConfig without .env (model_construct in unit tests) must not raise AttributeError
++    cfg_no_env = SimpleNamespace(
++        cluster={"num_nodes": 16, "gpus_per_node": 4},
++        grpo=SimpleNamespace(num_prompts_per_step=128, num_generations_per_prompt=8),
++        policy=cfg.policy,
++    )
++    perf_no_env = print_performance_metrics(
++        train_results={},
++        metrics={"total_num_tokens": 320_000},
++        timing_metrics={"total_step_time": 10.0, "policy_training": 10.0},
++        master_config=cfg_no_env,
++        num_prompts_per_step=128,
++        num_generations_per_prompt=8,
++        is_async_rl=True,
++    )
++    assert perf_no_env["policy_training_tokens_per_sec_per_gpu"] == pytest.approx(1000.0)
+-- 
+2.54.0
+
