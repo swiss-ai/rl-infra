@@ -18,7 +18,7 @@ grpo:
   log_valid_validation_metrics: true  # log unmasked valid_accuracy, valid_samples, masked_samples, and mask_rate overall, per agent, and per source
   fail_on_zero_signal_batch: true  # abort before policy.train() and optimizer.step() if no valid nonzero-advantage signal remains
   async_grpo:
-    max_trajectory_age_steps: 2  # bounds off-policy staleness while allowing async overlap for long-tail 40-turn trajectories
+    max_trajectory_age_steps: 1  # bounds off-policy staleness to 1 step and caps peak concurrency at 2,048 episodes (16 x 128 vLLM slots) while keeping vLLM saturated
   reward_shaping:
     enabled: true
     use_final_turn_truncated: true  # zero reward when the episode ends incomplete or reaches max_total_sequence_length
@@ -65,6 +65,20 @@ env:
       # Forward host env vars into the Gym actor for training.yaml interpolations
       RL_USER_HOME: ${oc.env:RL_USER_HOME}
       RUN: ${oc.env:RUN}
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          num_workers: 16  # multi-worker uvicorn avoids single-core 64K JSON/token-ID serialization starvation across 16 vLLM nodes
+    # 90m per-episode watchdog for 25-node async rollouts (headroom for long-tail 40-turn trajectories without masking valid episodes)
+    deepforge_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    duetqa_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    infoseek_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    literesearcher_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    asearcher_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    openseeker_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    redsearcher_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    web_search_live_val_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
+    web_search_bare_val_agent: {responses_api_agents: {web_search_agent: {episode_timeout_s: 5400}}}
   # 1-node Qwen3.8-27B-FP8 judge pool serving greedy non-thinking verdicts for resources_servers/web_search
   judge_pool:
     num_nodes: 1
