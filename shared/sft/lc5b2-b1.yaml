@@ -1,0 +1,25 @@
+# Scaled-up arm PT->SFT, stage 1 (handover/lc5b-scaleup-plan.md): the KDA 5B LC base on the document part of
+# shared/sft/mixes/lc5b-d58s58.yaml (58.2B tokens), Mixed's LR, loss and validation, 32 nodes, chained 12-h jobs.
+# Stage 2 (lc5b2-b2.yaml) starts from this run's last iterate. Checkpoints every 500 steps; no EMA of this stage.
+#   RUN=lc5b2-b1 AUTO_REQUEUE=1 TOTAL_ITERS=<n> PARTITION=normal bash run.sh shared/sft/lc5b2-b1.yaml
+recipe: recipes/sft/lc5b.yaml
+wandb_project: apertus2-ntp-kda5b
+nodes: 32
+job_time: "12:00:00"
+gbs: 32
+save_interval: 500
+lr:
+  schedule: constant
+  lr: 6.8412e-5
+  matrix: 3.40989e-4
+  gains: 6.8412e-5
+  min: 6.8412e-5
+  router: 6.8412e-5
+  warmup_fraction: 0.0
+data:
+  root: lc5b-d58s58
+  glob: "documents__*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: mix
+  interval: 250

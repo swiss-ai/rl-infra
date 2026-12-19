@@ -1,0 +1,30 @@
+# Scaled-up arm Mixed (handover/lc5b-scaleup-plan.md): one NTP phase from the KDA 5B LC base on
+# shared/sft/mixes/lc5b-d58s58.yaml (58.2B documents and 58.2B SFT tokens, shuffled together), 32 nodes, chained 12-h
+# jobs (AUTO_REQUEUE=1 TOTAL_ITERS=<n>). Constant LR without warm-up, checkpoints every 500 steps, validation every 250
+# steps; EMA of the last checkpoints after the chain (shared/sft-checkpoint/ema.sh, alpha 0.1 per 500-step checkpoint).
+#   RUN=lc5b2-i AUTO_REQUEUE=1 TOTAL_ITERS=<n> PARTITION=normal bash run.sh shared/sft/lc5b2-i.yaml
+recipe: recipes/sft/lc5b.yaml
+wandb_project: apertus2-ntp-kda5b
+nodes: 32
+job_time: "12:00:00"
+gbs: 32
+save_interval: 500
+lr:
+  schedule: constant
+  lr: 6.8412e-5
+  matrix: 3.40989e-4
+  gains: 6.8412e-5
+  min: 6.8412e-5
+  router: 6.8412e-5
+  warmup_fraction: 0.0
+data:
+  root: lc5b-d58s58
+  glob: "*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: mix
+  interval: 250
+ema:
+  alpha: 0.1
+  start: 25000
+  stride: 1

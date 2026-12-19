@@ -126,6 +126,10 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `sft/lc5b-b1.yaml` | run | Arm B, stage 1: continued pretraining of the KDA 5B LC base on the document part of lc5b-d20s5 |
 | `sft/lc5b-b2.yaml` | run | Arm B, stage 2: SFT from the last iterate of lc5b-b1 on the SFT parts of lc5b-d20s5, EMA of the checkpoints |
 | `sft/mixes/lc5b-d20s5.yaml` | setup | 80/20 NTP mix: 20B tokens of MegaChonk tranche_01 documents (PII documents dropped) and 5B SFT tokens (14.3 % of S30 per dataset), one part per dataset |
+| `sft/lc5b2-i.yaml` | run | Scaled-up arm Mixed: one NTP phase from the KDA 5B LC base on lc5b-d58s58 (58.2B documents and 58.2B SFT tokens mixed), 32 nodes, chained jobs |
+| `sft/lc5b2-b1.yaml` | run | Scaled-up arm PT->SFT, stage 1: continued pretraining on the document part of lc5b-d58s58 |
+| `sft/lc5b2-b2.yaml` | run | Scaled-up arm PT->SFT, stage 2: SFT from the last iterate of lc5b2-b1 on the SFT parts of lc5b-d58s58 |
+| `sft/mixes/lc5b-d58s58.yaml` | setup | 50/50 NTP mix: 58.2B tokens of MegaChonk tranche_01 documents and 50 % of the chonk-sft-v0.4 training mix (58.2B tokens) per dataset |
 
 ## `recipes/` (how to train: model and algorithm)
 

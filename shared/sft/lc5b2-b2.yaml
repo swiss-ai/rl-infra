@@ -1,0 +1,30 @@
+# Scaled-up arm PT->SFT, stage 2 (handover/lc5b-scaleup-plan.md): from the last iterate of lc5b2-b1 (weights only, a
+# fresh optimizer state) on the SFT parts of shared/sft/mixes/lc5b-d58s58.yaml (58.2B tokens), Mixed's LR, loss and
+# validation, 32 nodes, chained 12-h jobs; checkpoints every 500 steps, EMA of the last checkpoints after the chain.
+#   RUN=lc5b2-b2 BASE_CKPT_ITER=<last of b1> AUTO_REQUEUE=1 TOTAL_ITERS=<n> PARTITION=normal bash run.sh shared/sft/lc5b2-b2.yaml
+recipe: recipes/sft/lc5b.yaml
+base_checkpoint: /iopsstor/scratch/cscs/dmelikidze/megatron-sft/ckpts/lc5b2-b1
+wandb_project: apertus2-ntp-kda5b
+nodes: 32
+job_time: "12:00:00"
+gbs: 32
+save_interval: 500
+lr:
+  schedule: constant
+  lr: 6.8412e-5
+  matrix: 3.40989e-4
+  gains: 6.8412e-5
+  min: 6.8412e-5
+  router: 6.8412e-5
+  warmup_fraction: 0.0
+data:
+  root: lc5b-d58s58
+  glob: "[!d]*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: mix
+  interval: 250
+ema:
+  alpha: 0.1
+  start: 11000
+  stride: 1
