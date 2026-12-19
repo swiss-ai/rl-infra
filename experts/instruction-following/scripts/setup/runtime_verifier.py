@@ -158,6 +158,14 @@ def runtime_paths(checkout: Path, projects: Path, scratch: Path) -> dict[str, Pa
     }
 
 
+def project_metadata(path: Path) -> dict | None:
+    try:
+        project = tomllib.loads(path.read_text(encoding="utf-8")).get("project")
+    except (OSError, ValueError):
+        return None
+    return project if isinstance(project, dict) else None
+
+
 def verify(checkout: Path, projects: Path, scratch: Path, repo: Path,
            *, roots: tuple[Path, Path] | None = None) -> dict:
     checkout, projects, scratch, repo = map(Path.resolve, (checkout, projects, scratch, repo))
@@ -207,11 +215,12 @@ def verify(checkout: Path, projects: Path, scratch: Path, repo: Path,
         require((gym / rel).is_file(), f"IFGym staged component marker missing: {rel}")
     for rel in ("resources_servers/ifgym/pyproject.toml", "resources_servers/ifgym/configs/ifgym.yaml", "ifgym-checkers/pyproject.toml"):
         require((gym / rel).is_file(), f"IFGym staged file missing: {rel}")
-    gym_project = tomllib.loads((gym / "pyproject.toml").read_text())
-    if gym_project["project"].get("requires-python") == ">=3.12":
+    gym_project = project_metadata(gym / "pyproject.toml")
+    require(gym_project is not None, "NeMo Gym package metadata is missing or invalid")
+    if gym_project is not None and gym_project.get("requires-python") == ">=3.12":
         for component in ("resources_servers/ifgym", "responses_api_agents/ifgym_agent"):
-            pyproject = gym / component / "pyproject.toml"
-            compatible = pyproject.is_file() and tomllib.loads(pyproject.read_text())["project"].get("requires-python") == ">=3.12"
+            project = project_metadata(gym / component / "pyproject.toml")
+            compatible = project is not None and project.get("requires-python") == ">=3.12"
             require(compatible, f"{component} needs the pinned Gym runtime's Python 3.12 compatibility adaptation")
 
     require(blob(paths["vllm_runner"]) == pins.get("VLLM_RUNNER_BLOB"), "vLLM runner is missing or has wrong blob")

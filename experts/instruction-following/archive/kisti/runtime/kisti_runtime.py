@@ -14,6 +14,8 @@ import runtime_verifier as core
 
 pin_values = core.pin_values
 runtime_paths = core.runtime_paths
+expected_stack = core.expected_stack
+gym_patch_stamp = core.gym_patch_stamp
 _env = core._env
 
 
