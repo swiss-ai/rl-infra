@@ -6,7 +6,7 @@ recipe: recipes/sft/lc5b.yaml
 wandb_project: apertus2-ntp-kda5b
 nodes: 32
 job_time: "12:00:00"
-gbs: 32
+gbs: 48
 save_interval: 500
 lr:
   schedule: constant

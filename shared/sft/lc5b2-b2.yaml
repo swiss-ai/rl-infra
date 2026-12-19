@@ -7,7 +7,7 @@ base_checkpoint: /iopsstor/scratch/cscs/dmelikidze/megatron-sft/ckpts/lc5b2-b1
 wandb_project: apertus2-ntp-kda5b
 nodes: 32
 job_time: "12:00:00"
-gbs: 32
+gbs: 48
 save_interval: 500
 lr:
   schedule: constant
@@ -25,6 +25,6 @@ validation:
   root: mix
   interval: 250
 ema:
-  alpha: 0.1
-  start: 11000
+  alpha: 0.25
+  start: 7000
   stride: 1
