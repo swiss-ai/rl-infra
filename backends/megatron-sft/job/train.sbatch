@@ -588,7 +588,7 @@ if [ -n "$REQUEUE_JOBID" ]; then
     fi
 fi
 # ON_COMPLETE: a shell command run once, by the job that finds the run's iteration budget (TOTAL_ITERS) reached,
-# e.g. the launch of the next stage. It runs in a clean environment (only HOME, USER and ~/.bashrc): the variables of
+# e.g. the launch of the next stage. It runs in a clean environment (HOME, USER, SCRATCH, CLUSTER_NAME and ~/.bashrc): the variables of
 # this run (RUN, CKPT_DIR, data and base settings) must not leak into the next launch. A marker in CKPT_DIR keeps it
 # to one run.
 if [ -n "${ON_COMPLETE:-}" ] && training_complete && [ ! -f "$CKPT_DIR/.on_complete_done" ]; then
