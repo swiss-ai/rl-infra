@@ -12,6 +12,7 @@
 # architecture flags come from the recipe (MODEL_ARGS_FILE, one flag and its value per line), the training,
 # optimizer, learning-rate schedule and SFT arguments are his. First launch starts from the base checkpoint;
 # the same run name again resumes its SFT checkpoint. AUTO_REQUEUE=1 with TOTAL_ITERS chains successor jobs.
+# ON_COMPLETE=<command> runs once when the run has reached TOTAL_ITERS (e.g. the next stage's launch).
 # Continued training (interleaved NTP rounds) adds LR_SCHEDULE (cosine, or constant for an EMA of the checkpoints
 # instead of a decay), VALID_DATA_ROOT (named validation sets, one loss each) and EVAL_ONLY (score them and exit);
 # see the variables below and docs/interleaved-ntp.md.
@@ -585,5 +586,15 @@ if [ -n "$REQUEUE_JOBID" ]; then
     else
         echo "auto-requeue: training incomplete, pending job $REQUEUE_JOBID will resume"
     fi
+fi
+# ON_COMPLETE: a shell command run once, by the job that finds the run's iteration budget (TOTAL_ITERS) reached,
+# e.g. the launch of the next stage. It runs in a clean environment (only HOME, USER and ~/.bashrc): the variables of
+# this run (RUN, CKPT_DIR, data and base settings) must not leak into the next launch. A marker in CKPT_DIR keeps it
+# to one run.
+if [ -n "${ON_COMPLETE:-}" ] && training_complete && [ ! -f "$CKPT_DIR/.on_complete_done" ]; then
+    date > "$CKPT_DIR/.on_complete_done"
+    echo "on-complete: $ON_COMPLETE"
+    env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH=/usr/local/bin:/usr/bin:/bin \
+        bash -c "source ~/.bashrc >/dev/null 2>&1; $ON_COMPLETE" || echo "WARNING: on-complete command failed"
 fi
 exit "$SRUN_RC"
