@@ -16,7 +16,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import behavioral
-import build_openstax_subjects
+import build_mathfish_data
+import build_textbook_subjects
 import make_openers
 import prepare_educational
 
@@ -82,11 +83,11 @@ def test_behavioral_and_prepare_spec_rows() -> None:
     assert all(v is not None for v in row_subj.values())
     assert all(v is not None for v in row_prob.values())
 
-    row_openstax = prepare_educational.build_spec_row(
+    row_textbook = prepare_educational.build_spec_row(
         kind="subject",
         persona_raw=persona,
         topic={
-            "type": "openstax_statistics_concept_random_sampling",
+            "type": "textbook_statistics_concept_random_sampling",
             "description": "Statistics — Random Sampling (from Definitions of Statistics)",
             "domain": "statistics",
             "granularity": "concept",
@@ -98,8 +99,8 @@ def test_behavioral_and_prepare_spec_rows() -> None:
         seed=9,
         row_id="train-subject-000001",
     )
-    assert row_openstax["answer"] == "Random Sampling: every member of the population has an equal chance of being selected."
-    assert row_openstax["subject_domain"] == "statistics"
+    assert row_textbook["answer"] == "Random Sampling: every member of the population has an equal chance of being selected."
+    assert row_textbook["subject_domain"] == "statistics"
 
     # Domain-balanced sampling should give equal weight to small and large domains,
     # and split section vs concept evenly within a domain that has both.
@@ -260,7 +261,7 @@ def units(texts):
     ]
 
 
-def test_build_openstax_subjects_both_schemas(tmp_path: Path) -> None:
+def test_build_textbook_subjects_both_schemas(tmp_path: Path) -> None:
     # 1) book2dial example_textbook_data schema
     b2d_path = tmp_path / "business_train_full.json"
     b2d_path.write_text(
@@ -295,8 +296,8 @@ def test_build_openstax_subjects_both_schemas(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    # 2) Hierarchical OpenStax schema: data[book_i][chapter_id_j][section_id_k]
-    hier_path = tmp_path / "openstax_hier.json"
+    # 2) Hierarchical textbook schema: data[book_i][chapter_id_j][section_id_k]
+    hier_path = tmp_path / "textbook_hier.json"
     hier_path.write_text(
         json.dumps(
             {
@@ -321,7 +322,7 @@ def test_build_openstax_subjects_both_schemas(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    subjects = build_openstax_subjects.build_subjects(
+    subjects = build_textbook_subjects.build_subjects(
         inputs=[b2d_path, hier_path],
         fetch_book2dial=False,
         base_subjects_path=SCRIPT_DIR / "subjects_en_US.json",
@@ -343,3 +344,186 @@ def test_build_openstax_subjects_both_schemas(tmp_path: Path) -> None:
     assert "individuals and entities affected" in stakeholder_concept["reference"]
     assert any("Random Sampling" in s["description"] for s in subjects)
     assert "key terms:" not in " ".join(descs).lower()
+
+
+def test_build_mathfish_data_and_student_persona_integration() -> None:
+    domain_groups = {
+        "Ratios & Proportional Relationships": {"domain_cats": ["RP"], "description": "ratios"},
+        "Number & Operations - Fractions": {"domain_cats": ["NF"], "description": "fractions"},
+        "Functions": {"domain_cats": ["F"], "description": "functions"},
+    }
+    standards = [
+        {
+            "id": "K.CC.A.1",
+            "level": "Standard",
+            "description": "Count to 100 by ones and by tens.",
+            "connections": {"progress from": [], "progress to": [], "related": []},
+        },
+        {
+            "id": "4.NF.A.1",
+            "level": "Standard",
+            "description": "Explain why a fraction a/b is equivalent to (n*a)/(n*b) using visual models.",
+            "connections": {"progress from": [], "progress to": ["6.RP.A.1"], "related": []},
+        },
+        {
+            "id": "6.RP.A.1",
+            "level": "Standard",
+            "description": "Understand the concept of a ratio and use ratio language (see 6.RP.A.3) to describe a relationship between two quantities.",
+            "connections": {
+                "progress from": ["4.NF.A.1"],
+                "progress to": ["F-IF.A.1"],
+                "related": ["6.RP.A.2"],
+            },
+        },
+        {
+            "id": "6.RP.A.2",
+            "level": "Standard",
+            "description": "Understand the concept of a unit rate associated with a ratio.",
+            "connections": {"progress from": [], "progress to": [], "related": []},
+        },
+        {
+            "id": "F-IF.A.1",
+            "level": "Standard",
+            "description": "Understand that a function assigns to each element of the domain exactly one element of the range.",
+            "connections": {"progress from": ["6.RP.A.1"], "progress to": [], "related": []},
+        },
+    ]
+    standards_by_id = {s["id"]: s for s in standards}
+    cat_to_name = build_mathfish_data._domain_cat_map(domain_groups)
+
+    raw_problems = [
+        # Valid lower-secondary metric problem
+        {
+            "id": "mf_ok_1",
+            "metadata": {"problem_activity_type": "practice", "grade / subject": "grade-6"},
+            "text": "Task\nA baker mixes 300 grams of flour with 200 grams of water. What is the ratio of flour to water, and how much flour is needed for 1000 grams of water?",
+            "elements": {},
+            "standards": [["Addressing", "6.RP.A.1"]],
+        },
+        # Valid upper-secondary problem (stage inferred from standard ID when grade/subject is None)
+        {
+            "id": "mf_ok_2",
+            "metadata": {"problem_activity_type": "task", "grade / subject": None},
+            "text": "Determine whether the rule that assigns each integer n to n^2 - 1 defines a function, and find its value when n = -4.",
+            "elements": {},
+            "standards": [["Alignment", "F-IF.A.1"]],
+        },
+        # Dropped: embedded Desmos iframe in HTML even though elements is empty
+        {
+            "id": "mf_drop_iframe",
+            "metadata": {
+                "problem_activity_type": "task",
+                "grade / subject": "algebra-2",
+                "problem_activity_html": '<p>Look at <iframe src="https://www.desmos.com/x"></iframe></p>',
+            },
+            "text": "Experiment with the calculator to see if the curve is a parabola and explain your window choice.",
+            "elements": {},
+            "standards": [["Addressing", "F-IF.A.1"]],
+        },
+        # Dropped: classroom partner prompt
+        {
+            "id": "mf_drop_partner",
+            "metadata": {"problem_activity_type": "practice", "grade / subject": "grade-6"},
+            "text": "Discuss with your partner how you found the ratio of red marbles to blue marbles in the bag.",
+            "elements": {},
+            "standards": [["Addressing", "6.RP.A.1"]],
+        },
+        # Dropped: imperial units
+        {
+            "id": "mf_drop_imperial",
+            "metadata": {"problem_activity_type": "practice", "grade / subject": "grade-4"},
+            "text": "A recipe calls for 3 cups of milk and 2 gallons of water. How many pints of liquid are used in total?",
+            "elements": {},
+            "standards": [["Addressing", "4.NF.A.1"]],
+        },
+        # Dropped: K-2 grade
+        {
+            "id": "mf_drop_k2",
+            "metadata": {"problem_activity_type": "practice", "grade / subject": "grade-1"},
+            "text": "Count forward from 15 to 25 and write each number you say in order on a blank sheet.",
+            "elements": {},
+            "standards": [["Addressing", "K.CC.A.1"]],
+        },
+    ]
+
+    kept, stats = build_mathfish_data.filter_and_build_mathfish_problems(
+        raw_problems, standards_by_id, cat_to_name, drop_imperial=True
+    )
+    assert [p["id"] for p in kept] == ["mf_ok_1", "mf_ok_2"]
+    assert stats["skip_html_visual"] == 1
+    assert stats["skip_classroom_cue"] == 1
+    assert stats["skip_imperial"] == 1
+    assert stats["skip_stage_k2_or_unknown"] == 1
+
+    mf1 = kept[0]
+    assert mf1["learner_stage"] == "lower_secondary"
+    assert mf1["domain"] == "Ratios & Proportional Relationships"
+    # Zero US CCSS codes anywhere in learner or judge text.
+    assert "6.RP" not in mf1["learner_context"]
+    assert "6.RP" not in mf1["answer"]
+    assert "F-IF" not in mf1["answer"]
+    assert "What you already know:" in mf1["learner_context"]
+    assert "What you have NOT learned yet" in mf1["learner_context"]
+    assert "Optional follow-up" in mf1["learner_context"]
+    assert "Out-of-scope advanced methods" in mf1["answer"]
+
+    # Curriculum subjects exclude K-2 and strip CCSS codes.
+    curr_subjects = build_mathfish_data.build_curriculum_subjects(standards, standards_by_id, cat_to_name)
+    assert all(s["learner_stage"] in {"primary", "lower_secondary", "upper_secondary"} for s in curr_subjects)
+    assert len(curr_subjects) == 4  # 4.NF.A.1, 6.RP.A.1, 6.RP.A.2, F-IF.A.1
+    assert all("6.RP" not in s["description"] and "6.RP" not in s["reference"] for s in curr_subjects)
+
+    # Integration with prepare_educational: student persona overrides adult Nemotron persona.
+    adult_persona = {
+        "uuid": "adult-1",
+        "persona": "Robert Vance is a 52-year-old corporate attorney from Ohio.",
+        "education_level": "graduate",
+        "occupation": "lawyer",
+        "age": 52,
+        "state": "OH",
+    }
+    prompt_prob = (SCRIPT_DIR / "prompts" / "learner_system_problem.txt").read_text(encoding="utf-8")
+    prompt_subj = (SCRIPT_DIR / "prompts" / "learner_system_subject.txt").read_text(encoding="utf-8")
+
+    spec_mf = prepare_educational.build_spec_row(
+        kind="problem",
+        persona_raw=adult_persona,
+        topic=mf1,
+        prompt_problem=prompt_prob,
+        prompt_subject=prompt_subj,
+        incremental_ratio=0.6,
+        seed=42,
+        row_id="train-mathfish-000000",
+    )
+    assert spec_mf["learner_stage"] == "lower_secondary"
+    assert spec_mf["problem_source"] == "mathfish"
+    assert "Robert Vance" not in spec_mf["persona_text"]
+    assert "lawyer" not in spec_mf["persona_text"]
+    assert "lower secondary school" in spec_mf["persona_text"]
+    assert "<LEARNER_LEVEL>" in spec_mf["learner_system"]
+    assert "Out-of-scope advanced methods" in spec_mf["answer"]
+    assert all(v is not None for v in spec_mf.values())
+
+    # Full split mixing preserves total row count and matches the 70/15/10/5 default ratios.
+    split_rows = prepare_educational._build_split(
+        split="train",
+        problems=[{"problem": "Solve 2x = 8.", "answer": "4"} for _ in range(10)],
+        subjects=[{"type": "g1", "description": "General topic", "domain": "general"}],
+        personas=[adult_persona],
+        num_rows=20,
+        problem_ratio=0.20,
+        prompt_problem=prompt_prob,
+        prompt_subject=prompt_subj,
+        incremental_ratio=0.6,
+        seed=42,
+        mathfish_problems=kept,
+        mathfish_ratio=0.05,
+        curriculum_subjects=curr_subjects,
+        curriculum_subject_ratio=0.10,
+    )
+    assert len(split_rows) == 20
+    assert sum(1 for r in split_rows if r["problem_source"] == "mathfish") == 1   # 5%
+    assert sum(1 for r in split_rows if r["problem_source"] == "eduardo") == 3    # 15%
+    assert sum(1 for r in split_rows if r["kind"] == "subject" and r["learner_stage"]) == 2   # 10%
+    assert sum(1 for r in split_rows if r["kind"] == "subject" and not r["learner_stage"]) == 14  # 70%
+    assert all(all(v is not None for v in r.values()) for r in split_rows)

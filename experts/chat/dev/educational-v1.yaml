@@ -1,6 +1,6 @@
 # Multi-turn educational learner simulation in the chat expert (v1: NVIDIA User Sim general_educational, English only).
 # Stand-alone dev task (experts/chat/base.yaml still delegates to archive/ultrafeedback-rubric-sft.yaml).
-# Uses Chonk SFT v0.3 (recipes/chonk-sftv03.yaml); override with RECIPE=recipes/chonk-sftv02.yaml if needed.
+# Uses Chonk SFT v0.4 (recipes/chonk-sftv04.yaml); override with RECIPE=recipes/chonk-sftv03.yaml if needed.
 #
 # Data prep (login node + served Gemma 4 endpoint):
 #   python3.12 experts/chat/scripts/educational/prepare_educational.py \
@@ -18,7 +18,7 @@
 #   bash run.sh experts/chat/dev/educational-v1.yaml
 defaults:
   - ../../../shared/judges/servers/gemma-4-26B-A4B-it.yaml
-recipe: recipes/chonk-sftv03.yaml
+recipe: recipes/chonk-sftv04.yaml
 # 8 trainer + 4 vLLM (+ 2 Gemma judge nodes below = 14 nodes total).
 size: lite
 # CP 4 on Chonk (no KCP); 16384 is too tight with prior thinking kept across 8 turns.

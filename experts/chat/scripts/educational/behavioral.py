@@ -25,6 +25,9 @@ DEFAULT_LANGUAGE = "English"
 _OCEAN_TRAITS = ("openness", "conscientiousness", "extraversion", "agreeableness", "neuroticism")
 
 _EDUCATION_ORDINAL_EN_US: dict[str, float] = {
+    "primary_school": 0.05,
+    "lower_secondary": 0.15,
+    "upper_secondary": 0.3,
     "less_than_9th": 0.0,
     "9th_12th_no_diploma": 0.15,
     "high_school": 0.3,
@@ -32,6 +35,31 @@ _EDUCATION_ORDINAL_EN_US: dict[str, float] = {
     "associates": 0.5,
     "bachelors": 0.7,
     "graduate": 1.0,
+}
+
+# International / European-friendly student names & hobbies for school-stage personas (ISCED 1-3)
+# so K-12 math rows never inherit adult occupations/degrees from Nemotron-Personas-USA.
+_STUDENT_FIRST_NAMES = (
+    "Lukas", "Emma", "Noah", "Sofia", "Mateo", "Hannah", "Leo", "Mia",
+    "Jonas", "Clara", "Adam", "Elena", "Marek", "Nora", "Filip", "Chloe",
+    "Tobias", "Amelie", "Daniel", "Zofia", "Sam", "Maya", "Hugo", "Sara",
+    "Felix", "Laura", "David", "Nina", "Oliver", "Julia", "Martin", "Eva",
+    "Jacob", "Roman", "Joel", "Jan", "Eva", "Luca", "Marie", "Sara"
+)
+_STUDENT_HOBBIES = (
+    "playing football and video games",
+    "drawing comics and reading adventure books",
+    "cycling, swimming, and listening to music",
+    "building things with bricks and coding small games",
+    "playing piano and board games with friends",
+    "skateboarding and watching science videos",
+    "baking, photography, and nature walks",
+    "basketball, puzzles, and learning languages",
+)
+_STAGE_DEFAULTS: dict[str, tuple[str, tuple[int, int]]] = {
+    "primary": ("primary school", (9, 11)),
+    "lower_secondary": ("lower secondary school", (12, 14)),
+    "upper_secondary": ("upper secondary school", (15, 17)),
 }
 
 _ED_HIGH_KEYWORDS = ("master", "doctor", "phd", "bachelor", "graduate", "university")
@@ -416,6 +444,38 @@ def persona_display_name(persona: dict[str, Any]) -> str:
     if m:
         return m.group(1)
     return "Learner"
+
+
+def build_student_persona(
+    *,
+    stage: str,
+    age_range: list[int] | tuple[int, int] | None = None,
+    seed: int = 0,
+    row_id: str = "",
+) -> dict[str, Any]:
+    """Synthesize a clean international school-student persona for ISCED 1-3 rows.
+
+    Avoids adult-persona clashes (e.g. a 45-year-old accountant solving a 4th-grade fraction
+    problem) while keeping full OCEAN behavioral / interaction-style / disclosure diversity.
+    """
+    stage_name, default_range = _STAGE_DEFAULTS.get(stage, ("secondary school", (12, 15)))
+    lo, hi = (int(age_range[0]), int(age_range[1])) if age_range and len(age_range) >= 2 else default_range
+    rng = random.Random(_stable_seed(f"student:{stage}:{row_id}", seed))
+    name = _STUDENT_FIRST_NAMES[rng.randrange(len(_STUDENT_FIRST_NAMES))]
+    age = rng.randint(lo, hi)
+    hobby = _STUDENT_HOBBIES[rng.randrange(len(_STUDENT_HOBBIES))]
+    ed_level = f"{stage}_school" if stage == "primary" else stage
+    return {
+        "uuid": f"student-{stage}-{row_id or seed}",
+        "name": name,
+        "age": age,
+        "education_level": ed_level,
+        "persona": (
+            f"{name} is a {age}-year-old {stage_name} student working through school math "
+            f"and asking for clear explanations that match their current level."
+        ),
+        "hobbies_and_interests": f"Enjoys {hobby}.",
+    }
 
 
 def format_persona_for_prompt(persona: dict[str, Any], seed: int = 0) -> str:

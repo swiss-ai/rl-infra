@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build an extended ``subjects_*.json`` file from OpenStax textbook scrapes.
+"""Build an extended ``subjects_*.json`` file from textbook JSON files (e.g. book2dial).
 
 Produces two clean topic granularities with zero leakage between learner and judge:
 - ``section`` (canonical chapter-sections from ``title`` in book2dial or ``section_name``
-  in hierarchical OpenStax): learner sees ``"{Domain} — {Title}"`` (plus an optional
+  in hierarchical textbook JSONs): learner sees ``"{Domain} — {Title}"`` (plus an optional
   1-line natural focus); judge ``reference`` carries clean summary sentences + key terms
   (and learning objectives where present). Raw ``paragraphs.context`` is skipped.
 - ``concept`` (glossary items from ``chapter_concept`` / ``key_terms``): learner sees
@@ -13,10 +13,10 @@ Produces two clean topic granularities with zero leakage between learner and jud
 By default keeps ALL sections and concepts (``--max-per-domain 0``) so nothing is dropped
 (domain balancing happens at sampling time in ``prepare_educational.py``).
 
-Supports both OpenStax JSON schemas (auto-detected per file):
+Supports both textbook JSON schemas (auto-detected per file):
 1. **book2dial ``example_textbook_data``** (default GitHub fetch from ``eth-lre/book2dial``
    ``{business,math,science,social}_train_full.json``).
-2. **Hierarchical OpenStax book schema**:
+2. **Hierarchical textbook schema**:
    ``data[book_i][chapter_id_j][section_id_k]`` with ``book_name``, ``section_name``,
    ``subject``, ``learning_objectives``, ``summary``, ``bold_terms``, ``key_terms``.
 """
@@ -34,7 +34,7 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_BASE_SUBJECTS = SCRIPT_DIR / "subjects_en_US.json"
-DEFAULT_OUT = SCRIPT_DIR / "subjects_openstax_en_US.json"
+DEFAULT_OUT = SCRIPT_DIR / "subjects_textbook_en_US.json"
 
 BOOK2DIAL_REF = "ff432fe230d8fd2bf6f285cee81c6d90eb8e64d8"
 BOOK2DIAL_BASE_URL = (
@@ -319,9 +319,9 @@ def extract_book2dial_entries(
             concepts=concept_pairs,
         )
         entry: dict[str, Any] = {
-            "type": f"openstax_{_slug(domain, 16)}_{_slug(clean_title, 36)}",
+            "type": f"textbook_{_slug(domain, 16)}_{_slug(clean_title, 36)}",
             "description": _build_section_description(domain_label, clean_title, info["objectives"]),
-            "source": "openstax_book2dial",
+            "source": "book2dial",
             "domain": domain,
             "granularity": "section",
         }
@@ -337,9 +337,9 @@ def extract_book2dial_entries(
                 cref = _truncate_sentences(f"{name}: {cdesc.rstrip('.')}.", max_chars=480, drop_meta=False)
                 concepts.append(
                     {
-                        "type": f"openstax_{_slug(domain, 16)}_concept_{_slug(name, 32)}",
+                        "type": f"textbook_{_slug(domain, 16)}_concept_{_slug(name, 32)}",
                         "description": _build_concept_description(domain_label, name, section_title=clean_title),
-                        "source": "openstax_book2dial",
+                        "source": "book2dial",
                         "domain": domain,
                         "granularity": "concept",
                         "reference": cref,
@@ -348,8 +348,8 @@ def extract_book2dial_entries(
     return sections, concepts
 
 
-def _is_hierarchical_openstax(raw: Any) -> bool:
-    """Detect ``data[book_i][chapter_id_j][section_id_k]`` OpenStax scrape structure."""
+def _is_hierarchical_textbook(raw: Any) -> bool:
+    """Detect ``data[book_i][chapter_id_j][section_id_k]`` hierarchical textbook structure."""
     if not isinstance(raw, dict) or "data" in raw:
         return False
     for book_val in raw.values():
@@ -369,7 +369,7 @@ def _is_hierarchical_openstax(raw: Any) -> bool:
 def extract_hierarchical_entries(
     raw: dict[str, Any],
 ) -> dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
-    """Extract per-domain ``(section_entries, concept_entries)`` from hierarchical OpenStax JSON."""
+    """Extract per-domain ``(section_entries, concept_entries)`` from hierarchical textbook JSON."""
     by_domain: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = {}
     seen_sections: set[str] = set()
     seen_concepts: set[str] = set()
@@ -420,9 +420,9 @@ def extract_hierarchical_entries(
                             concepts=list(concept_map.values()),
                         )
                         entry: dict[str, Any] = {
-                            "type": f"openstax_{domain_key}_{_slug(sec_name, 36)}",
+                            "type": f"textbook_{domain_key}_{_slug(sec_name, 36)}",
                             "description": _build_section_description(book_name or subject, sec_name, objectives),
-                            "source": "openstax_hierarchical",
+                            "source": "textbook_hierarchical",
                             "domain": domain_key,
                             "granularity": "section",
                         }
@@ -437,9 +437,9 @@ def extract_hierarchical_entries(
                     cref = _truncate_sentences(f"{cn}: {cd.rstrip('.')}.", max_chars=480, drop_meta=False)
                     con_list.append(
                         {
-                            "type": f"openstax_{domain_key}_concept_{_slug(cn, 32)}",
+                            "type": f"textbook_{domain_key}_concept_{_slug(cn, 32)}",
                             "description": _build_concept_description(book_name or subject, cn, section_title=sec_name),
-                            "source": "openstax_hierarchical",
+                            "source": "textbook_hierarchical",
                             "domain": domain_key,
                             "granularity": "concept",
                             "reference": cref,
@@ -479,7 +479,7 @@ def build_subjects(
             sources.append((domain, _fetch_json(url)))
 
     for label, raw in sources:
-        if _is_hierarchical_openstax(raw):
+        if _is_hierarchical_textbook(raw):
             extracted = extract_hierarchical_entries(raw)
             for dom, (secs, cons) in extracted.items():
                 s0, c0 = domain_buckets.setdefault(dom, ([], []))
@@ -492,7 +492,7 @@ def build_subjects(
             c0.extend(cons)
 
     rng = random.Random(seed)
-    openstax_entries: list[dict[str, Any]] = []
+    textbook_entries: list[dict[str, Any]] = []
     for dom in sorted(domain_buckets):
         secs, cons = domain_buckets[dom]
         if max_per_domain > 0 and len(secs) + len(cons) > max_per_domain:
@@ -505,7 +505,7 @@ def build_subjects(
             combined = secs[:n_sec] + cons[:n_con]
         else:
             combined = secs + cons
-        openstax_entries.extend(combined)
+        textbook_entries.extend(combined)
 
     base_entries: list[dict[str, Any]] = []
     if base_subjects_path is not None and base_subjects_path.exists():
@@ -515,7 +515,7 @@ def build_subjects(
             entry.setdefault("domain", "general")
             base_entries.append(entry)
 
-    result = base_entries + openstax_entries
+    result = base_entries + textbook_entries
 
     seen_types: dict[str, int] = {}
     for entry in result:
@@ -535,13 +535,13 @@ def main() -> None:
         type=Path,
         nargs="*",
         default=[],
-        help="Local OpenStax JSON file(s) (book2dial or hierarchical schema). If omitted, fetches book2dial from GitHub.",
+        help="Local textbook JSON file(s) (book2dial or hierarchical schema). If omitted, fetches book2dial from GitHub.",
     )
     parser.add_argument(
         "--base-subjects",
         type=Path,
         default=DEFAULT_BASE_SUBJECTS,
-        help="Base subjects JSON (e.g. subjects_en_US.json) to merge with OpenStax topics. Pass '' to omit.",
+        help="Base subjects JSON (e.g. subjects_en_US.json) to merge with textbook topics. Pass '' to omit.",
     )
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output subjects JSON path")
     parser.add_argument(
