@@ -594,7 +594,7 @@ fi
 if [ -n "${ON_COMPLETE:-}" ] && training_complete && [ ! -f "$CKPT_DIR/.on_complete_done" ]; then
     date > "$CKPT_DIR/.on_complete_done"
     echo "on-complete: $ON_COMPLETE"
-    env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH=/usr/local/bin:/usr/bin:/bin \
+    env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SCRATCH="$SCRATCH" CLUSTER_NAME="${CLUSTER_NAME:-}" PATH=/usr/local/bin:/usr/bin:/bin \
         bash -c "source ~/.bashrc >/dev/null 2>&1; $ON_COMPLETE" || echo "WARNING: on-complete command failed"
 fi
 exit "$SRUN_RC"
