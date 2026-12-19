@@ -3,8 +3,13 @@
 # Uses Chonk SFT v0.4 (recipes/chonk-sftv04.yaml); override with RECIPE=recipes/chonk-sftv03.yaml if needed.
 #
 # Data prep (login node + served Gemma 4 endpoint):
+#   python3.12 experts/chat/scripts/educational/build_mathfish_data.py \
+#       ${RL_DATA_DIR}/chat-rl/educational/mathfish
 #   python3.12 experts/chat/scripts/educational/prepare_educational.py \
-#       ${RL_DATA_DIR}/chat-rl/educational --sft-data-dir ../sft-data-apertus2 --benchmarks-root <benchmarks_apertus2>
+#       ${RL_DATA_DIR}/chat-rl/educational \
+#       --subjects-file experts/chat/scripts/educational/subjects_textbook_en_US.json \
+#       --mathfish-dir ${RL_DATA_DIR}/chat-rl/educational/mathfish \
+#       --sft-data-dir ../sft-data-apertus2 --benchmarks-root <benchmarks_apertus2>
 #   python3.12 experts/chat/scripts/educational/make_openers.py \
 #       ${RL_DATA_DIR}/chat-rl/educational/train_specs.jsonl ${RL_DATA_DIR}/chat-rl/educational/train.jsonl \
 #       --base-url http://<host>:8000/v1 --model ${SCRATCH}/models/gemma-4-26B-A4B-it

@@ -134,7 +134,7 @@ _VISUAL_CUE_RE = re.compile(
     r"|(?:graph|diagram|figure|image|picture|table|chart|plot|grid|number\s+line)\s+(?:below|above|shown|at\s+the\s+(?:left|right))"
     r"|shown\s+(?:below|above|in\s+the\s+(?:figure|diagram|graph|picture|image|table))"
     r"|as\s+shown\b|in\s+the\s+(?:diagram|figure|picture|image|graph|grid)\b"
-    r"|dot\s+plot|box\s+plot|scatter\s+plot|histogram|tape\s+diagram|double\s+number\s+line"
+    r"|dot\s+plot|box\s+plot|scatter\s+plot|histogram|tape\s+diagram|double\s+number\s+line|hundreds\s+charts?"
     r"|desmos|geogebra|applet|click\s+on|drag\s+the|cut\s+out|fold\s+the\s+paper|card\s+sort|shade\s+the)\b",
     re.IGNORECASE,
 )
@@ -500,12 +500,20 @@ def build_curriculum_subjects(
             standards_by_id=standards_by_id,
         )
         slug = re.sub(r"[^a-z0-9]+", "_", f"{stage}_{domain}_{sid}".lower()).strip("_")
-        # Keep the learner-facing subject concise and completely free of US standard IDs.
-        short_desc = desc if len(desc) <= 180 else desc[:179].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+        # Keep the learner-facing subject concise, sentence-clean, and free of US standard IDs.
+        if len(desc) <= 220:
+            short_desc = desc
+        else:
+            first_sent = re.split(r"(?<=[.!?])\s+", desc, maxsplit=1)[0]
+            if 40 <= len(first_sent) <= 220:
+                short_desc = first_sent
+            else:
+                short_desc = desc[:219].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+        stage_compact = STAGES[stage]["label"].replace(" school (", ", ").rstrip(")")
         subjects.append(
             {
                 "type": f"curriculum_{slug}",
-                "description": f"{domain} ({STAGES[stage]['label']}) — {short_desc}",
+                "description": f"{domain} ({stage_compact}) — {short_desc}",
                 "domain": "math_curriculum",
                 "math_domain": domain,
                 "granularity": "concept",
