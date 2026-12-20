@@ -120,22 +120,28 @@ Megatron-Bridge and dies ~7 min in with `linear_attention_cp_impl does not match
 ... Apertus2ModelProvider` (job 4093037). `THINKING` takes `low`, `medium` or `high`; `DRY_RUN=1` prints
 the job without submitting. It asks for 32 nodes rather than 12.
 
-### OpenCode 128K (48-node)
+### OpenCode 128K (32-node and 48-node)
 
 `experiments/swe_terminal_tool_use/launch-128k-kcp.sh` hardcodes the Terminus-2 task file
-(`envs/harbor-verified-sft-128K-context.yaml`), so use the dedicated OpenCode 48-node wrapper next
-to it instead:
+(`envs/harbor-verified-sft-128K-context.yaml`), so use the dedicated OpenCode wrappers next to it
+instead:
 
 ```bash
+# 32-node (16 trainer + 16 vLLM)
+RUN=sft17903-v0.3-harbor-128k-high-opencode-32n JOB_TIME=24:00:00 \
+bash experiments/swe_terminal_tool_use/launch-128k-kcp-opencode-32n.sh
+
+# 48-node (16 trainer + 32 vLLM)
 RUN=sft17903-v0.3-harbor-128k-high-opencode-c1000-48n JOB_TIME=24:00:00 \
 bash experiments/swe_terminal_tool_use/launch-128k-kcp-opencode-48n.sh
 ```
 
-It sets up the same KCP environment (`rl-kcp` Megatron commit + `fla-0.5.2` on `PYTHONPATH`) and
-invokes `run.sh` on `envs/harbor-verified-sft-opencode-128K-context-48n.yaml` with
-`env.nemo_gym.observability_enabled=true` (`OBSERVABILITY=false` to disable, `TASK=...` to target
-the 32-node OpenCode task file, `THINKING=low|medium|high`, `DRY_RUN=1` to inspect without
-submitting, and any trailing arguments passed through as Hydra overrides).
+Both set up the same KCP environment (`rl-kcp` Megatron commit + `fla-0.5.2` on `PYTHONPATH`) and
+invoke `run.sh` on `envs/harbor-verified-sft-opencode-128K-context.yaml` (32n) or
+`envs/harbor-verified-sft-opencode-128K-context-48n.yaml` (48n) with
+`env.nemo_gym.observability_enabled=true` (`OBSERVABILITY=false` to disable, `TASK=...` to override
+the task file, `THINKING=low|medium|high`, `DRY_RUN=1` to inspect without submitting, and any
+trailing arguments passed through as Hydra overrides).
 
 **Caveat, both variants:** `~/.edf/<EDF>.toml` is a single shared file that `setup.sh` rewrites on every
 launch, so the last setup wins — preparing a 16K run replaces the KCP `PYTHONPATH` with the stock one and
