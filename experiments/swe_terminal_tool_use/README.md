@@ -123,35 +123,19 @@ the job without submitting. It asks for 32 nodes rather than 12.
 ### OpenCode 128K (48-node)
 
 `experiments/swe_terminal_tool_use/launch-128k-kcp.sh` hardcodes the Terminus-2 task file
-(`envs/harbor-verified-sft-128K-context.yaml`), so do **not** call it directly for OpenCode.
-Instead, prepare the same KCP `PIN_FILE` (`rl-kcp` Megatron commit) and `CONTAINER_SPEC`
-(`fla-0.5.2` prepended to `PYTHONPATH`) and invoke `run.sh` with
-`envs/harbor-verified-sft-opencode-128K-context-48n.yaml`:
+(`envs/harbor-verified-sft-128K-context.yaml`), so use the dedicated OpenCode 48-node wrapper next
+to it instead:
 
 ```bash
-SCRATCH=/iopsstor/scratch/cscs/$USER
-PROJECTS_DIR=/capstor/store/cscs/swissai/infra01/$USER/projects/nemo-rl-repos
-DATA=/capstor/store/cscs/swissai/infra01/$USER/projects/task_datasets/harbor_verified
-KCP_DIR=$PROJECTS_DIR/megatron-lm-moe-apertus2-kcp
-FLA=$PROJECTS_DIR/fla-0.5.2
-L=$SCRATCH/long-context/launch && mkdir -p "$L"
-
-sed "s/^MEGATRON_COMMIT=.*/MEGATRON_COMMIT=$(git -C "$KCP_DIR" rev-parse rl-kcp)/" \
-    backends/nemo-rl/apertus2/pin > "$L/pin-kcp-main"
-sed "s|:@@MEGATRON_DIR@@:|:@@MEGATRON_DIR@@:${FLA}:|" \
-    backends/nemo-rl/apertus2/edf.toml.template > "$L/edf-kcp-main.toml.template"
-
-MEGATRON_DIR="$KCP_DIR" \
-PIN_FILE="$L/pin-kcp-main" \
-CONTAINER_SPEC="$L/edf-kcp-main.toml.template" \
-HANG_DUMP_AFTER_S=3600 HANG_KILL_AFTER_S=14400 \
-JOB_TIME=24:00:00 \
-WANDB_PROJECT=grpo-dev WANDB_ENTITY=apertus \
-RUN=sft17903-v0.3-harbor-128k-high-opencode-c1000-48n \
-    bash run.sh envs/harbor-verified-sft-opencode-128K-context-48n.yaml \
-        harbor_data_dir="$DATA" \
-        env.nemo_gym.observability_enabled=true
+RUN=sft17903-v0.3-harbor-128k-high-opencode-c1000-48n JOB_TIME=24:00:00 \
+bash experiments/swe_terminal_tool_use/launch-128k-kcp-opencode-48n.sh
 ```
+
+It sets up the same KCP environment (`rl-kcp` Megatron commit + `fla-0.5.2` on `PYTHONPATH`) and
+invokes `run.sh` on `envs/harbor-verified-sft-opencode-128K-context-48n.yaml` with
+`env.nemo_gym.observability_enabled=true` (`OBSERVABILITY=false` to disable, `TASK=...` to target
+the 32-node OpenCode task file, `THINKING=low|medium|high`, `DRY_RUN=1` to inspect without
+submitting, and any trailing arguments passed through as Hydra overrides).
 
 **Caveat, both variants:** `~/.edf/<EDF>.toml` is a single shared file that `setup.sh` rewrites on every
 launch, so the last setup wins — preparing a 16K run replaces the KCP `PYTHONPATH` with the stock one and
