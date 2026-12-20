@@ -61,8 +61,11 @@ class LanguageTests(unittest.TestCase):
                 expected = row["iso_name"] or row["language_name_full"]
                 self.assertTrue(expected.strip())
                 self.assertEqual(language_name(code), expected)
-                example = format_example({"source_lang": code, "target_lang": "deu_Latn",
-                                          "source": "SOURCE_TEXT", "reference": "REFERENCE"}, 0)
+                pair = {"source_lang": code, "target_lang": "deu_Latn",
+                        "source": "SOURCE_TEXT", "reference": "REFERENCE"}
+                if code == "roh_Latn":
+                    pair["romansh_variety"] = "rm-sursilv"
+                example = format_example(pair, 0)
                 self.assertIn(expected, example["prompt"])
                 self.assertIn("German", example["prompt"])
                 self.assertNotIn(code, example["prompt"])

@@ -6,6 +6,13 @@ import hashlib
 from .languages import language_name, validate_language
 
 
+ROMANSH_VARIETIES = {
+    "rm-sursilv": "Sursilvan", "rm-rumgr": "Rumantsch Grischun",
+    "rm-vallader": "Vallader", "rm-surmiran": "Surmiran",
+    "rm-puter": "Puter", "rm-sutsilv": "Sutsilvan",
+}
+
+
 TEMPLATES = (
     "Translate the following {source_language} text into {target_language}. "
     "Return only the translation.\n\n{source}",
@@ -33,6 +40,14 @@ def format_example(row, index, seed=42, language_names=None):
     for language in (src, tgt):
         validate_language(language)
     names = {language: names.get(language) or language_name(language) for language in (src, tgt)}
+    # Keep the ISO code for the language gate and display the requested variety to the policy.
+    variety = row.get("romansh_variety")
+    if "roh_Latn" in names:
+        if not isinstance(variety, str) or variety not in ROMANSH_VARIETIES:
+            raise ValueError(f"Row {index}: missing or unknown Romansh variety")
+        names["roh_Latn"] = f"Romansh ({ROMANSH_VARIETIES[variety]})"
+    elif variety is not None:
+        raise ValueError(f"Row {index}: variety on a non-Romansh pair")
     # Independent of worker count, Python hash randomization, and rollout order.
     digest = hashlib.sha256(f"{seed}:{index}:{src}:{tgt}".encode()).digest()
     template_id = int.from_bytes(digest[:8], "big") % len(TEMPLATES)
