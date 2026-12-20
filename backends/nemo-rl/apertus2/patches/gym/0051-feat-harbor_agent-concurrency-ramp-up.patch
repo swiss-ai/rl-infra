@@ -1,0 +1,89 @@
+From: Konstantinos Pitas <kpitas@cscs.ch>
+Subject: [PATCH] feat(harbor_agent): optional linear concurrency ramp-up
+
+Start HarborAgent's concurrency semaphore at concurrency_ramp_step and
+release another concurrency_ramp_step permits every
+concurrency_ramp_interval_s seconds until concurrency is reached.
+---
+--- a/responses_api_agents/harbor_agent/app.py
++++ b/responses_api_agents/harbor_agent/app.py
+@@ -26,7 +26,7 @@
+ import ray
+ from fastapi import Body, FastAPI
+ from omegaconf import OmegaConf
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, PrivateAttr
+ 
+ from nemo_gym.base_resources_server import (
+     BaseRunRequest,
+@@ -59,6 +59,12 @@
+ 
+ class HarborAgentConfig(BaseResponsesAPIAgentConfig):
+     concurrency: int
++    # Optional linear ramp-up for `concurrency`: start the semaphore at
++    # `concurrency_ramp_step` and release another `concurrency_ramp_step`
++    # permits every `concurrency_ramp_interval_s` seconds (starting on the
++    # first `/run` request) until `concurrency` is reached. None/0 disables.
++    concurrency_ramp_step: Optional[int] = None
++    concurrency_ramp_interval_s: float = 60.0
+ 
+     # CPUs Ray reserves per Harbor job. Jobs are I/O-bound, so a fractional
+     # value runs far more of them than Ray's default of 1 CPU/task, which caps
+@@ -285,10 +291,48 @@
+ class HarborAgent(SimpleResponsesAPIAgent):
+     config: HarborAgentConfig
+     sem: Semaphore = None
++    _ramp_task: Optional[asyncio.Task] = PrivateAttr(default=None)
++    _ramp_remaining: int = PrivateAttr(default=0)
+     model_config = ConfigDict(arbitrary_types_allowed=True)
+ 
+     def model_post_init(self, __context: Any) -> None:
+-        self.sem = Semaphore(self.config.concurrency)
++        step = self.config.concurrency_ramp_step
++        if step and 0 < step < self.config.concurrency:
++            self.sem = Semaphore(step)
++            self._ramp_remaining = self.config.concurrency - step
++        else:
++            self.sem = Semaphore(self.config.concurrency)
++            self._ramp_remaining = 0
++
++    def _ensure_ramp_started(self) -> None:
++        if self._ramp_remaining <= 0 or self._ramp_task is not None:
++            return
++        step = self.config.concurrency_ramp_step
++        interval = max(0.0, self.config.concurrency_ramp_interval_s)
++        total = self.config.concurrency
++
++        async def _ramp() -> None:
++            current = total - self._ramp_remaining
++            print(
++                f"[harbor_agent] concurrency ramp active: {current}/{total} "
++                f"(+{step} every {interval}s)",
++                file=sys.stderr,
++                flush=True,
++            )
++            while self._ramp_remaining > 0:
++                await asyncio.sleep(interval)
++                add = min(step, self._ramp_remaining)
++                self._ramp_remaining -= add
++                current += add
++                for _ in range(add):
++                    self.sem.release()
++                print(
++                    f"[harbor_agent] concurrency ramp: {current}/{total}",
++                    file=sys.stderr,
++                    flush=True,
++                )
++
++        self._ramp_task = asyncio.create_task(_ramp())
+ 
+     def setup_webserver(self) -> FastAPI:
+         app = FastAPI()
+@@ -306,6 +350,7 @@
+         raise NotImplementedError
+ 
+     async def run(self, body: HarborRunRequest) -> HarborVerifyResponse:
++        self._ensure_ramp_started()
+         async with self.sem:
+             global_config_dict = get_global_config_dict()
+ 
