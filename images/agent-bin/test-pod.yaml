@@ -1,0 +1,40 @@
+# Test pod for the agent-binary images as Kubernetes image volumes (see README.md).
+# Replace <registry>/<project>; set runtimeClassName to the class the OpenSandbox sandbox pods use
+# (or remove the line to test without gVisor first). The log ends with "ok: all three ..." on success.
+#   kubectl apply -f test-pod.yaml && kubectl logs -f agent-bin-image-volume-test
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agent-bin-image-volume-test
+spec:
+  restartPolicy: Never
+  runtimeClassName: gvisor
+  # imagePullSecrets: [{name: <secret>}]   # only if the project is private; it also covers image volumes
+  containers:
+    - name: check
+      image: docker.io/library/debian:bookworm-slim   # glibc, like the sandbox task images
+      command: ["sh", "-euc"]
+      args:
+        - |
+          export HOME=/tmp
+          check() {  # mount, version dir, command run inside the version dir
+            cd "/opt/agent-bin/$1/$2"
+            sha256sum -c --quiet SHA256SUMS
+            echo "$1 $2: checksums OK, version $(sh -c "$3" 2>&1 | head -n 1)"
+            if touch "/opt/agent-bin/$1/probe" 2>/dev/null; then echo "FAIL: $1 mount is writable"; exit 1; fi
+          }
+          check chisel   1.12.0  "./chisel --version"
+          check opencode 1.17.11 "./opencode --version"
+          check pi       1.5.2   "./pi/pi --version"
+          echo "ok: all three image volumes mounted read-only, binaries run"
+      volumeMounts:
+        - {name: chisel,   mountPath: /opt/agent-bin/chisel,   readOnly: true}
+        - {name: opencode, mountPath: /opt/agent-bin/opencode, readOnly: true}
+        - {name: pi,       mountPath: /opt/agent-bin/pi,       readOnly: true}
+  volumes:
+    - name: chisel
+      image: {reference: "<registry>/<project>/chisel:1.12.0", pullPolicy: IfNotPresent}
+    - name: opencode
+      image: {reference: "<registry>/<project>/opencode:1.17.11", pullPolicy: IfNotPresent}
+    - name: pi
+      image: {reference: "<registry>/<project>/pi:1.5.2", pullPolicy: IfNotPresent}
