@@ -24,17 +24,18 @@ The folders by when they run, as in `backends/nemo-rl/`:
 |---|---|---|
 | `launch.sh` | every launch, last | Maps recipe and task keys to the job's environment, freezes configs/manifests/validation sets, runs `setup.sh`, submits `job/train.sbatch` |
 | `env/` | read by every script | `stack.env` (pinned Megatron-LM-MoE `8536deaad` with per-SHA checkout path, `Apertus_2_instruct` `b801ff1`, PyTorch 25.12 EDF, FLA 0.5.2 + KDA gate kernel, `SFT_OUT`), `edf.toml` (`pytorch2512-uccl-fdfd78fc`) |
-| `setup/` | every launch, login node; `mix.sh` by hand | `setup.sh` (atomic blobless clones of trainer and tokenizer at pinned commits); `mix.sh` with `mix.py` (legacy local mix builder; for new mixes prefer `sft-data-apertus2#64` staged mixes with `data.depth: 2` and `data.manifest`) |
+| `setup/` | every launch, login node; `mix.sh` by hand | `setup.sh` (atomic blobless clones of trainer and tokenizer at pinned commits); `mix.sh` with `mix.py` (legacy local mix builder; for new mixes use `swiss-ai/sft-data-apertus2` `scripts/mix/` with configs and v0.4-mirrored templates in [`shared/sft/mixes/README.md`](../../shared/sft/mixes/README.md), `data.depth: 2`, and `data.manifest`) |
 | `lib/` | sourced / spawned by `train.sbatch` | `validation.lib.sh` (shared validation configuration and `DATA_ARGS` builder), `hang-catcher.sh` (opt-in UCCL/DeepEP hang sampler and backtrace collector) |
 | `config/` | by hand | `preflight.py` (iteration total of a data folder without a job, for `AUTO_REQUEUE=1 TOTAL_ITERS=<N>`) |
 | `job/` | inside the job | `train.sbatch` (layout/manifest/checkpoint checks, Megatron arguments, lineage, FLA + `strtok` shim, local JIT caches, hang catcher, resume, auto-requeue) |
 
-A run also reads two files outside this folder:
+A run also reads two files outside this folder (plus mix/validation rule configs and summaries tracked under `shared/sft/mixes/`):
 
 | File | What it holds |
 |---|---|
 | `recipes/sft/<model>.yaml` | base checkpoint, architecture flags (`model_args`), parallelism (including `parallel.pp_layout`), batch, sequence length, learning rates, KDA kernel switches (`kda_env`) |
 | `shared/sft/<task>.yaml` or `experts/<expert>/sft/<task>.yaml` | `recipe:`, data (`data.root`, `data.glob`, `data.depth`, `data.manifest`, `data.loss_mask`, `data.num_workers`), validation (`validation.mode`, `validation.root`, `validation.sets`, `validation.eval_interval`, `validation.eval_iters`, `validation.pct`), `wandb_project`, `wandb_base_url`, `hang_catcher`; any recipe key it repeats wins |
+| [`shared/sft/mixes/README.md`](../../shared/sft/mixes/README.md) | per-run mix/validation rule configs, v0.4 template rules (`template-v0.4-mix-rules.json`, `template-v0.4-val-rules.json`), and generated `MIX.md` / `SUMMARY.md` built with `swiss-ai/sft-data-apertus2` `scripts/mix/` (see the [Apertus Handbook](https://apertus-handbook.swissai.svc.cscs.ch/engineering/models/apertus-2/post-training/sft-runs/#after-the-lock-mixing-validation-and-training)) |
 
 Manifest (`data.manifest`) and validation set (`validation.sets`) paths resolve as absolute paths, else relative to the
 task file's directory, else relative to the repository root, and are frozen into `${SFT_OUT}/configs/<run>/datasets.txt`
