@@ -360,3 +360,65 @@ Clariden Slurm job `4171325`, W&B https://wandb.ai/apertus/grpo-dev/runs/fn2vgdi
   trained with DeepEP: run `convert_megatron_to_hf.py` against a temporary config view with
   `moe_enable_deepep: false` and `moe_flex_dispatcher_backend: null`, and make sure any symlink view
   of `iter_0000000/` includes hidden dotfiles (`.metadata`).
+
+### 4K–6K OpenSandbox concurrency scaling experiments (jobs 4264872–4266452, 2026-12-22)
+
+Scaling 12-node 16K-context OpenCode runs (`envs/harbor-verified-sft-opencode.yaml`,
+`num_prompts_per_step=192`, `num_generations_per_prompt=8`, `highprio`, 2 h limit) from 1K to 4K–6K
+concurrent OpenSandbox pods required two Gym patches and tuning the async-RL inflight/staleness
+limits:
+
+- **Gym patches**:
+  - `0068-fix-harbor_agent-use-async-Ray-actor-pool-for-rollou.patch`: replaces per-rollout Ray tasks
+    with a pooled set of `min(64, max(8, concurrency // 16))` (`64`) async `HarborRunnerActor`
+    processes across the 12 nodes, eliminating `worker_pool.cc:600` Ray worker startup timeouts.
+  - `0069-fix-opensandbox-throttle-creates-and-recover-orphan-.patch`: recovers or deletes pods
+    created before a post-create `Get endpoint ... HTTP 503` error (reconnect via
+    `_connect_after_create()`, else `DELETE /v1/sandboxes/{id}` before retrying) and adds
+    process-wide `max_concurrent_creates` + `initial_jitter_s`. All 10 `envs/harbor-verified-sft*.yaml`
+    configs now set `max_concurrent_creates: 6` (`6 × 64 = 384` cluster-wide concurrent creates) and
+    `initial_jitter_s: 5.0`.
+- **Launch pattern** (example for the 6K run `4266452`):
+  ```bash
+  RUN=opencode-16k-12n-c6000-inflight1125 \
+  JOB_TIME=02:00:00 PARTITION=highprio SBATCH_EXTRA="--qos=highprio" \
+  bash run.sh envs/harbor-verified-sft-opencode.yaml \
+    harbor_data_dir=/capstor/store/cscs/swissai/infra01/kpitas/projects/task_datasets/harbor_verified \
+    env.nemo_gym.harbor_agent.responses_api_agents.harbor_agent.concurrency=6000 \
+    async_rl.max_inflight_prompts=1125 \
+    async_rl.max_buffered_rollouts=2250 \
+    ++env.train_off_head=true \
+    env.nemo_gym.observability_enabled=false \
+    ++policy.generation.vllm_kwargs.max_num_seqs=256 \
+    ++env.nemo_gym.sandbox.opensandbox.create.health_check_poll_s=5.0 \
+    ++env.nemo_gym.sandbox.opensandbox.create.health_check_poll_jitter=0.25
+  ```
+- **Results across runs**:
+  - **`4264872`** (`concurrency=4000`, `max_inflight_prompts=500`, before patch `0069`): confirmed
+    `0` Ray worker timeouts with `64` actors, but the unthrottled 4K burst caused `36,765` HTTP
+    503/500 errors (`20,189` create retries) and leaked `~3,650` orphan pods (`6,304` Running on OSB
+    vs `~2,650` real active rollouts).
+  - **`4265362`** (`concurrency=4000`, `max_inflight_prompts=500`, with patch `0069`): eliminated
+    the pod leak and cut HTTP 503s by 99.5% (`170` total, `0` create retries, `0.7%` `infra`
+    failures). Showed that steady-state active pods under `max_inflight_prompts=500` settle at
+    **`~2,650`** (`~5.3 / 8` active siblings per inflight prompt) because faster generations finish
+    and tear down their pods while slower siblings hold the prompt slot until all 8/8 finish.
+  - **`4265802`** (`concurrency=4000`, `max_inflight_prompts=750`, `max_buffered_rollouts=1500`):
+    locked steady-state active pods right at **`~4,000`** (`3,916–4,050` Running, zero pod leak) and
+    completed **7 gradient steps** in 1 h 04 min (Step 2: `333 s`, Step 7: `112 s`, `13,213`
+    finished rollouts). *(Note: a late-run `model_tunnel` `GET /health ... signal: killed` `infra`
+    spike appeared around Steps 3–7 and is still open to investigate.)*
+  - **`4266452`** (`concurrency=6000`, `max_inflight_prompts=1125`, `max_buffered_rollouts=2250`):
+    achieved **`4,298` Running + `62` Pending** (`4,360` active pods) rather than `6,000` because
+    `rollout/inflight` was capped at **`960`** (`5 × 192`) by
+    `async_rl.sampler.max_staleness_versions=4` (`(max_staleness_versions + 1) × num_prompts_per_step = 960`
+    across `inflight + buffered`), draining to `744` while Step 1 executed.
+- **Proposed change to hold stable 6K concurrency** (keep `harbor_agent.concurrency=6000`,
+  `async_rl.max_inflight_prompts=1125`, `async_rl.max_buffered_rollouts=2250`):
+  1. **Minimal 1-flag change**: set **`async_rl.sampler.max_staleness_versions=7`** → raises the
+     window to `(7 + 1) × 192 = 1,536` prompts so `rollout/inflight` stays pegged at `1,125`
+     (`~6,000` active pods) even with 1–2 steps buffered *(tradeoff: allows rollouts up to 7 weight
+     versions stale instead of 4)*.
+  2. **Preserve `max_staleness_versions=4`**: raise **`grpo.num_prompts_per_step`** from `192` →
+     **`256`** (or `320`) → `(4 + 1) × 256 = 1,280` (or `1,600`) prompts inside the 4-version
+     staleness window without increasing off-policy staleness.
