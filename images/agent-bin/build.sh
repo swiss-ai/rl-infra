@@ -20,22 +20,32 @@ PI_VERSION="${PI_VERSION:-1.5.2}"
 HERMES_VERSION="${HERMES_VERSION:-0.23.6}"
 COPILOT_VERSION="${COPILOT_VERSION:-1.0.121}"
 OPENHANDS_VERSION="${OPENHANDS_VERSION:-1.66.0}"
+ANTIGRAVITY_VERSION="${ANTIGRAVITY_VERSION:-1.5.30}"
+CLAUDE_CODE_VERSION="${CLAUDE_CODE_VERSION:-2.1.326}"
 
 # name:version -> sha256 of the release asset; add a line per new version.
 # hermes, openhands: no pin -- the bundle's sha256 varies across build hosts (fetch-hermes.sh /
 # fetch-openhands.sh print it, not gate it)
-# claude-code, antigravity: no pin -- the placeholder images carry only a README (the binaries are unresolved)
 declare -A SHA256=(
     [chisel:1.12.0]=f3f180f1d93aa72cce4e6386f98cc06569a0146fbd65eb4423cf83e6434bcfe6     # chisel_1.12.0_linux_amd64.gz
     [opencode:1.17.11]=36064327d5a3fba662264f5726f517eafa26d1aefb0d59bc95e66bddccf3497b  # opencode-linux-x64-baseline.tar.gz
     [pi:1.5.2]=811c6f2c9e7aaee252b5404252e556fb713aa209c1f7f924226aa77d4ef70cb5          # pi-linux-x64.tar.gz
     [copilot:1.0.121]=27a269d41bd5436a1cca1f8763cedc957c52e5cf185999374a9f679114a0f267  # copilot-linux-x64.tar.gz (v1.0.121)
     [codex:0.174.0]=f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1     # codex-x86_64-unknown-linux-musl.tar.gz (rust-v0.174.0)
+    [antigravity:1.5.30]=eca91a9cd264a0749316ae3319b5e3d7f080b34d37a1121346f7e9dcabc67578  # cli_linux_x64_musl.tar.gz
+    [claude-code:2.1.326]=b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37  # linux-x64/claude (manifest.json checksum)
+)
+
+# name:version -> URL, for an asset that is not a GitHub release asset (antigravity: from the release manifest)
+declare -A ASSET_URLS=(
+    [antigravity:1.5.30]=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64-musl/cli_linux_x64_musl.tar.gz
 )
 
 # per binary: version, repo, release asset, how to unpack it, licence path, the command the test runs
 # (relative to /<mount>/<version>; HOME=/tmp because the mount is read-only)
 spec() {
+    # the optional settings below, unset so they do not leak into the next binary
+    unset RELEASE_TAG LOCAL_ASSET MOUNT ASSET_URL NOTICE
     case "$1" in
         chisel)   VERSION="${CHISEL_VERSION}"; REPO=jpillora/chisel
                   ASSET="chisel_${VERSION}_linux_amd64.gz"; UNPACK=gunzip; BIN=chisel
@@ -73,11 +83,13 @@ spec() {
                  RELEASE_TAG="rust-v${CODEX_VERSION:-0.174.0}"
                  LICENSE_FILE=LICENSE; LICENSE_GREP='Apache License'; LICENSES='Apache-2.0'
                  CHECK="HOME=/tmp ./codex --version" ;;
-        # a placeholder: the binary is unresolved (github.com/anthropics/claude-code); the image carries only a README
-        claude-code) VERSION=placeholder; REPO=anthropics/claude-code
-                 ASSET=; UNPACK=none; BIN=
-                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (Anthropic); placeholder'
-                 CHECK= ;;
+        # PROPRIETARY (Anthropic Commercial Terms of Service): the native linux-x64 (glibc) binary, unmodified
+        claude-code) VERSION="${CLAUDE_CODE_VERSION}"; REPO=anthropics/claude-code
+                 ASSET=claude; UNPACK=raw; BIN=claude
+                 ASSET_URL="https://downloads.claude.ai/claude-code-releases/${VERSION}/linux-x64/claude"
+                 LICENSE_FILE=LICENSE.md; LICENSE_GREP='Anthropic PBC'
+                 LICENSES='Proprietary (Anthropic Commercial Terms of Service)'
+                 CHECK="HOME=/tmp DISABLE_AUTOUPDATER=1 ./claude --version" ;;
         # MIT (OpenHands/software-agent-sdk): no self-contained upstream release either -- the image
         # carries our reproducible bundle (fetch-openhands.sh: python-build-standalone 3.12 +
         # openhands-sdk + the coding tools, cross-installed for x86_64); the bundle's sha256 varies
@@ -99,18 +111,25 @@ spec() {
                          bash "${HERE}/fetch-openhands.sh"
                  fi
                  LOCAL_ASSET="${OPENHANDS_BUNDLE:-${ohdir}/${VERSION}/${ASSET}}" ;;
-        # a placeholder: the binary (agy) is unresolved (google-antigravity/antigravity-cli, proprietary);
-        # only a README
-        antigravity) VERSION=placeholder; REPO=google-antigravity/antigravity-cli
-                 ASSET=; UNPACK=none; BIN=
-                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (Google); placeholder'
-                 CHECK= ;;
+        # PROPRIETARY (Google Antigravity Additional Terms of Service; no licence upstream, so a NOTICE): the static
+        # musl x86_64 asset that antigravity.google/cli/install.sh installs, unmodified, as agy
+        antigravity) VERSION="${ANTIGRAVITY_VERSION}"; REPO=google-antigravity/antigravity-cli
+                 ASSET=cli_linux_x64_musl.tar.gz; UNPACK=find; BIN=agy
+                 ASSET_URL="${ASSET_URLS[antigravity:${VERSION}]:-}"
+                 # ANTIGRAVITY_ASSET: a local copy, still gated by the pin (the 1.5.30 URL is 404 since 2026-12-22)
+                 [[ -z "${ANTIGRAVITY_ASSET:-}" ]] || LOCAL_ASSET="${ANTIGRAVITY_ASSET}"
+                 [[ -n "${ASSET_URL}" ]] || { echo "ERROR: no asset URL for antigravity ${VERSION}; add it to ASSET_URLS in $0" >&2; exit 1; }
+                 LICENSE_FILE=; LICENSE_GREP=; LICENSES='Proprietary (Google Antigravity Additional Terms of Service)'
+                 NOTICE="Antigravity CLI ${VERSION} (agy), Copyright Google LLC. Proprietary; use is subject to the Google
+Antigravity Additional Terms of Service (https://antigravity.google/terms). Unmodified release asset
+${ASSET_URL}
+(https://github.com/google-antigravity/antigravity-cli; installer https://antigravity.google/cli/install.sh)."
+                 CHECK="HOME=/tmp AGY_CLI_DISABLE_AUTO_UPDATE=true ./agy --version" ;;
         *) echo "ERROR: unknown binary '$1' (chisel, opencode, pi, hermes, copilot, codex, claude-code, openhands, antigravity)" >&2; exit 1 ;;
     esac
     SUM="${SHA256[$1:${VERSION}]:-}"
-    # the placeholders (claude-code, antigravity) carry no binary and no pin; the hermes and openhands
-    # bundle digests vary across build hosts
-    if [[ "${UNPACK}" != none && -z "${LOCAL_ASSET:-}" ]]; then
+    # the hermes and openhands bundle digests vary across build hosts: no pin
+    if [[ -z "${LOCAL_ASSET:-}" ]]; then
         [[ -n "${SUM}" ]] || { echo "ERROR: no pinned sha256 for $1 ${VERSION}; add it to SHA256 in $0" >&2; exit 1; }
     fi
 }
@@ -138,43 +157,15 @@ build_one() {
 
     local archive="${WORK}/${name}-${VERSION}.oci.tar"
 
-    # claude-code, antigravity: the placeholders carry only a README (the binaries are unresolved); no asset, no licence, no pin
-    if [[ "${UNPACK}" == none ]]; then
-        rm -rf "${ctx}"; mkdir -p "${ctx}/root"
-        printf 'please fix me\n' > "${ctx}/root/README.md"
-        (cd "${ctx}/root" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
-        chmod -R a-w "${ctx}/root"
-        cp "${HERE}/Containerfile" "${ctx}/Containerfile"
-        podman build --squash --platform linux/amd64 -t "${image}" \
-            --build-arg "NAME=${name}" --build-arg "VERSION=${VERSION}" --build-arg "LICENSES=${LICENSES}" \
-            --build-arg "SOURCE=https://github.com/${REPO}" "${ctx}"
-        chmod -R u+w "${ctx}/root"
-        if [[ "${SKIP_TEST:-0}" != 1 ]]; then
-            local m="/opt/agent-bin/${name}"
-            podman run --rm --platform linux/amd64 --mount "type=image,source=${image},destination=${m}" "${TEST_IMAGE}" \
-                sh -euc "cd ${m}
-                         echo \"readme: \$(cat README.md)\"
-                         sha256sum -c --quiet SHA256SUMS && echo 'checksums: OK'
-                         if touch ./probe 2>/dev/null; then echo 'FAIL: mount is writable'; exit 1; fi
-                         echo 'ok: mounted read-only'"
-        fi
-        rm -f "${archive}"
-        podman save --format oci-archive -o "${archive}" "${image}"
-        echo "== ${image} -> ${archive} ($(du -h "${archive}" | cut -f1))"
-        if [[ -n "${PUSH_TO:-}" ]]; then
-            skopeo copy "oci-archive:${archive}" "docker://${PUSH_TO}/${name}:${VERSION}"
-            echo "== pushed ${PUSH_TO}/${name}:${VERSION}"
-        fi
-        return 0
-    fi
-
     # hermes: the local bundle (fetch-hermes.sh's output); its digest varies, so no gate
-    local url="https://github.com/${REPO}/releases/download/${RELEASE_TAG:-v${VERSION}}/${ASSET}"
+    local url="${ASSET_URL:-https://github.com/${REPO}/releases/download/${RELEASE_TAG:-v${VERSION}}/${ASSET}}"
     [[ -z "${LOCAL_ASSET:-}" ]] || url="file://${LOCAL_ASSET}"
     fetch "${url}" "${SUM}" "${asset}"
     rm -rf "${ctx}"; dir="${ctx}/root/${VERSION}"; mkdir -p "${dir}"
     case "${UNPACK}" in
         gunzip) gunzip -c "${asset}" > "${dir}/${BIN}" ;;
+        # claude-code: the asset is the binary itself
+        raw)    cp "${asset}" "${dir}/${BIN}" ;;
         tar)    tar -xzf "${asset}" -C "${dir}" --no-same-owner ;;
         # hermes: the bundle wraps its tree in a hermes/ directory -> strip the leading component
         tarstrip) tar -xzf "${asset}" -C "${dir}" --no-same-owner --strip-components=1 ;;
@@ -191,6 +182,8 @@ build_one() {
         curl -fsSL --retry 3 -o "${dir}/LICENSE" "https://raw.githubusercontent.com/${REPO}/${RELEASE_TAG:-v${VERSION}}/${LICENSE_FILE}"
         grep -q "${LICENSE_GREP}" "${dir}/LICENSE" || { echo "ERROR: ${name} LICENSE is not the expected '${LICENSE_GREP}' text" >&2; exit 1; }
     fi
+    # no licence file upstream (antigravity): the terms the binary is under, and where it came from
+    [[ -z "${NOTICE:-}" ]] || printf '%s\n' "${NOTICE}" > "${dir}/NOTICE"
     (cd "${dir}" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)
     chmod -R a-w "${ctx}/root"
     cp "${HERE}/Containerfile" "${ctx}/Containerfile"
