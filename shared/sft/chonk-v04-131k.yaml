@@ -1,0 +1,43 @@
+# Chonk SFT v0.4 on Clariden (recipes/sft/chonk.yaml): one epoch over v0.4-chonk-131k-v1 (20 datasets, 116.3B tokens,
+# 890,287 packs at max_docs_per_bin=1024), 18,548 steps of 48 x 131,072 tokens on 96 nodes (TP1 PP4 EP16 CP16 DP6,
+# 8 microbatches per rank), with full separate validation over 11 merged domain sets at every 5% checkpoint (928 steps).
+# Parity with SwissAI-pretrain apertus-2/sft/runs/chonk-sft-v0.4-clariden/submit.sh (branch ap2-sft, e520778).
+#   DRY_RUN=1 bash run.sh shared/sft/chonk-v04-131k.yaml                                      inspect Megatron argv
+#   DEBUG=1 DEBUG_PARTITION=highprio DEBUG_MAX_NODES=96 DEBUG_JOB_TIME=01:30:00 \
+#       EVAL_INTERVAL=10 EXIT_ITERS=20 SBATCH_EXTRA=--qos=highprio2 \
+#       bash run.sh shared/sft/chonk-v04-131k.yaml                                            20-step smoke test
+#   AUTO_REQUEUE=1 TOTAL_ITERS=18548 MAX_REQUEUES=8 PARTITION=highprio \
+#       SBATCH_EXTRA=--qos=highprio2 bash run.sh shared/sft/chonk-v04-131k.yaml               full run (48 h)
+recipe: recipes/sft/chonk.yaml
+wandb_project: ap2-sft-ablations
+wandb_base_url: https://api.forge.coreweave.com
+nodes: 96
+job_time: "48:00:00"
+seq_len: 131072
+mbs: 1
+gbs: 48
+parallel:
+  cp: 16
+  cp_impl: kcp
+  pp_layout: "Ettt|ttttt|tttttt|tttttt|ttttt|ttttt|tttttt|ttttttL"
+epochs: 1
+max_docs_per_bin: 1024
+save_interval: 928
+lr:
+  lr: 1.848e-4
+  matrix: 9.24e-4
+  gains: 1.848e-4
+  min: 1.848e-5
+data:
+  root: /iopsstor/scratch/cscs/rkreft/sft-data/v0.4-chonk-131k-v1
+  glob: tokens
+  depth: 2
+  manifest: chonk-v04-datasets.txt
+  loss_mask: auto
+  num_workers: 2
+validation:
+  mode: separate
+  root: /iopsstor/scratch/cscs/rkreft/sft-data/v0.4-val-merged
+  sets: chonk-v04-validation.txt
+  eval_interval: 928
+hang_catcher: 1

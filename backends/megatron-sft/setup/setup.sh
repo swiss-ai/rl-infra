@@ -7,11 +7,29 @@ BACKEND_DIR="$(cd "${HERE}/.." && pwd)"
 ROOT="$(cd "${BACKEND_DIR}/../.." && pwd)"
 source "${ROOT}/sites/load.sh" && rl_infra_load
 
+_CLONE_TMP=""
+trap '[[ -z "${_CLONE_TMP:-}" ]] || rm -rf "${_CLONE_TMP}"' EXIT
+
 clone_at() {  # <url> <dir> <commit>
-    local url="$1" dir="$2" commit="$3"
-    [[ -d "${dir}/.git" ]] || git clone -q --filter=blob:none --no-checkout "${url}" "${dir}"
-    if [[ "$(git -C "${dir}" rev-parse HEAD 2>/dev/null)" != "${commit}" ]]; then
-        git -C "${dir}" cat-file -e "${commit}^{commit}" 2>/dev/null || git -C "${dir}" fetch -q origin "${commit}"
+    local url="$1" dir="$2" commit="$3" target=""
+    if [[ ! -d "${dir}/.git" ]]; then
+        mkdir -p "$(dirname "${dir}")"
+        _CLONE_TMP="$(mktemp -d "${dir}.clone.XXXXXX")"
+        git clone -q --filter=blob:none --no-checkout "${url}" "${_CLONE_TMP}"
+        git -C "${_CLONE_TMP}" cat-file -e "${commit}^{commit}" 2>/dev/null \
+            || git -C "${_CLONE_TMP}" fetch -q origin "${commit}"
+        git -C "${_CLONE_TMP}" -c advice.detachedHead=false checkout -q "${commit}"
+        if mv -T "${_CLONE_TMP}" "${dir}" 2>/dev/null || { [[ ! -e "${dir}" ]] && mv "${_CLONE_TMP}" "${dir}" 2>/dev/null; }; then
+            _CLONE_TMP=""
+        else
+            rm -rf "${_CLONE_TMP}"
+            _CLONE_TMP=""
+            [[ -d "${dir}/.git" ]] || { echo "ERROR: could not move clone into ${dir}" >&2; return 1; }
+        fi
+    fi
+    target="$(git -C "${dir}" rev-parse "${commit}^{commit}" 2>/dev/null || true)"
+    if [[ -z "${target}" || "$(git -C "${dir}" rev-parse HEAD 2>/dev/null)" != "${target}" ]]; then
+        [[ -n "${target}" ]] || git -C "${dir}" fetch -q origin "${commit}"
         git -C "${dir}" -c advice.detachedHead=false checkout -q "${commit}"
     fi
     echo "${dir} @ $(git -C "${dir}" rev-parse --short HEAD)"
