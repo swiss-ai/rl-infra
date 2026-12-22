@@ -192,6 +192,11 @@ env:
           # Reach sandboxes through the ingress gateway, not through the OpenSandbox server, which
           # answered "no available server" at about 190 sandboxes. opensandbox.yaml sets true.
           use_server_proxy: false
+        create:
+          # Total deadline across retries for creating a sandbox (Gym patch 0040).
+          deadline_s: 1200
+          max_concurrent_creates: 6
+          initial_jitter_s: 5.0
         # Labels on every pod. The driver sees neither $USER nor Slurm's variables in the container, so
         # the run name tells a run's pods apart.
         attribution:
