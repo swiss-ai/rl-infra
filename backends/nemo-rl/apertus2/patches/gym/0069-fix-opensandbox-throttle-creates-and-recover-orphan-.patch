@@ -1,0 +1,351 @@
+From 716d3cf0b74e547e7c348d7ae7bad492f9a878bb Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <cwstas2007@hotmail.com>
+Date: Tue, 22 Dec 2026 13:55:54 +0100
+Subject: [PATCH] fix(opensandbox): throttle creates and recover orphan
+ sandboxes
+
+---
+ .../opensandbox/configs/opensandbox.yaml      |   3 +
+ .../sandbox/providers/opensandbox/provider.py | 125 +++++++++++++++++-
+ tests/unit_tests/test_opensandbox_provider.py | 122 +++++++++++++++++
+ 3 files changed, 248 insertions(+), 2 deletions(-)
+
+diff --git a/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml b/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+index 57f34191..11d0857c 100644
+--- a/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
++++ b/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+@@ -62,6 +62,9 @@ sandbox:
+       deadline_s: null
+       retry_delay_s: 5.0
+       retry_max_delay_s: 90.0
++      # Optional per-process cap on concurrent creates (null = uncapped) and startup jitter.
++      max_concurrent_creates: null
++      initial_jitter_s: 0.0
+     probe:
+       timeout_s: 60
+       deadline_s: 180
+diff --git a/nemo_gym/sandbox/providers/opensandbox/provider.py b/nemo_gym/sandbox/providers/opensandbox/provider.py
+index fe6bc64b..50e7d5ed 100644
+--- a/nemo_gym/sandbox/providers/opensandbox/provider.py
++++ b/nemo_gym/sandbox/providers/opensandbox/provider.py
+@@ -27,6 +27,7 @@ from datetime import timedelta
+ from pathlib import Path, PurePosixPath
+ from typing import Any, Awaitable, Callable
+ from urllib.parse import urlsplit
++from weakref import WeakKeyDictionary
+ 
+ from nemo_gym.sandbox.attribution import RUN_KEY, log_attribution_once, resolve_attribution, resolve_run_id
+ from nemo_gym.sandbox.providers.base import (
+@@ -49,6 +50,41 @@ LOGGER = logging.getLogger(__name__)
+ logging.getLogger("opensandbox").setLevel(logging.WARNING)
+ logging.getLogger("httpx").setLevel(logging.WARNING)
+ 
++_SANDBOX_ID_IN_ERROR_RE = re.compile(
++    r"\bsandbox\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
++    re.IGNORECASE,
++)
++_PROCESS_CREATE_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Semaphore]] = (
++    WeakKeyDictionary()
++)
++
++
++def _extract_sandbox_id_from_error(exception: BaseException) -> str | None:
++    """Extract an already-created sandbox UUID from an SDK exception chain, if present."""
++    seen: set[int] = set()
++    cur: BaseException | None = exception
++    while cur is not None and id(cur) not in seen:
++        seen.add(id(cur))
++        match = _SANDBOX_ID_IN_ERROR_RE.search(str(cur))
++        if match is not None:
++            return match.group(1)
++        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
++    return None
++
++
++def _get_process_create_semaphore(limit: int) -> asyncio.Semaphore:
++    """Return a process-wide create semaphore bound to the current running event loop."""
++    loop = asyncio.get_running_loop()
++    per_loop = _PROCESS_CREATE_SEMAPHORES.get(loop)
++    if per_loop is None:
++        per_loop = {}
++        _PROCESS_CREATE_SEMAPHORES[loop] = per_loop
++    sem = per_loop.get(limit)
++    if sem is None:
++        sem = asyncio.Semaphore(limit)
++        per_loop[limit] = sem
++    return sem
++
+ 
+ class _MissingSandboxTerminateFilter(logging.Filter):
+     """Hide the SDK warning emitted when terminate reaches its desired state."""
+@@ -631,6 +667,10 @@ class OpenSandboxCreateConfig:
+     health_check_poll_jitter: float = 0.25
+     connect_attempt_timeout_s: float = 30.0
+     connect_poll_s: float = 2.0
++    # Process-wide cap on concurrent in-flight create calls (shared across provider instances on the same loop).
++    max_concurrent_creates: int | None = None
++    # Random startup stagger in [0, initial_jitter_s] seconds before entering the create path.
++    initial_jitter_s: float = 0.0
+ 
+     def __post_init__(self) -> None:
+         if self.image_pull_policy is not None:
+@@ -649,6 +689,12 @@ class OpenSandboxCreateConfig:
+             raise ValueError("create.connect_attempt_timeout_s must be > 0")
+         if self.health_check_poll_s <= 0:
+             raise ValueError("create.health_check_poll_s must be > 0")
++        if self.max_concurrent_creates is not None and (
++            isinstance(self.max_concurrent_creates, bool) or self.max_concurrent_creates < 1
++        ):
++            raise ValueError("create.max_concurrent_creates must be an integer >= 1")
++        if self.initial_jitter_s < 0:
++            raise ValueError("create.initial_jitter_s must be >= 0")
+         if not 0.0 <= self.health_check_poll_jitter < 1.0:
+             raise ValueError("create.health_check_poll_jitter must be in [0, 1)")
+         if self.connect_poll_s <= 0:
+@@ -1386,6 +1432,41 @@ class OpenSandboxProvider:
+                 e,
+             )
+ 
++    async def _kill_sandbox_by_id(self, sandbox_id: str) -> None:
++        """Best-effort HTTP DELETE for an orphaned sandbox ID when no SDK handle exists."""
++        domain = self._connection.domain
++        if not domain:
++            return
++        base = domain.rstrip("/")
++        if "://" not in base:
++            scheme = self._connection.protocol or "http"
++            base = f"{scheme}://{base}"
++        url = f"{base}/v1/sandboxes/{sandbox_id}"
++        headers: dict[str, str] = {}
++        if self._connection.api_key is not None:
++            headers["OPEN-SANDBOX-API-KEY"] = self._connection.api_key
++        timeout_s = float(self._operations.close_timeout_s)
++        try:
++            import httpx
++
++            async with httpx.AsyncClient(
++                verify=self._connection.tls_verify,
++                timeout=timeout_s,
++            ) as client:
++                resp = await client.delete(url, headers=headers)
++                if resp.status_code not in (200, 202, 204, 404):
++                    LOGGER.warning(
++                        "Failed to delete orphaned OpenSandbox sandbox %s; status=%s",
++                        sandbox_id,
++                        resp.status_code,
++                    )
++        except Exception as e:
++            LOGGER.warning(
++                "Failed to delete orphaned OpenSandbox sandbox %s: %r",
++                sandbox_id,
++                e,
++            )
++
+     def _health_check_polling_interval(self) -> timedelta:
+         base_s = self._create.health_check_poll_s
+         jitter = self._create.health_check_poll_jitter
+@@ -1519,6 +1600,7 @@ class OpenSandboxProvider:
+ 
+         sandbox_id: str | None = None
+         sandbox: Any | None = None
++        reconnected_orphan = False
+         try:
+             if timeout_s is None:
+                 sandbox = await Sandbox.create(**kwargs)
+@@ -1537,6 +1619,38 @@ class OpenSandboxProvider:
+                 f"ready_timeout_s={spec.ready_timeout_s!r}"
+             )
+             raise error from e
++        except asyncio.CancelledError:
++            raise
++        except Exception as create_exc:
++            orphan_id = _extract_sandbox_id_from_error(create_exc)
++            if orphan_id is None or not _is_retryable_create_error(create_exc):
++                raise
++            LOGGER.warning(
++                "OpenSandbox SDK create failed after creating sandbox %s (%r); "
++                "attempting reconnect to avoid leaking pod",
++                orphan_id,
++                create_exc,
++            )
++            try:
++                orphan_handle = SandboxHandle(
++                    sandbox_id=orphan_id,
++                    provider_name=self.name,
++                    raw=None,
++                )
++                reconnected = await self._connect_after_create(orphan_handle, spec)
++                sandbox_id = reconnected.sandbox_id
++                sandbox = reconnected.raw
++                reconnected_orphan = True
++            except asyncio.CancelledError:
++                raise
++            except Exception as reconnect_exc:
++                LOGGER.warning(
++                    "Reconnect to orphaned OpenSandbox sandbox %s failed (%r); deleting before retry",
++                    orphan_id,
++                    reconnect_exc,
++                )
++                await self._kill_sandbox_by_id(orphan_id)
++                raise create_exc from reconnect_exc
+         if sandbox_id is None:
+             raise RuntimeError("OpenSandbox SDK create returned no sandbox handle")
+         created_handle = SandboxHandle(
+@@ -1546,7 +1660,7 @@ class OpenSandboxProvider:
+         )
+         handle = created_handle
+         try:
+-            if self._create.skip_health_check:
++            if self._create.skip_health_check and not reconnected_orphan:
+                 handle = await self._connect_after_create(created_handle, spec)
+             await self._verify_created_handle(handle)
+         except Exception:
+@@ -1599,7 +1713,14 @@ class OpenSandboxProvider:
+         spec's metadata (explicit spec keys win) so every sandbox is attributable via its labels.
+         """
+         spec = replace(spec, metadata={**self._attribution_metadata(), **spec.metadata})
+-        return await self._create_with_retries(_normalize_spec(spec))
++        normalized = _normalize_spec(spec)
++        if self._create.initial_jitter_s > 0:
++            await asyncio.sleep(random.uniform(0.0, self._create.initial_jitter_s))
++        if self._create.max_concurrent_creates is not None:
++            sem = _get_process_create_semaphore(self._create.max_concurrent_creates)
++            async with sem:
++                return await self._create_with_retries(normalized)
++        return await self._create_with_retries(normalized)
+ 
+     async def status(self, handle: SandboxHandle) -> SandboxStatus:
+         """Return the current OpenSandbox lifecycle status."""
+diff --git a/tests/unit_tests/test_opensandbox_provider.py b/tests/unit_tests/test_opensandbox_provider.py
+index 17659fc5..0e0d770b 100644
+--- a/tests/unit_tests/test_opensandbox_provider.py
++++ b/tests/unit_tests/test_opensandbox_provider.py
+@@ -2365,3 +2365,125 @@ def test_provider_options_image_auth_registry(tmp_path: Path) -> None:
+     for bad in ("", "rl-registry.example/project", 5):
+         with pytest.raises(TypeError, match="registry host"):
+             options_cls.from_mapping({"image_auth_file": str(cred), "image_auth_registry": bad})
++
++
++class TestOrphanRecoveryAndCreateThrottling:
++    """Tests for orphan sandbox recovery on post-create 503 and process-wide create throttling."""
++
++    async def test_reconnects_orphaned_sandbox_on_get_endpoint_503(self, monkeypatch):
++        from types import SimpleNamespace
++        from nemo_gym.sandbox.providers.opensandbox import provider as prov_mod
++
++        orphan_uuid = "39e28336-6ad7-49cd-9f75-accd4826670d"
++        create_calls = 0
++        connect_calls: list[str] = []
++
++        class FakeApiError(Exception):
++            status_code = 503
++
++        class FakeSandbox:
++            def __init__(self, sid: str):
++                self.id = sid
++
++            @classmethod
++            async def create(cls, **kwargs):
++                nonlocal create_calls
++                create_calls += 1
++                raise FakeApiError(
++                    f"Get endpoint for sandbox {orphan_uuid} port 44772 failed: HTTP 503: no available server"
++                )
++
++            @classmethod
++            async def connect(cls, sandbox_id: str, **kwargs):
++                connect_calls.append(sandbox_id)
++                return cls(sandbox_id)
++
++        monkeypatch.setattr(
++            prov_mod,
++            "_require_opensandbox_sdk",
++            lambda: (FakeSandbox, lambda **kw: SimpleNamespace(**kw), None, None, None),
++        )
++        monkeypatch.setattr(prov_mod, "_is_retryable_create_error", lambda exc: True)
++
++        provider = prov_mod.OpenSandboxProvider(
++            connection={"domain": "https://opensandbox.example.com"},
++            create={"retries": 3, "retry_delay_s": 0.0, "connect_poll_s": 0.01},
++            probe={"command": None},
++        )
++        handle = await provider.create(SandboxSpec(image="alpine:latest"))
++
++        assert handle.sandbox_id == orphan_uuid
++        assert create_calls == 1
++        assert connect_calls == [orphan_uuid]
++
++    async def test_deletes_orphaned_sandbox_when_reconnect_fails(self, monkeypatch):
++        from types import SimpleNamespace
++        from nemo_gym.sandbox.providers.opensandbox import provider as prov_mod
++
++        orphan_uuid = "c4b90f1c-1373-45e2-bed6-d2ba21279bd8"
++        killed_ids: list[str] = []
++
++        class FakeApiError(Exception):
++            status_code = 503
++
++        class FakeSandbox:
++            @classmethod
++            async def create(cls, **kwargs):
++                raise FakeApiError(
++                    f"Get endpoint for sandbox {orphan_uuid} port 44772 failed: HTTP 503: no available server"
++                )
++
++            @classmethod
++            async def connect(cls, sandbox_id: str, **kwargs):
++                raise RuntimeError("pod permanently gone")
++
++        monkeypatch.setattr(
++            prov_mod,
++            "_require_opensandbox_sdk",
++            lambda: (FakeSandbox, lambda **kw: SimpleNamespace(**kw), None, None, None),
++        )
++        monkeypatch.setattr(prov_mod, "_is_retryable_create_error", lambda exc: isinstance(exc, FakeApiError))
++
++        provider = prov_mod.OpenSandboxProvider(
++            connection={"domain": "https://opensandbox.example.com"},
++            create={"retries": 0, "retry_delay_s": 0.0, "connect_poll_s": 0.01},
++            probe={"command": None},
++        )
++
++        async def fake_kill(sid: str) -> None:
++            killed_ids.append(sid)
++
++        monkeypatch.setattr(provider, "_kill_sandbox_by_id", fake_kill)
++
++        with pytest.raises(FakeApiError):
++            await provider.create(SandboxSpec(image="alpine:latest"))
++
++        assert killed_ids == [orphan_uuid]
++
++    async def test_process_wide_max_concurrent_creates_caps_across_instances(self, monkeypatch):
++        from nemo_gym.sandbox.providers.opensandbox import provider as prov_mod
++
++        active = 0
++        peak = 0
++
++        async def fake_create_with_retries(self, spec):
++            nonlocal active, peak
++            active += 1
++            peak = max(peak, active)
++            await asyncio.sleep(0.02)
++            active -= 1
++            return prov_mod.SandboxHandle(sandbox_id="sb-1", provider_name=self.name, raw=None)
++
++        monkeypatch.setattr(prov_mod.OpenSandboxProvider, "_create_with_retries", fake_create_with_retries)
++        prov_mod._PROCESS_CREATE_SEMAPHORES.clear()
++
++        providers = [
++            prov_mod.OpenSandboxProvider(
++                connection={"domain": "https://opensandbox.example.com"},
++                create={"max_concurrent_creates": 2},
++                probe={"command": None},
++            )
++            for _ in range(6)
++        ]
++        await asyncio.gather(*(p.create(SandboxSpec(image="alpine:latest")) for p in providers))
++        assert peak == 2
+-- 
+2.43.0
+

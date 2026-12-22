@@ -178,6 +178,8 @@ env:
         create:
           # Total deadline across retries for creating a sandbox (Gym patch 0040).
           deadline_s: 1200
+          max_concurrent_creates: 6
+          initial_jitter_s: 5.0
         attribution:
           user: ${oc.env:NEMO_GYM_USER,rl-infra}
           workload: harbor-verified-codex
