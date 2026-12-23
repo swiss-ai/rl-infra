@@ -634,7 +634,11 @@ check_gym_agents() {
             # without it consecutive empty replies leave several empty leaves: ambiguous_terminal
             grep -q "childless empty leaves" "${g}/nemo_gym/token_id_capture/staging/terminal.py" 2>/dev/null \
                 && ok "Gym patch 0056: consecutive empty replies select the latest terminal" \
-                || bad "Gym patch 0056 missing (empty-leaf selection in nemo_gym/token_id_capture/staging/terminal.py)" ;;
+                || bad "Gym patch 0056 missing (empty-leaf selection in nemo_gym/token_id_capture/staging/terminal.py)"
+            # without it a tool call written with 4.0, which Claude Code echoes as 4, matches no parent (job 1154429)
+            grep -qE "^FINGERPRINT_VERSION = ([8-9]|[1-9][0-9]+)$" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
+                && ok "Gym patch 0057: whole-number floats in tool calls compare as integers" \
+                || bad "Gym patch 0057 missing (FINGERPRINT_VERSION 8 in nemo_gym/token_id_capture/fingerprint.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"

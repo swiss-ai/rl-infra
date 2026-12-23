@@ -6,7 +6,7 @@
 #   AGENT                  terminus (default), mini (mini-swe-agent in the sandbox, implies TUNNEL=1; Gym
 #                          patch 0018, mini-sc.yaml), opencode (OpenCode in the sandbox, implies TUNNEL=1;
 #                          Gym patches 0024+0029, opencode-sc.yaml) or claude-code (Claude Code in the sandbox,
-#                          implies TUNNEL=1; Gym patches 0050-0056, claude-code-sc.yaml)
+#                          implies TUNNEL=1; Gym patches 0050-0057, claude-code-sc.yaml)
 #   MSWEA_VERSION          mini only: li-boxuan/mini-swe-agent git ref (default: the commit pinned in mini-sc.yaml)
 #   OPENCODE_VERSION       opencode only: default 1.17.11 (the version whose keys 0026 was checked against)
 #   OPENCODE_TIMEOUT_SEC   opencode only: OpenCode's own time limit, below the agent timeout (default 870)
@@ -97,6 +97,11 @@ case "${AGENT}" in
         # without 0056 consecutive empty replies leave several empty leaves: ambiguous_terminal
         grep -q "childless empty leaves" "${GYM_DIR}/nemo_gym/token_id_capture/staging/terminal.py" 2>/dev/null || {
             echo "ERROR: AGENT=claude-code needs Gym patch 0056 (consecutive empty replies) in ${GYM_DIR}; re-run setup-gym.sh as above" >&2
+            exit 1
+        }
+        # without 0057 a tool call written with 4.0, which Claude Code echoes as 4, matches no parent
+        grep -qE "^FINGERPRINT_VERSION = ([8-9]|[1-9][0-9]+)$" "${GYM_DIR}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null || {
+            echo "ERROR: AGENT=claude-code needs Gym patch 0057 (whole-number floats) in ${GYM_DIR}; re-run setup-gym.sh as above" >&2
             exit 1
         }
         # the agent calls the model from inside the sandbox: only through the tunnel

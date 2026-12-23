@@ -140,5 +140,5 @@ label) before starting the next run.
   (about 170 MB through the OpenSandbox gateway; Gym 0050 checks its sha256 in the pod). Run CV has trained
   at 64K: a 10-step run (job 1064832) and a 20-step A/B against OpenCode (jobs 5476097, 5476106). A mounted
   binary would avoid the upload (see `README.md` "Run CV" and `PORTING.md`).
-- Gym runs at a pinned commit plus 56 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
+- Gym runs at a pinned commit plus 57 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
   their way upstream into swiss-ai/nemo-gym.

@@ -1,0 +1,148 @@
+From 1151680c1514e968d76b344e12fa791614d53048 Mon Sep 17 00:00:00 2001
+From: Lukas Drescher <lukas.drescher@cscs.ch>
+Date: Wed, 23 Dec 2026 15:04:32 +0100
+Subject: [PATCH] fix(token-capture): whole-number floats in tool arguments
+ compare as integers
+
+JSON does not tell 4.0 from 4, and a JavaScript harness re-serializes the
+numbers of the tool calls it echoes. Claude Code 2.1.326 echoes a Read call
+the model wrote with "limit": 4.0, "offset": 28.0 as 4 and 28, also with
+CLAUDE_CODE_HUMBLE_HAMMOCK=1. The served call hashed 4.0 and the echo 4, so
+the next call matched no parent and the rest of the rollout was poisoned.
+
+normalize_to_schema now reads a whole-number float of a number or integer
+property as an integer, also when it was given as a string ("2.0").
+Fractions, other properties and nested values are unchanged.
+FINGERPRINT_VERSION 8.
+---
+ nemo_gym/token_id_capture/fingerprint.py      | 29 +++++++++------
+ .../test_token_capture_schema_echo.py         | 36 ++++++++++++++++++-
+ 2 files changed, 53 insertions(+), 12 deletions(-)
+
+diff --git a/nemo_gym/token_id_capture/fingerprint.py b/nemo_gym/token_id_capture/fingerprint.py
+index 1bdccc4d..dac34eab 100644
+--- a/nemo_gym/token_id_capture/fingerprint.py
++++ b/nemo_gym/token_id_capture/fingerprint.py
+@@ -45,7 +45,8 @@ import orjson
+ # Resolvers ignore entries stamped with a different version.
+ # 6: tool arguments normalized against the request's tool schemas; non-object JSON arguments hash the marker.
+ # 7: a standalone reasoning item opens a turn, so a reply of reasoning alone hashes the empty-turn marker.
+-FINGERPRINT_VERSION = 7
++# 8: a whole-number float of a number or integer property compares as an integer (4.0 as 4).
++FINGERPRINT_VERSION = 8
+ 
+ _FINGERPRINT_DOMAIN = b"nemo-gym-lineage"
+ _CONTEXT_DOMAIN = b"nemo-gym-lineage-context"
+@@ -162,7 +163,9 @@ def normalize_to_schema(arguments: dict, schema: dict) -> dict:
+ 
+     A key whose value equals the property's declared ``default`` is dropped, so a call that left it out and
+     an echo that filled it in compare equal. A string where the property is a number, integer or boolean is
+-    converted when it reads as one. Everything else, nested values included, stays as it is.
++    converted when it reads as one. A whole-number float of a number or integer property compares as an
++    integer: JSON does not tell 4.0 from 4, and a JavaScript harness echoes 4.0 as 4. Everything else, nested
++    values included, stays as it is.
+     """
+     properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+     normalized = {}
+@@ -182,17 +185,21 @@ _NUMBER_TEXT = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+ 
+ 
+ def _coerce_scalar(value: Any, declared: Any) -> Any:
+-    if not isinstance(value, str):
+-        return value
+     types = set(declared) if isinstance(declared, list) else {declared}
+-    text = value.strip()
+-    if "boolean" in types and text in ("true", "false"):
+-        return text == "true"
+-    if ("integer" in types or "number" in types) and _INTEGER_TEXT.fullmatch(text):
+-        return int(text)
+-    if "number" in types and _NUMBER_TEXT.fullmatch(text):
++    if isinstance(value, str):
++        text = value.strip()
++        if "boolean" in types and text in ("true", "false"):
++            return text == "true"
++        if ("integer" in types or "number" in types) and _INTEGER_TEXT.fullmatch(text):
++            return int(text)
++        if not ("number" in types and _NUMBER_TEXT.fullmatch(text)):
++            return value
+         number = float(text)
+-        return number if math.isfinite(number) else value  # "1e400" overflows to inf
++        if not math.isfinite(number):  # "1e400" overflows to inf
++            return value
++        value = number
++    if isinstance(value, float) and value.is_integer() and ("integer" in types or "number" in types):
++        return int(value)
+     return value
+ 
+ 
+diff --git a/tests/unit_tests/test_token_capture_schema_echo.py b/tests/unit_tests/test_token_capture_schema_echo.py
+index 0bf251b9..ccb95dbb 100644
+--- a/tests/unit_tests/test_token_capture_schema_echo.py
++++ b/tests/unit_tests/test_token_capture_schema_echo.py
+@@ -59,6 +59,19 @@ TOOLS = [
+             "required": ["file_path", "old_string", "new_string"],
+         },
+     },
++    {
++        "name": "Read",
++        "description": "Reads a file from the local filesystem.",
++        "input_schema": {
++            "type": "object",
++            "properties": {
++                "file_path": {"type": "string"},
++                "offset": {"type": "number"},
++                "limit": {"type": "number"},
++            },
++            "required": ["file_path"],
++        },
++    },
+     {
+         "name": "Bash",
+         "description": "Executes a bash command.",
+@@ -113,7 +126,7 @@ EDIT = {"file_path": "/app/hello.py", "old_string": "Hello", "new_string": "Hi"}
+ 
+ 
+ def test_fingerprint_version_is_bumped() -> None:
+-    assert FINGERPRINT_VERSION == 7
++    assert FINGERPRINT_VERSION == 8
+ 
+ 
+ def test_an_echo_with_the_schema_default_filled_in_continues_the_served_call() -> None:
+@@ -126,6 +139,15 @@ def test_an_echo_with_a_string_number_converted_continues_the_served_call() -> N
+     assert _continues(served, _echo("Bash", "call_2", {"command": "echo hi", "timeout": 5000}))
+ 
+ 
++def test_an_echo_of_whole_number_floats_as_integers_continues_the_served_call() -> None:
++    # the model wrote 4.0 and 28.0; Claude Code echoes them as 4 and 28, also with CLAUDE_CODE_HUMBLE_HAMMOCK
++    served = _served("Read", "call_6", json.dumps({"file_path": "/app/base.py", "limit": 4.0, "offset": 28.0}))
++    assert _continues(served, _echo("Read", "call_6", {"file_path": "/app/base.py", "limit": 4, "offset": 28}))
++    # a fraction stays a fraction
++    served = _served("Read", "call_7", json.dumps({"file_path": "/app/base.py", "limit": 4.5}))
++    assert not _continues(served, _echo("Read", "call_7", {"file_path": "/app/base.py", "limit": 4}))
++
++
+ def test_a_value_other_than_the_default_still_tells_calls_apart() -> None:
+     served = _served("Edit", "call_3", json.dumps({**EDIT, "replace_all": True}))
+     assert not _continues(served, _echo("Edit", "call_3", {**EDIT, "replace_all": False}))
+@@ -172,6 +194,18 @@ def test_normalize_to_schema() -> None:
+         "other": "5",
+     }
+     assert normalize_to_schema({"ratio": "1e400"}, schema) == {"ratio": "1e400"}
++    # whole-number floats of number or integer properties compare as integers, also from strings; 0.0 is the default
++    assert normalize_to_schema({"ratio": 4.0, "limit": 28.0, "count": 0.0, "other": 2.0}, schema) == {
++        "ratio": 4,
++        "limit": 28,
++        "other": 2.0,
++    }
++    assert normalize_to_schema({"ratio": "2.0", "flag": 1.0, "name": 3.0}, schema) == {
++        "ratio": 2,
++        "flag": 1.0,
++        "name": 3.0,
++    }
++    assert normalize_to_schema({"ratio": 2.5}, schema) == {"ratio": 2.5}
+     assert normalize_to_schema({"nested": {"flag": "true"}}, schema) == {"nested": {"flag": "true"}}
+ 
+ 
+-- 
+2.43.0
+
