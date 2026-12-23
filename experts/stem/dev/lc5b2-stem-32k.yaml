@@ -1,0 +1,57 @@
+# Goal 2 STEM RL climb on KDA 5B LC (lc5b2-i / lc5b2-b EMA checkpoints), 32K context, 1 trainer + 2 vLLM nodes.
+# Saves full per-step rollouts + advantages (env.train_dump_text_only: false) for D_on.
+# Drops Enigmata (0.002 reward on 5B) and reallocates its 8 prompts to Reasoning Gym (+4) and Chemistry (+4).
+defaults: minichonk-traces.yaml
+size: "1+2"
+context: 32768
+job_time: "10:00:00"
+
+grpo:
+  max_num_steps: 80
+  val_period: 20
+
+checkpointing:
+  save_period: 20
+
+data:
+  _override_: true
+  max_input_seq_length: 4096
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: true
+  custom_dataloader: examples.custom_dataloader.custom_dataloader.example_custom_dataloader
+  num_prompts_per_dataloader:
+    DAPOMath17K: 32
+    run3-numina_clean: 32
+    run3-mcqa_science_cs: 32
+    reasoning_gym-train: 16
+    chem_faithful-train: 16
+  train:
+    - dataset_name: DAPOMath17K
+      deduplicate: true
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/run3/numina_clean.jsonl
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/run3/mcqa_science_cs.jsonl
+      env_name: math_default
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/reasoning_gym/train.jsonl
+      env_name: reasoning_gym
+      system_prompt_file: ${frames.reasoning_gym}
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/chem_faithful/train.jsonl
+      system_prompt_file: ${frames.chemistry}
+  validation:
+    - dataset_name: DAPOMathAIME2024
+      split: test
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/gpqa_diamond_x8.jsonl
+      env_name: math_default
+    - dataset_name: ResponseDataset
+      data_path: ${oc.env:RL_DATA_DIR}/stem-rl/chem_faithful/validation.jsonl
+      system_prompt_file: ${frames.chemistry}
+  default:
+    prompt_file: null
+    system_prompt_file: ${frames.default}
+    processor: apertus2_math_data_processor
+    env_name: math
