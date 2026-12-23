@@ -24,4 +24,15 @@ patch kept its number, subject and author. Numbers with no patch: 0032 (NVIDIA-N
 scales) and 0050 (`megatron_cfg.distributed_timeout_minutes`) are upstream. 0073 and 0074 were rewritten for the pin's
 Single-Controller code (`rollout_checkpointing/`, `advantage_stage.py`); 0074 now also judges groups on the shaped
 rewards. 0075 on the old pin backports NVIDIA-NeMo/RL #4882, which this pin has; 0076 is the first patch made at this pin
-(vLLM preemptions), 0077 the Apertus 2 token mask for vLLM 0.31. The next free number is 0078.
+(vLLM preemptions), 0077 the Apertus 2 token mask for vLLM 0.31. 0078 validates on the single controller
+(grpo.validate between steps, as the legacy loop). 0079 skips FP8 KV scales on linear-attention layers of hybrid
+models during refit. 0080 sends training shards zero-copy through the Ray object store and skips bitwise-zero
+logprob placeholders (prevents host-RAM OOMs at 131K). 0081 passes environment observation token_ids through native
+multi-turn rollouts. 0082 adds env.train_off_head (keeps the trainer off the Ray head node and pins the first vLLM
+node there). 0083 adds truncation-aware dynamic sampling (stop_properly_penalty_coef), unlimited refills
+(grpo.dynamic_sampling_max_gen_batches: null), and per-group logging (<log_dir>/prompt_groups.jsonl). 0084 runs
+dynamic sampling with the windowed sampler (evicts/aborts stale groups and logs events to
+<log_dir>/prompt_group_events.jsonl). 0085 ages each prompt group from the weight version vLLM held at its first
+generated token rather than dispatch time. 0086 adds an opt-in adaptive AIMD in-flight prompt controller
+(async_rl.adaptive_inflight, disabled by default) driven by live vLLM KV usage, waiting queue, and preemptions.
+The next free number is 0087.

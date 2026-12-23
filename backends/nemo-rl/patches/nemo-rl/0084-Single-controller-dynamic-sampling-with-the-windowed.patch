@@ -1,0 +1,1066 @@
+From 6e117e6a111b11ec9f2e8b25117e1a0182e7d76f Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Sun, 20 Dec 2026 20:26:24 +0100
+Subject: [PATCH 84/86] Single controller: dynamic sampling with the windowed
+ sampler
+
+Dynamic sampling ran only with in_order, which trains exactly the groups stamped for a step and waits for that
+step's last groups. With async_rl.sampler.name: windowed a step trains the oldest finished kept groups whose start
+version is within max_staleness_versions of the trainer; an older finished group is evicted, and one still generating
+is aborted at the weight sync that makes it too old (both existed). Setup allows windowed with dynamic sampling and
+requires grpo.dynamic_sampling_max_gen_batches: null there: windowed stamps no step, so there is no per-step allowance
+to count the replacements against.
+
+The rollout pump's admission wait under dynamic sampling called can_admit, which windowed lacks. An ungated sampler now
+tops the spare pool up once and is admitted; the buffer-capacity wait keeps refilling the pool. A filtered group's slot
+takes the next spare prompt at once, as before; with no step stamped there is nothing to charge or promote. in_order is
+unchanged.
+
+Records: prompt_groups.jsonl rows carry the group id, and prompt_group_events.jsonl (same directory) gets one line per
+trained, evicted or aborted group with its prompt id, pass, start version, the version of the event and the age in
+policy updates; the main file keeps one line per finished group, so its pass counts are unchanged. evict() remembers
+the groups it removed (last_evicted). Per step, W&B gets trained_group_age_mean, trained_group_age_max and
+trained_group_age_share/<age>, next to evicted_stale_prompt_groups and aborted_stale_inflight_groups. Under windowed the
+reward tallies (unfiltered_reward, zero_variance_fraction) and the per-dataset kept and dropped counts are kept per
+weight version at the group's finish.
+
+Tests: tests/unit/single_controller/test_windowed_dynamic_sampling.py.
+---
+ .../async_utils/staleness_sampler.py          |  13 +
+ nemo_rl/algorithms/single_controller.py       |  88 +++-
+ .../single_controller_utils/config.py         |  25 +-
+ .../single_controller_utils/setup.py          |   6 +
+ nemo_rl/experience/prompt_group_log.py        | 107 ++++-
+ nemo_rl/experience/rollout_manager.py         |  83 +++-
+ .../test_windowed_dynamic_sampling.py         | 444 ++++++++++++++++++
+ 7 files changed, 749 insertions(+), 17 deletions(-)
+ create mode 100644 tests/unit/single_controller/test_windowed_dynamic_sampling.py
+
+diff --git a/nemo_rl/algorithms/async_utils/staleness_sampler.py b/nemo_rl/algorithms/async_utils/staleness_sampler.py
+index 28d546c22..4028d7408 100644
+--- a/nemo_rl/algorithms/async_utils/staleness_sampler.py
++++ b/nemo_rl/algorithms/async_utils/staleness_sampler.py
+@@ -198,6 +198,9 @@ class BaseSampler(abc.ABC):
+         # Pre-incremented before each admitted batch, so -1 lets the first
+         # batch through a zero-staleness gate.
+         self._dispatch_index: int = -1
++        # Start weight version of each group the latest evict() removed, by group
++        # id, for the prompt-group log; empty until something is evicted.
++        self.last_evicted: dict[str, int] = {}
+ 
+     @property
+     def dispatch_index(self) -> int:
+@@ -265,6 +268,7 @@ class BaseSampler(abc.ABC):
+         ]
+         if not stale_idxs:
+             return 0
++        self.last_evicted = self._groups_at(stale_idxs)
+         return await self._buffer.remove(stale_idxs, remove_in_dp=True)
+ 
+     # ── derived facts ────────────────────────────────────────────────────
+@@ -289,6 +293,14 @@ class BaseSampler(abc.ABC):
+         return None
+ 
+     # ── shared helpers ───────────────────────────────────────────────────
++    def _groups_at(self, idxs: list[int]) -> dict[str, int]:
++        """Group id -> start weight version of the buffer slots at ``idxs``."""
++        group_ids = getattr(self._buffer, "group_ids", None)
++        starts = getattr(self._buffer, "start_weight_list", None)
++        if group_ids is None or starts is None:
++            return {}
++        return {group_ids[i]: starts[i] for i in idxs}
++
+     def _eviction_window(self) -> int:
+         """Weight-version span kept selectable; drives the default ``evict``."""
+         return 0
+@@ -718,6 +730,7 @@ class InOrderSampler(_GatedSampler):
+         ]
+         if not stale_idxs:
+             return 0
++        self.last_evicted = self._groups_at(stale_idxs)
+         return await self._buffer.remove(stale_idxs, remove_in_dp=True)
+ 
+ 
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index 81c219ee8..bb88c5fb8 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -329,6 +329,23 @@ def _worker_group_snapshots(worker_group: Any) -> Callable[[], list[dict[str, An
+     return fan_out
+ 
+ 
++def _group_age_metrics(ages: list[int]) -> dict[str, float]:
++    """Per-step ages of the trained groups, in policy updates since their start.
++
++    ``trained_group_age_mean`` and ``trained_group_age_max``, and the share of the
++    step's groups at each age (``trained_group_age_share/<age>``). Empty without groups.
++    """
++    if not ages:
++        return {}
++    metrics = {
++        "trained_group_age_mean": float(statistics.fmean(ages)),
++        "trained_group_age_max": float(max(ages)),
++    }
++    for age in sorted(set(ages)):
++        metrics[f"trained_group_age_share/{age}"] = ages.count(age) / len(ages)
++    return metrics
++
++
+ @ray.remote(num_cpus=1, num_gpus=0)  # pragma: no cover
+ class SingleControllerActor:
+     """CPU-only Ray actor that orchestrates the RL training loop.
+@@ -1692,6 +1709,38 @@ class SingleControllerActor:
+             return list(dict.fromkeys(tag["dispatch_group_id"] for tag in meta.tags))
+         return list(dict.fromkeys(row_group_ids(meta)))
+ 
++    @staticmethod
++    def _group_start_versions(meta: KVBatchMeta) -> dict[str, int]:
++        """Each selected group's start weight version, from its rows' tags.
++
++        The earliest version among a group's rows; empty for logical-owner batches
++        (token capture), whose rows carry per-call versions.
++        """
++        starts: dict[str, int] = {}
++        if meta.tags is None or has_logical_owners(meta):
++            return starts
++        for group_id, tag in zip(row_group_ids(meta), meta.tags):
++            version = tag.get("weight_version")
++            if isinstance(version, int) and not isinstance(version, bool):
++                starts[group_id] = min(starts.get(group_id, version), version)
++        return starts
++
++    def _log_group_events(
++        self,
++        event: str,
++        groups: dict[str, int],
++        *,
++        version: int,
++        train_step: Optional[int] = None,
++    ) -> None:
++        """Hand trained or evicted groups to the prompt-group log, if there is one."""
++        log_events = getattr(
++            getattr(self, "_rollout_manager", None), "log_group_events", None
++        )
++        if log_events is None or not groups:
++            return
++        log_events(event, groups, version=version, train_step=train_step)
++
+     # ── the three pumps + the inline advantage stage ───────────────────────
+     async def _rollout_pump(self) -> None:
+         """Continuously dispatch rollout tasks until cancellation.
+@@ -2089,7 +2138,14 @@ class SingleControllerActor:
+             await lock.acquire()
+ 
+         async def wait_for_admission() -> None:
+-            while not self._sampler.can_admit(trainer_version=self._trainer_version):
++            can_admit = getattr(self._sampler, "can_admit", None)
++            if can_admit is None:
++                # An ungated sampler (windowed): buffer capacity is its gate, and the
++                # capacity wait in _launch refills the spare pool. Top the pool up
++                # here as well, so the first filtered group finds a spare.
++                await maybe_refill()
++                return
++            while not can_admit(trainer_version=self._trainer_version):
+                 await maybe_refill()
+                 await asyncio.sleep(0.1)
+ 
+@@ -2654,6 +2710,8 @@ class SingleControllerActor:
+             self._untrained_rows = 0
+             early_refit_done = False
+             aborted_stale_inflight_groups = 0
++            # Policy updates from each trained group's start version to this step.
++            step_group_ages: list[int] = []
+             # Always True off the PPO path: the start step is pinned to 0 there.
+             is_policy_training_step = self._train_steps >= policy_training_start_step
+             policy_logprobs_required = self._policy_logprobs_required or (
+@@ -2718,6 +2776,11 @@ class SingleControllerActor:
+                             for _ in range(evicted):
+                                 self._buffer_capacity.release()
+                             self._prune_finalizer_state(step_finalizer_group_ids)
++                            self._log_group_events(
++                                "evicted",
++                                getattr(self._sampler, "last_evicted", None) or {},
++                                version=self._trainer_version,
++                            )
+ 
+                         # Select a batch. Read the target again rather than reusing
+                         # the loop condition's value: the awaits above are a window in
+@@ -2830,6 +2893,17 @@ class SingleControllerActor:
+                         consumed_metas.append(train_meta)
+                         consumed_training_claim_ids.extend(selected_training_claim_ids)
+                         consumed_group_count += num_groups
++                        selected_starts = self._group_start_versions(train_meta)
++                        step_group_ages.extend(
++                            version_during_step - start
++                            for start in selected_starts.values()
++                        )
++                        self._log_group_events(
++                            "trained",
++                            selected_starts,
++                            version=version_during_step,
++                            train_step=self._train_steps + 1,
++                        )
+                         if forest_training:
+                             if (
+                                 not has_logical_owners(train_meta)
+@@ -3632,6 +3706,7 @@ class SingleControllerActor:
+                         "promoted_prompt_groups": promoted_prompt_groups,
+                     }
+                 )
++                step_metrics.update(_group_age_metrics(step_group_ages))
+                 # Include pre-filter rewards so uniform-group filtering cannot hide policy progress.
+                 reward_metrics = self._rollout_manager.drain_step_reward_metrics(
+                     version_during_step
+@@ -4411,6 +4486,17 @@ class SingleControllerActor:
+             # Re-evaluate after acquiring the cut: a rollout may have completed
+             # while a checkpoint holder delayed this mutation.
+             stale_groups = _stale_groups()
++            log_aborted = getattr(
++                getattr(self, "_rollout_manager", None), "log_aborted_groups", None
++            )
++            if log_aborted is not None and stale_groups:
++                log_aborted(
++                    {
++                        group_id: self._inflight_by_group_id[group_id][1]
++                        for group_id, _ in stale_groups
++                    },
++                    version=self._trainer_version,
++                )
+             for group_id, _ in stale_groups:
+                 # This is an intentional live abort, not a process failure. Remove
+                 # durable ownership before cancellation cleanup removes the unready
+diff --git a/nemo_rl/algorithms/single_controller_utils/config.py b/nemo_rl/algorithms/single_controller_utils/config.py
+index fcc02a828..cba52e137 100644
+--- a/nemo_rl/algorithms/single_controller_utils/config.py
++++ b/nemo_rl/algorithms/single_controller_utils/config.py
+@@ -1572,14 +1572,29 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
+             )
+         # By name: neither the stamping nor the interruptible admission wait this
+         # needs is knowable for a `custom` class at setup. #4784 reopens it.
+-        if async_config.sampler.name != "in_order":
++        # windowed stamps no step: a filtered group's slot takes the next spare prompt
++        # at once, and whichever step finds a kept group inside its window trains it.
++        # The pump refills the spare pool while it waits on buffer capacity, which is
++        # that sampler's gate.
++        if async_config.sampler.name not in ("in_order", "windowed"):
+             raise ValueError(
+                 f"{algo_prefix}.use_dynamic_sampling requires "
+-                "async_rl.sampler.name='in_order', but got "
++                "async_rl.sampler.name='in_order' or 'windowed', but got "
+                 f"'{async_config.sampler.name}': a filtered group is charged to the "
+-                "target step the sampler stamps, and the spare pool is refilled while "
+-                "the pump waits to admit, neither of which the other samplers "
+-                "support yet."
++                "target step in_order stamps, or replaced at once under windowed, "
++                "and the spare pool is refilled while the pump waits to admit, "
++                "neither of which the other samplers support yet."
++            )
++        if (
++            async_config.sampler.name == "windowed"
++            and grpo_cfg.dynamic_sampling_max_gen_batches is not None
++        ):
++            raise ValueError(
++                f"{algo_prefix}.use_dynamic_sampling with async_rl.sampler.name="
++                f"'windowed' requires {algo_prefix}.dynamic_sampling_max_gen_batches: "
++                "null: windowed stamps no target step, so there is no per-step "
++                "allowance to count the replacements against (got "
++                f"{grpo_cfg.dynamic_sampling_max_gen_batches})."
+             )
+         if algo_cfg.num_generations_per_prompt < 2:
+             raise ValueError(
+diff --git a/nemo_rl/algorithms/single_controller_utils/setup.py b/nemo_rl/algorithms/single_controller_utils/setup.py
+index c2231ed82..61286d927 100644
+--- a/nemo_rl/algorithms/single_controller_utils/setup.py
++++ b/nemo_rl/algorithms/single_controller_utils/setup.py
+@@ -2618,6 +2618,12 @@ def setup_single_controller(
+         overlong_filtering=algo_cfg.overlong_filtering,
+         truncated_reward_coef=_filter_truncated_reward_coef(master_config, algo_cfg),
+         prompt_group_log_path=_prompt_group_log_path(master_config, algo_cfg),
++        # windowed stamps no step: count each finished group for the weight version
++        # it finished under, so the per-step reward and kept/dropped metrics stay.
++        unstamped_step_by_weight_version=(
++            algo_cfg.use_dynamic_sampling
++            and master_config.async_rl.sampler.name == "windowed"
++        ),
+     )
+ 
+     # Print setup timing metrics
+diff --git a/nemo_rl/experience/prompt_group_log.py b/nemo_rl/experience/prompt_group_log.py
+index b306a9728..4f50e41d1 100644
+--- a/nemo_rl/experience/prompt_group_log.py
++++ b/nemo_rl/experience/prompt_group_log.py
+@@ -24,6 +24,16 @@ one shows forgetting.
+ After a restart the counts are read back from the file. Groups generated after the
+ last checkpoint are generated again and then appear twice; ``time`` and the weight
+ versions tell the copies apart.
++
++Rows carry the group id. What happens to a kept group after it finished goes to a
++second file in the same directory, ``prompt_group_events.jsonl``, one line per event:
++``trained`` (``version`` is the policy version the step updated, ``train_step`` the
++1-indexed step), ``evicted`` from the buffer as too old for the sampler's window
++(``version`` is the trainer version that evicted it) and ``aborted`` while it was still
++generating (no line in the main file then; ``version`` is the trainer version of the
++weight sync that aborted it). ``age`` is ``version`` minus the group's start weight
++version. The main file keeps one line per finished group, so its pass counts are
++unchanged.
+ """
+ 
+ import hashlib
+@@ -67,16 +77,23 @@ class PromptGroupLog:
+ 
+     def __init__(self, path: str) -> None:
+         self.path = path
++        self.events_path = os.path.join(
++            os.path.dirname(path), "prompt_group_events.jsonl"
++        )
+         self._handle: Optional[Any] = None
++        self._event_handle: Optional[Any] = None
+         self._restored = False
+         self._passes: dict[str, int] = {}
+         self._task_pass: dict[str, int] = {}
+         # target step -> task name -> [kept, dropped]
+         self._step_counts: dict[int, dict[str, list[int]]] = {}
++        # Kept groups with no event yet: group id -> (task name, prompt id, pass).
++        self._live: dict[str, tuple[str, str, int]] = {}
+ 
+     def __getstate__(self) -> dict[str, Any]:
+         state = dict(self.__dict__)
+         state["_handle"] = None
++        state["_event_handle"] = None
+         return state
+ 
+     def _restore(self) -> None:
+@@ -97,6 +114,18 @@ class PromptGroupLog:
+                 task = row.get("task_name")
+                 if task is not None:
+                     self._task_pass[task] = max(self._task_pass.get(task, 0), passes)
++                group_id = row.get("group_id")
++                if row.get("kept") and group_id is not None:
++                    self._live[group_id] = (str(task or ""), pid, int(row.get("pass", 0)))
++        if not os.path.exists(self.events_path):
++            return
++        with open(self.events_path) as handle:
++            for line in handle:
++                try:
++                    row = json.loads(line)
++                except ValueError:
++                    continue
++                self._live.pop(row.get("group_id"), None)
+ 
+     def write(
+         self,
+@@ -107,8 +136,14 @@ class PromptGroupLog:
+         filter_rewards: Sequence[float],
+         start_version: Optional[int],
+         end_version: Optional[int],
++        group_id: Optional[str] = None,
++        count_step: Optional[int] = None,
+     ) -> None:
+-        """Append ``record`` (a PromptGroupRecord) and count it for its step."""
++        """Append ``record`` (a PromptGroupRecord) and count it for its step.
++
++        ``count_step`` is the step to count an unstamped group (``target_step`` None)
++        for; None leaves it uncounted.
++        """
+         if not self._restored:
+             self._restore()
+         task = str((record.metadata or {}).get("task_name", ""))
+@@ -123,6 +158,7 @@ class PromptGroupLog:
+             "time": round(time.time(), 3),
+             "task_name": task,
+             "prompt_id": pid,
++            "group_id": group_id,
+             "pass": passes,
+             "target_step": target_step,
+             "start_weight_version": start_version,
+@@ -140,12 +176,73 @@ class PromptGroupLog:
+         if self._handle is None:
+             self._handle = open(self.path, "a", buffering=1)
+         self._handle.write(json.dumps(row) + "\n")
+-        if target_step is not None:
+-            counts = self._step_counts.setdefault(target_step, {}).setdefault(
+-                task, [0, 0]
+-            )
++        if kept and group_id is not None:
++            self._live[group_id] = (task, pid, passes)
++        step = target_step if target_step is not None else count_step
++        if step is not None:
++            counts = self._step_counts.setdefault(step, {}).setdefault(task, [0, 0])
+             counts[0 if kept else 1] += 1
+ 
++    def _write_event_row(self, row: dict[str, Any]) -> None:
++        if self._event_handle is None:
++            self._event_handle = open(self.events_path, "a", buffering=1)
++        self._event_handle.write(json.dumps(row) + "\n")
++
++    def write_event(
++        self,
++        group_id: str,
++        event: str,
++        *,
++        version: int,
++        start_version: Optional[int],
++        train_step: Optional[int] = None,
++    ) -> None:
++        """Record that a kept group was ``trained`` or ``evicted`` (see the module doc)."""
++        if not self._restored:
++            self._restore()
++        task, pid, passes = self._live.pop(group_id, ("", None, None))
++        row: dict[str, Any] = {
++            "time": round(time.time(), 3),
++            "event": event,
++            "group_id": group_id,
++            "task_name": task,
++            "prompt_id": pid,
++            "pass": passes,
++            "start_weight_version": start_version,
++            "version": version,
++            "age": None if start_version is None else version - start_version,
++        }
++        if train_step is not None:
++            row["train_step"] = train_step
++        self._write_event_row(row)
++
++    def write_aborted(
++        self,
++        *,
++        group_id: str,
++        task_name: str,
++        prompt: Sequence[Any],
++        extra_env_info: Optional[dict[str, Any]],
++        start_version: Optional[int],
++        version: int,
++    ) -> None:
++        """Record a group aborted while generating; it has no line in the main file."""
++        del extra_env_info  # part of the prompt id for ScienceWorld (patch 0095)
++        if not self._restored:
++            self._restore()
++        row: dict[str, Any] = {
++            "time": round(time.time(), 3),
++            "event": "aborted",
++            "group_id": group_id,
++            "task_name": task_name,
++            "prompt_id": prompt_id(task_name, prompt),
++            "pass": None,
++            "start_weight_version": start_version,
++            "version": version,
++            "age": None if start_version is None else version - start_version,
++        }
++        self._write_event_row(row)
++
+     def drain_step_metrics(self, step: int) -> dict[str, float]:
+         """Per-dataset kept and dropped groups of ``step``, and each dataset's pass so far.
+ 
+diff --git a/nemo_rl/experience/rollout_manager.py b/nemo_rl/experience/rollout_manager.py
+index 06d23a278..5149f46eb 100644
+--- a/nemo_rl/experience/rollout_manager.py
++++ b/nemo_rl/experience/rollout_manager.py
+@@ -2217,6 +2217,7 @@ class RolloutManager:
+     _truncated_reward_coef: Optional[float] = None
+     _prompt_group_log: Optional["PromptGroupLog"] = None
+     _prompt_group_log_warned: bool = False
++    _unstamped_step_by_weight_version: bool = False
+ 
+     def __init__(
+         self,
+@@ -2249,6 +2250,9 @@ class RolloutManager:
+         truncated_reward_coef: Optional[float] = None,
+         # One JSONL line per finished group, kept or dropped (prompt_group_log.py).
+         prompt_group_log_path: Optional[str] = None,
++        # Count a group with no target step (windowed) for the weight version it
++        # finished under, in the per-step reward tallies and the log's counts.
++        unstamped_step_by_weight_version: bool = False,
+     ) -> None:
+         assert num_generations_per_prompt >= 1, (
+             "num_generations_per_prompt must be >= 1"
+@@ -2261,6 +2265,10 @@ class RolloutManager:
+         self._prompt_group_log = (
+             PromptGroupLog(prompt_group_log_path) if prompt_group_log_path else None
+         )
++        self._unstamped_step_by_weight_version = unstamped_step_by_weight_version
++        # The prompt of each attempt in flight, by TQ group id, so an aborted group
++        # can still be logged with its dataset and prompt id.
++        self._inflight_samples: dict[str, DatumSpec] = {}
+         # Resolved before the impl is built: the NeMo-Gym impl reads its row-retry
+         # budget out of it at construction time, and shares the counters so its
+         # row-level re-dispatches land in the same place as everything else.
+@@ -2556,6 +2564,8 @@ class RolloutManager:
+         zero_variance: bool,
+     ) -> None:
+         """Record a finished group's rewards for its original target step."""
++        if target_step is None and self._unstamped_step_by_weight_version:
++            target_step = self._weight_version
+         record_group_rewards(
+             self._step_rewards,
+             target_step,
+@@ -2572,6 +2582,7 @@ class RolloutManager:
+         kept: bool,
+         start_version: Optional[int],
+         end_version: Optional[int],
++        group_id: Optional[str] = None,
+     ) -> None:
+         """Append a finished group to the prompt-group log; a failure only warns once."""
+         log = self._prompt_group_log
+@@ -2588,15 +2599,68 @@ class RolloutManager:
+                 ],
+                 start_version=start_version,
+                 end_version=end_version,
++                group_id=group_id,
++                count_step=(
++                    end_version if self._unstamped_step_by_weight_version else None
++                ),
+             )
+         except Exception as error:  # the log must never fail a rollout
+-            if not self._prompt_group_log_warned:
+-                self._prompt_group_log_warned = True
+-                print(
+-                    f"  warn: prompt-group log {log.path}: {error!r}; "
+-                    "later failures are not reported",
+-                    flush=True,
++            self._warn_prompt_group_log(log, error)
++
++    def _warn_prompt_group_log(self, log: "PromptGroupLog", error: Exception) -> None:
++        if not self._prompt_group_log_warned:
++            self._prompt_group_log_warned = True
++            print(
++                f"  warn: prompt-group log {log.path}: {error!r}; "
++                "later failures are not reported",
++                flush=True,
++            )
++
++    def log_group_events(
++        self,
++        event: str,
++        groups: Mapping[str, Optional[int]],
++        *,
++        version: int,
++        train_step: Optional[int] = None,
++    ) -> None:
++        """Log ``event`` (trained, evicted) for kept groups: group id -> start version."""
++        log = self._prompt_group_log
++        if log is None or not groups:
++            return
++        try:
++            for group_id, start_version in groups.items():
++                log.write_event(
++                    group_id,
++                    event,
++                    version=version,
++                    start_version=start_version,
++                    train_step=train_step,
++                )
++        except Exception as error:  # the log must never fail a step
++            self._warn_prompt_group_log(log, error)
++
++    def log_aborted_groups(
++        self, groups: Mapping[str, Optional[int]], *, version: int
++    ) -> None:
++        """Log groups aborted while generating: group id -> start version."""
++        log = self._prompt_group_log
++        if log is None or not groups:
++            return
++        samples = getattr(self, "_inflight_samples", {})
++        try:
++            for group_id, start_version in groups.items():
++                sample = samples.get(group_id) or {}
++                log.write_aborted(
++                    group_id=group_id,
++                    task_name=str(sample.get("task_name", "")),
++                    prompt=sample.get("message_log") or [],
++                    extra_env_info=sample.get("extra_env_info"),
++                    start_version=start_version,
++                    version=version,
+                 )
++        except Exception as error:  # the log must never fail a weight sync
++            self._warn_prompt_group_log(log, error)
+ 
+     def drain_step_reward_metrics(self, step: int) -> dict[str, float]:
+         """Report this step's rewards and retire this and older step tallies.
+@@ -2728,6 +2792,9 @@ class RolloutManager:
+                     current_task = asyncio.current_task()
+                     assert current_task is not None
+                     inflight_registry[tq_group_id] = (current_task, start_version)
++                inflight_samples = getattr(self, "_inflight_samples", None)
++                if inflight_samples is not None:
++                    inflight_samples[tq_group_id] = input_sample
+                 # Unregister before commit so cancellation cannot interrupt it.
+                 try:
+                     attempt_input_sample = input_sample
+@@ -2742,6 +2809,8 @@ class RolloutManager:
+                 finally:
+                     if inflight_registry is not None:
+                         inflight_registry.pop(tq_group_id, None)
++                    if inflight_samples is not None:
++                        inflight_samples.pop(tq_group_id, None)
+                 if self._filter_zero_variance_groups and self._is_zero_variance_group(
+                     record
+                 ):
+@@ -2764,6 +2833,7 @@ class RolloutManager:
+                         kept=False,
+                         start_version=start_version,
+                         end_version=self._weight_version,
++                        group_id=tq_group_id,
+                     )
+                     # Report the voting rows; under exclude they differ from the group size.
+                     scored = voting[0] if voting else float("nan")
+@@ -2796,6 +2866,7 @@ class RolloutManager:
+                     kept=True,
+                     start_version=start_version,
+                     end_version=end_version,
++                    group_id=tq_group_id,
+                 )
+             except Exception as error:
+                 # A failed rollout must not leave an unready slot that can block an
+diff --git a/tests/unit/single_controller/test_windowed_dynamic_sampling.py b/tests/unit/single_controller/test_windowed_dynamic_sampling.py
+new file mode 100644
+index 000000000..77eec1a63
+--- /dev/null
++++ b/tests/unit/single_controller/test_windowed_dynamic_sampling.py
+@@ -0,0 +1,444 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Dynamic sampling under the windowed sampler: setup, the rollout pump's admission
++and refill, eviction and abort records, group ages and the prompt-group events."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
++from nemo_rl.algorithms.async_utils.staleness_sampler import (
++    InOrderSampler,
++    WindowedSampler,
++)
++from nemo_rl.algorithms.single_controller import (
++    SingleControllerActor,
++    _group_age_metrics,
++)
++from nemo_rl.algorithms.single_controller_utils.config import (
++    validate_single_controller_config,
++)
++from nemo_rl.data_plane import KVBatchMeta
++from nemo_rl.experience.prompt_group_log import PromptGroupLog, prompt_id
++from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome
++from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
++from tests.unit.single_controller.test_ppo_setup import _dynamic_sampling_config
++from tests.unit.single_controller.test_rollout_pump import (
++    _batch,
++    _pump_controller,
++    _ScriptedRolloutManager,
++)
++from tests.unit.single_controller.test_sampler_interface import FakeBuffer
++
++_ACTOR_CLS = SingleControllerActor.__ray_metadata__.modified_class
++
++
++# ── setup ────────────────────────────────────────────────────────────────
++
++
++class TestSetup:
++    def test_windowed_with_no_refill_limit_is_accepted(self):
++        validate_single_controller_config(
++            _dynamic_sampling_config(
++                sampler="windowed", max_gen_batches=None, on_dropped_prompt="shrink"
++            )
++        )
++
++    def test_windowed_refuses_a_refill_limit(self):
++        mc = _dynamic_sampling_config(
++            sampler="windowed", max_gen_batches=10, on_dropped_prompt="shrink"
++        )
++        with pytest.raises(ValueError, match="dynamic_sampling_max_gen_batches: null"):
++            validate_single_controller_config(mc)
++
++    @pytest.mark.parametrize("sampler", ["ready_first", "weight_fifo"])
++    def test_other_samplers_are_still_refused(self, sampler):
++        mc = _dynamic_sampling_config(sampler=sampler, on_dropped_prompt="shrink")
++        with pytest.raises(ValueError, match="sampler.name='in_order' or 'windowed'"):
++            validate_single_controller_config(mc)
++
++    def test_in_order_keeps_its_refill_limit(self):
++        validate_single_controller_config(_dynamic_sampling_config(max_gen_batches=10))
++
++
++# ── rollout pump ─────────────────────────────────────────────────────────
++
++
++def _windowed_pump(manager, dataloader, *, num_prompts_per_step=2):
++    ctrl = _pump_controller(
++        manager,
++        dataloader,
++        on_dropped_prompt="shrink",
++        num_prompts_per_step=num_prompts_per_step,
++        dynamic_sampling_max_replacements=1,
++    )
++    ctrl._sampler = WindowedSampler(ctrl._buffer, max_staleness_versions=4)
++    # grpo.dynamic_sampling_max_gen_batches: null
++    ctrl._filtered_prompt_budget = None
++    # No train pump here, so committed groups keep their capacity permits: give the
++    # buffer room for every prompt (under windowed, capacity is the only gate).
++    ctrl._buffer_capacity = asyncio.Semaphore(100)
++    return ctrl
++
++
++def _leftover(ctrl) -> int:
++    """Spare prompts never generated: fewer than a step's worth, left at the end."""
++    return len(ctrl._rollout_runtime.replacement_reserve) + len(
++        ctrl._rollout_runtime.filtered_reserve
++    )
++
++
++class TestWindowedPump:
++    def test_a_filtered_group_takes_the_next_spare_at_once(self):
++        manager = _ScriptedRolloutManager([RolloutOutcome.FILTERED])
++        ctrl = _windowed_pump(manager, [_batch("a", "b"), _batch("s1", "s2")])
++        asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
++        # The first admission topped up the spare pool with the second batch; the
++        # filtered group's slot took its first prompt, and one spare is left.
++        assert sorted(manager.prompts_seen) == ["a", "b", "s1"]
++        assert _leftover(ctrl) == 1
++        assert ctrl._rollout_runtime.batch_shortfall == {}
++        assert ctrl._filtered_prompts_by_step == {}
++        assert ctrl._rollout_exhausted.is_set()
++
++    def test_many_filtered_groups_lose_no_prompt(self):
++        manager = _ScriptedRolloutManager([RolloutOutcome.FILTERED] * 5)
++        batches = [_batch("a", "b")] + [
++            _batch(f"s{i}", f"s{i + 1}") for i in range(0, 8, 2)
++        ]
++        ctrl = _windowed_pump(manager, batches)
++        asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
++        # Every prompt is generated once, except a final partial step of spares.
++        assert len(set(manager.prompts_seen)) == len(manager.prompts_seen)
++        assert len(manager.prompts_seen) + _leftover(ctrl) == 10
++        assert _leftover(ctrl) < 2
++        assert ctrl._rollout_runtime.batch_shortfall == {}
++
++    def test_the_admission_wait_needs_no_gate(self):
++        manager = _ScriptedRolloutManager([])
++        ctrl = _windowed_pump(manager, [_batch("a", "b"), _batch("c", "d")])
++        assert not hasattr(ctrl._sampler, "can_admit")
++        asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
++        # The second batch went to the spare pool at the first admission and, with
++        # nothing filtered, is trained as a step once the data runs out.
++        assert sorted(manager.prompts_seen) == ["a", "b", "c", "d"]
++        assert _leftover(ctrl) == 0
++
++    def test_in_order_still_gates_admission(self):
++        manager = _ScriptedRolloutManager([RolloutOutcome.FILTERED])
++        ctrl = _pump_controller(
++            manager,
++            [_batch("step0"), _batch("spare")],
++            on_dropped_prompt="shrink",
++            dynamic_sampling_max_replacements=4,
++        )
++        assert isinstance(ctrl._sampler, InOrderSampler)
++        asyncio.run(ctrl._rollout_pump())
++        assert manager.prompts_seen == ["step0", "spare"]
++        assert ctrl._filtered_prompts_by_step == {0: 1}
++
++
++# ── eviction records ─────────────────────────────────────────────────────
++
++
++class _IdBuffer(FakeBuffer):
++    """FakeBuffer with the group ids TQReplayBuffer exposes."""
++
++    def __init__(self) -> None:
++        super().__init__()
++        self._ids: list[str] = []
++
++    @property
++    def group_ids(self) -> tuple[str, ...]:
++        return tuple(self._ids)
++
++    def add(self, group_id: str, weight: int, **kwargs) -> None:
++        super().add(group_id, weight, **kwargs)
++        self._ids.append(group_id)
++
++    async def remove(self, idxs: list[int], remove_in_dp: bool) -> int:
++        for i in sorted(idxs, reverse=True):
++            del self._ids[i]
++        return await super().remove(idxs, remove_in_dp)
++
++
++class TestEvictionRecord:
++    def test_windowed_evict_names_the_evicted_groups(self):
++        buf = _IdBuffer()
++        buf.add("old", weight=0)
++        buf.add("unready_old", weight=0, ready=False)
++        buf.add("fresh", weight=5)
++        sampler = WindowedSampler(buf, max_staleness_versions=4)
++        assert sampler.last_evicted == {}
++        assert asyncio.run(sampler.evict(current_train_weight=5)) == 1
++        assert sampler.last_evicted == {"old": 0}
++        assert buf.group_ids == ("unready_old", "fresh")
++
++    def test_in_order_evict_names_the_evicted_groups(self):
++        buf = _IdBuffer()
++        buf.add("past", weight=0, target_step=1)
++        buf.add("due", weight=0, target_step=3)
++        sampler = InOrderSampler(buf, max_lookahead_versions=1)
++        assert asyncio.run(sampler.evict(current_train_weight=3)) == 1
++        assert sampler.last_evicted == {"past": 0}
++
++    def test_a_buffer_without_ids_records_nothing(self):
++        buf = FakeBuffer()
++        buf.add("old", weight=0)
++        sampler = WindowedSampler(buf, max_staleness_versions=1)
++        assert asyncio.run(sampler.evict(current_train_weight=5)) == 1
++        assert sampler.last_evicted == {}
++
++
++# ── group ages and controller hand-off ───────────────────────────────────
++
++
++def _meta(rows):
++    """rows: (group id, start weight version) per row."""
++    return KVBatchMeta(
++        partition_id="rollout_data",
++        task_name=None,
++        sample_ids=[f"{gid}_g{i}" for i, (gid, _) in enumerate(rows)],
++        extra_info={},
++        tags=[{"weight_version": v, "group_id": gid} for gid, v in rows],
++    )
++
++
++class _EventSink:
++    def __init__(self) -> None:
++        self.events: list[tuple] = []
++        self.aborted: list[tuple] = []
++
++    def log_group_events(self, event, groups, *, version, train_step=None):
++        self.events.append((event, dict(groups), version, train_step))
++
++    def log_aborted_groups(self, groups, *, version):
++        self.aborted.append((dict(groups), version))
++
++
++class TestGroupAges:
++    def test_start_versions_come_from_the_row_tags(self):
++        meta = _meta([("a", 3), ("a", 3), ("b", 5), ("b", 4)])
++        assert _ACTOR_CLS._group_start_versions(meta) == {"a": 3, "b": 4}
++
++    def test_age_metrics(self):
++        metrics = _group_age_metrics([0, 1, 1, 3])
++        assert metrics["trained_group_age_mean"] == pytest.approx(1.25)
++        assert metrics["trained_group_age_max"] == 3.0
++        assert metrics["trained_group_age_share/1"] == pytest.approx(0.5)
++        assert "trained_group_age_share/2" not in metrics
++        assert _group_age_metrics([]) == {}
++
++    def test_events_go_to_the_rollout_manager(self):
++        ctrl = object.__new__(_ACTOR_CLS)
++        ctrl._rollout_manager = _EventSink()
++        ctrl._log_group_events("trained", {"a": 3}, version=5, train_step=6)
++        ctrl._log_group_events("evicted", {}, version=5)
++        assert ctrl._rollout_manager.events == [("trained", {"a": 3}, 5, 6)]
++
++    def test_a_manager_without_the_hook_is_skipped(self):
++        ctrl = object.__new__(_ACTOR_CLS)
++        ctrl._rollout_manager = SimpleNamespace()
++        ctrl._log_group_events("trained", {"a": 3}, version=5)
++
++    def test_abort_names_the_aborted_groups(self):
++        async def _main() -> None:
++            fresh = asyncio.create_task(asyncio.Event().wait())
++            stale = asyncio.create_task(asyncio.Event().wait())
++            await asyncio.sleep(0)
++            ledger = RolloutRecoveryLedger()
++            barrier = DataPlaneCheckpointBarrier()
++            async with barrier.mutation() as cut:
++                for group_id, prompt_idx, start in (("fresh", 50, 5), ("stale", 10, 0)):
++                    ledger.reserve_group(
++                        cut,
++                        group_id=group_id,
++                        prompt_id=str(prompt_idx),
++                        prompt_payload={"idx": prompt_idx, "message_log": []},
++                        expected_generations=2,
++                        target_step=None,
++                        start_weight_version=start,
++                        admitted=True,
++                    )
++            sink = _EventSink()
++            sink.recovery_ledger = ledger
++            sink.discard_prompt_group = ledger.discard_group
++            ctrl = object.__new__(_ACTOR_CLS)
++            ctrl._sampler = WindowedSampler(None, max_staleness_versions=4)
++            ctrl._trainer_version = 5
++            ctrl._inflight_by_group_id = {"fresh": (fresh, 5), "stale": (stale, 0)}
++            ctrl._rollout_recovery_enabled = True
++            ctrl._data_plane_checkpoint_barrier = barrier
++            ctrl._rollout_manager = sink
++            assert await ctrl._abort_stale_inflight() == 1
++            assert sink.aborted == [({"stale": 0}, 5)]
++            fresh.cancel()
++            await asyncio.gather(fresh, return_exceptions=True)
++
++        asyncio.run(_main())
++
++
++# ── prompt-group log ─────────────────────────────────────────────────────
++
++
++def _completion(reward):
++    return SimpleNamespace(
++        reward=reward,
++        truncated=False,
++        env_extras=None,
++        message_log=[{"role": "assistant", "content": "a", "token_ids": [1, 2]}],
++    )
++
++
++def _record(text="q", task="clean2-dapo_clean", rewards=(1.0, 0.0)):
++    return SimpleNamespace(
++        completions=[_completion(r) for r in rewards],
++        loss_multiplier=1.0,
++        prompt=[{"role": "user", "content": text}],
++        extra_env_info=None,
++        metadata={"task_name": task},
++    )
++
++
++def _rows(path):
++    if not path.exists():
++        return []
++    with open(path) as handle:
++        return [json.loads(line) for line in handle]
++
++
++def _manager(tmp_path, *, unstamped=False):
++    manager = RolloutManager.__new__(RolloutManager)
++    manager._step_rewards = {}
++    manager._masked_reward_policy = None
++    manager._overlong_filtering = False
++    manager._truncated_reward_coef = 0.0
++    manager._prompt_group_log = PromptGroupLog(str(tmp_path / "prompt_groups.jsonl"))
++    manager._unstamped_step_by_weight_version = unstamped
++    manager._inflight_samples = {}
++    manager._weight_version = 0
++    return manager
++
++
++class TestPromptGroupEvents:
++    def test_kept_groups_get_a_trained_or_evicted_event(self, tmp_path):
++        manager = _manager(tmp_path)
++        manager._log_prompt_group(
++            _record("x"), target_step=None, kept=True, start_version=2,
++            end_version=3, group_id="g1",
++        )
++        manager._log_prompt_group(
++            _record("y"), target_step=None, kept=True, start_version=1,
++            end_version=2, group_id="g2",
++        )
++        manager.log_group_events("trained", {"g1": 2}, version=5, train_step=6)
++        manager.log_group_events("evicted", {"g2": 1}, version=6)
++        main = _rows(tmp_path / "prompt_groups.jsonl")
++        assert [row["group_id"] for row in main] == ["g1", "g2"]
++        events = _rows(tmp_path / "prompt_group_events.jsonl")
++        assert [(e["event"], e["group_id"], e["age"]) for e in events] == [
++            ("trained", "g1", 3),
++            ("evicted", "g2", 5),
++        ]
++        trained = events[0]
++        assert trained["prompt_id"] == main[0]["prompt_id"]
++        assert trained["pass"] == 1 and trained["train_step"] == 6
++        assert trained["task_name"] == "clean2-dapo_clean"
++
++    def test_an_aborted_group_has_only_an_event(self, tmp_path):
++        manager = _manager(tmp_path)
++        manager._inflight_samples["g9"] = {
++            "task_name": "clean2-numina_clean",
++            "message_log": [{"role": "user", "content": "z"}],
++            "extra_env_info": None,
++        }
++        manager.log_aborted_groups({"g9": 0}, version=5)
++        assert _rows(tmp_path / "prompt_groups.jsonl") == []
++        (event,) = _rows(tmp_path / "prompt_group_events.jsonl")
++        assert event["event"] == "aborted" and event["age"] == 5
++        assert event["prompt_id"] == prompt_id(
++            "clean2-numina_clean", [{"role": "user", "content": "z"}]
++        )
++        assert event["pass"] is None
++
++    def test_events_do_not_change_pass_counts(self, tmp_path):
++        manager = _manager(tmp_path)
++        for gid in ("g1", "g2"):
++            manager._log_prompt_group(
++                _record("x"), target_step=None, kept=True, start_version=0,
++                end_version=1, group_id=gid,
++            )
++            manager.log_group_events("trained", {gid: 0}, version=2)
++        restarted = PromptGroupLog(str(tmp_path / "prompt_groups.jsonl"))
++        restarted._restore()
++        assert list(restarted._passes.values()) == [2]
++        # Both kept groups have their event, so none is waiting for one.
++        assert restarted._live == {}
++
++    def test_a_restart_restores_the_groups_waiting_for_an_event(self, tmp_path):
++        first = _manager(tmp_path)
++        first._log_prompt_group(
++            _record("x"), target_step=None, kept=True, start_version=0,
++            end_version=1, group_id="g1",
++        )
++        first._log_prompt_group(
++            _record("y"), target_step=None, kept=True, start_version=0,
++            end_version=1, group_id="g2",
++        )
++        first.log_group_events("trained", {"g1": 0}, version=2)
++        second = _manager(tmp_path)
++        second.log_group_events("trained", {"g2": 0}, version=3)
++        events = _rows(tmp_path / "prompt_group_events.jsonl")
++        assert events[-1]["prompt_id"] == prompt_id(
++            "clean2-dapo_clean", [{"role": "user", "content": "y"}]
++        )
++
++    def test_unstamped_groups_count_for_their_weight_version(self, tmp_path):
++        manager = _manager(tmp_path, unstamped=True)
++        manager._weight_version = 7
++        manager.record_group_rewards(
++            None, [1.0, 0.0], replacement_index=0, zero_variance=False
++        )
++        manager._log_prompt_group(
++            _record("x"), target_step=None, kept=True, start_version=5,
++            end_version=7, group_id="g1",
++        )
++        manager._log_prompt_group(
++            _record("y", rewards=(0.0, 0.0)), target_step=None, kept=False,
++            start_version=6, end_version=7, group_id="g2",
++        )
++        metrics = manager.drain_step_reward_metrics(7)
++        assert metrics["generated_prompt_groups"] == 1.0
++        assert metrics["dynamic_sampling/clean2-dapo_clean/kept_groups"] == 1.0
++        assert metrics["dynamic_sampling/clean2-dapo_clean/dropped_groups"] == 1.0
++
++    def test_stamped_runs_count_as_before(self, tmp_path):
++        manager = _manager(tmp_path, unstamped=False)
++        manager.record_group_rewards(
++            None, [1.0, 0.0], replacement_index=0, zero_variance=False
++        )
++        assert manager._step_rewards == {}
++        manager._log_prompt_group(
++            _record("x"), target_step=None, kept=True, start_version=5,
++            end_version=7, group_id="g1",
++        )
++        assert "dynamic_sampling/clean2-dapo_clean/kept_groups" not in (
++            manager.drain_step_reward_metrics(7)
++        )
+-- 
+2.43.0
+

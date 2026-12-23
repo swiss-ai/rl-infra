@@ -1,0 +1,42 @@
+From 2f2eb0a3d1886a73b7a646d6a90302f042c3f37f Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Fri, 18 Dec 2026 17:49:45 +0100
+Subject: [PATCH 81/86] Single controller: environment token_ids for
+ observations in native multi-turn rollouts
+
+The ScienceWorld environment (patch 0064) encodes its observations as Apertus 2 input frames and passes them as token_ids, which the legacy rollouts use (rollouts._tokenize_observation); tokenizing the text could turn payload into control tokens. The single controller's native multi-turn rollouts tokenized the text always; they now take the same helper.
+---
+ nemo_rl/experience/rollout_manager.py | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/nemo_rl/experience/rollout_manager.py b/nemo_rl/experience/rollout_manager.py
+index 16dde6fe7..e0dcd2376 100644
+--- a/nemo_rl/experience/rollout_manager.py
++++ b/nemo_rl/experience/rollout_manager.py
+@@ -100,6 +100,7 @@ from nemo_rl.experience.rollouts import (
+     _find_routed_experts_template,
+     _nemo_gym_group_metrics,
+     _tensorize_by_key,
++    _tokenize_observation,
+     apply_reward_penalties,
+     attach_static_multimodal_payload,
+     calculate_rewards,
+@@ -804,9 +805,12 @@ class AsyncRolloutImpl:
+             total_reward += float(env_output.rewards[0].item())
+             terminated = env_output.terminateds[0].item()
+             env_obs_content = env_output.observations[0]["content"]
+-            tokenized_obs = self._tokenizer(
+-                env_obs_content, return_tensors="pt", add_special_tokens=False
+-            ).input_ids[0]
++            # An environment that encodes its own input frames (ScienceWorld in the
++            # Apertus 2 format) passes token_ids; others are tokenized as text, as
++            # the legacy rollouts do (rollouts._tokenize_observation).
++            tokenized_obs = _tokenize_observation(
++                env_output.observations[0], self._tokenizer
++            )
+ 
+             # Check for sequence length overflow
+             if (
+-- 
+2.43.0
+

@@ -1,0 +1,281 @@
+From 71f0b6b0970129f7d4573e7d27867cdec405cdfd Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Fri, 18 Dec 2026 17:42:39 +0100
+Subject: [PATCH 78/86] Single controller: validation with grpo.validate
+ between steps
+
+The single-controller path refused grpo.val_period, val_at_start and val_at_end. It
+now validates as async_grpo_train does: grpo.validate on the generator after the
+step's refit and checkpoint (the order of checkpointing.save_before_validation),
+at step 0 for val_at_start and after the last step for val_at_end, by the legacy
+rule (val_period, val_start_at). New training rollouts wait while it runs; those in
+flight go on, with their request deadlines suspended. validate runs its own event
+loop, so it runs in a thread; the stall watchdog counts the pass as progress.
+
+The metrics and rollouts are the legacy loop's (accuracy per dataset, Apertus 2
+frame counts, pass@k, val_data_step<N>.jsonl), logged under validation/ and
+timing/validation/, so the two loops validate alike. setup_single_controller builds
+the validation dataloader from data.validation and passes it with the validation
+environments, the tokenizer and the processor to the actor. Validation is refused
+with NeMo Gym, colocated generation and PPO.
+
+Upstream NVIDIA-NeMo/RL #5423 adds validation of its own after this pin; it drains
+the training rollouts in flight before each validation and depends on a month of
+single-controller changes.
+---
+ examples/run_grpo_single_controller.py        |  2 +-
+ nemo_rl/algorithms/single_controller.py       | 79 ++++++++++++++++++-
+ .../single_controller_utils/setup.py          | 49 +++++++++++-
+ 3 files changed, 125 insertions(+), 5 deletions(-)
+
+diff --git a/examples/run_grpo_single_controller.py b/examples/run_grpo_single_controller.py
+index 662635db4..d14cf14fc 100644
+--- a/examples/run_grpo_single_controller.py
++++ b/examples/run_grpo_single_controller.py
+@@ -230,7 +230,7 @@ def main() -> None:
+         if actor_args is not None:
+             # Drain env actors before generation to avoid in-flight requests
+             # during shutdown.
+-            shutdown_environments(actor_args.env_handles)
++            shutdown_environments(actor_args.env_handles, actor_args.val_env_handles)
+ 
+             teacher_worker_groups = (
+                 getattr(actor_args, "teacher_worker_groups", None) or {}
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index 6a3e8c56a..c13119394 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -83,6 +83,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
+     TransactionalAdmissionSampler,
+     create_sampler,
+ )
++from nemo_rl.algorithms.grpo import validate as grpo_validate
+ from nemo_rl.algorithms.grpo import (
+     GRPOConfig,
+     GRPOSaveState,
+@@ -368,6 +369,13 @@ class SingleControllerActor:
+     _skip_zero_advantage_groups: bool = False
+     _untrained_rows: int = 0
+     _untrained_valid_counts: tuple[float, float] = (0.0, 0.0)
++    # Validation by grpo.validate (None without it); declared on the class for the same
++    # reason, so an instance built without __init__ trains without validating.
++    _val_dataloader: Any = None
++    _val_env_handles: Optional[dict[str, Any]] = None
++    _val_tokenizer: Any = None
++    _val_processor: Any = None
++    _validation_in_progress: bool = False
+ 
+     # Declared on the class for the same reason, and because every pump reaches
+     # for it: ``None`` makes ``managed_span`` fall back to the process-global
+@@ -525,6 +533,12 @@ class SingleControllerActor:
+         self._trainer: TQPolicy = actor_args.trainer_handle
+         self._value: Optional[TQValue] = getattr(actor_args, "value_handle", None)
+         self._dataloader = actor_args.dataloader
++        # Validation by grpo.validate, as async_grpo_train runs it (None without it).
++        self._val_dataloader = getattr(actor_args, "val_dataloader", None)
++        self._val_env_handles = getattr(actor_args, "val_env_handles", None)
++        self._val_tokenizer = getattr(actor_args, "tokenizer", None)
++        self._val_processor = getattr(actor_args, "processor", None)
++        self._validation_in_progress = False
+         self._weight_synchronizer = actor_args.weight_synchronizer
+         self._advantage_estimator = actor_args.advantage_estimator
+         # Built driver-side so the actors attach their TQ clients before this
+@@ -893,6 +907,14 @@ class SingleControllerActor:
+             await self._sync_weights()
+         self._rollout_manager.set_weight_version(self._trainer_version)
+ 
++        # grpo.val_at_start: the starting weights, before any rollout is dispatched.
++        if (
++            self._val_dataloader is not None
++            and self._algo_cfg.val_at_start
++            and self._train_steps == 0
++        ):
++            await self._run_validation(0)
++
+         if await self._rollout_restorer.restore():
+             self._rollout_recovery_enabled = True
+ 
+@@ -3639,6 +3661,12 @@ class SingleControllerActor:
+                                 self._rollout_permitted.set()
+                                 self._rollout_manager.resume_request_deadlines()
+ 
++                # Validation of the step's weights after its checkpoint, as
++                # async_grpo_train with checkpointing.save_before_validation.
++                if self._should_validate(self._train_steps, is_last_step):
++                    with self._timer.time("validation"):
++                        await self._run_validation(self._train_steps)
++
+             timing_metrics: dict[str, float] = self._timer.get_timing_metrics(
+                 reduction_op="sum"
+             )  # type: ignore
+@@ -3716,6 +3744,54 @@ class SingleControllerActor:
+                 break
+         await self._finish_pending_save(blocking=True)
+ 
++    def _should_validate(self, step: int, is_last_step: bool) -> bool:
++        """Whether the step just trained is validated, by async_grpo_train's rule.
++
++        ``step`` is 1-indexed (the legacy loop's ``step + 1``).
++        """
++        cfg = self._algo_cfg
++        if self._val_dataloader is None or not isinstance(cfg, GRPOConfig):
++            return False
++        periodic = (
++            cfg.val_period > 0
++            and step >= cfg.val_start_at
++            and step % cfg.val_period == 0
++        )
++        return periodic or (cfg.val_at_end and is_last_step)
++
++    async def _run_validation(self, step: int) -> dict[str, Any]:
++        """Validate the generator's current weights with grpo.validate and log the result.
++
++        As async_grpo_train does it: no training rollout is dispatched while it runs,
++        and those in flight go on (their request deadlines are suspended). The metrics
++        are the legacy loop's (accuracy per dataset, Apertus 2 frame counts, pass@k),
++        and its native rollouts are the legacy ones. grpo.validate runs its own event
++        loop (asyncio.run), hence the thread. The stall watchdog counts the pass as
++        progress.
++        """
++        self._validation_in_progress = True
++        self._rollout_permitted.clear()
++        self._rollout_manager.suspend_request_deadlines("validation")
++        try:
++            val_metrics, validation_timings = await asyncio.to_thread(
++                grpo_validate,
++                self._gen,
++                self._val_dataloader,
++                self._val_tokenizer,
++                self._val_env_handles,
++                step=step,
++                master_config=self._master_config,
++                logger=self._logger,
++                processor=self._val_processor,
++            )
++        finally:
++            self._rollout_manager.resume_request_deadlines("validation")
++            self._rollout_permitted.set()
++            self._validation_in_progress = False
++        self._logger.log_metrics(validation_timings, step, prefix="timing/validation")
++        self._logger.log_metrics(val_metrics, step, prefix="validation")
++        return val_metrics
++
+     async def _stall_watchdog_pump(self) -> None:
+         """Report rollout health, and detect stalls nothing else catches.
+ 
+@@ -3745,7 +3821,8 @@ class SingleControllerActor:
+ 
+             stats = self._rollout_manager.stats
+             progress = (stats.committed, self._train_steps)
+-            if progress != last_progress:
++            # A validation pass trains nothing and may commit nothing for a long time.
++            if progress != last_progress or self._validation_in_progress:
+                 last_progress = progress
+                 last_progress_at = now
+             idle_s = now - last_progress_at
+diff --git a/nemo_rl/algorithms/single_controller_utils/setup.py b/nemo_rl/algorithms/single_controller_utils/setup.py
+index d09223f3d..e79852d8c 100644
+--- a/nemo_rl/algorithms/single_controller_utils/setup.py
++++ b/nemo_rl/algorithms/single_controller_utils/setup.py
+@@ -216,6 +216,11 @@ class SingleControllerActorArgs:
+     value_loss_fn: Optional[LossFunction] = None
+     ppo_group_multiple: int = 1
+     ppo_min_remaining_groups: int = 0
++    # Validation by grpo.validate between steps; None without validation.
++    val_dataloader: Optional[StatefulDataLoader] = None
++    val_env_handles: Optional[dict[str, EnvironmentInterface]] = None
++    tokenizer: Any = None
++    processor: Any = None
+ 
+ 
+ def _maybe_restore_native_data_plane_checkpoint(
+@@ -1250,10 +1255,20 @@ def setup_single_controller(
+ 
+         check_nccl_reshard_refit_support(master_config)
+ 
+-    if algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end:
++    # Validation runs grpo.validate between steps (SingleControllerActor._run_validation):
++    # native environments on vLLM of its own.
++    validation_enabled = bool(
++        algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
++    )
++    if validation_enabled and (
++        should_use_nemo_gym(master_config)
++        or generation_config["colocated"]["enabled"]
++        or not isinstance(algo_cfg, GRPOConfig)
++    ):
+         raise NotImplementedError(
+-            "SingleController doesn't support validation now, will support "
+-            "later. Set val_period=0, val_at_start=false, val_at_end=false."
++            "SingleController validation runs GRPO with native environments on "
++            "non-colocated generation only. Set val_period=0, val_at_start=false, "
++            "val_at_end=false."
+         )
+     if dp_config is None or not dp_config.get("enabled", False):
+         raise ValueError(
+@@ -1700,6 +1715,9 @@ def setup_single_controller(
+     # Backend settings checks are pure config: run them before anything builds.
+     resolve_generation_class(generation_config).validate_settings(master_config)
+ 
++    # The validation dataset and environments _load_training_data finds (native path).
++    val_data: dict[str, Any] = {}
++
+     def _load_training_data() -> tuple[
+         Any,
+         Any,
+@@ -1735,6 +1753,7 @@ def setup_single_controller(
+             train_dataset, val_dataset, train_env_handles, _val_env_handles = (
+                 response_data
+             )
++            val_data["env_handles"] = _val_env_handles
+ 
+         def _train_dataloader(task_dataset: Any, batch_size: int) -> StatefulDataLoader:
+             return StatefulDataLoader(
+@@ -1799,6 +1818,7 @@ def setup_single_controller(
+                 )
+ 
+         _clamp_max_num_steps(master_config, train_dataloader)
++        val_data["dataset"] = val_dataset
+         return train_dataset, val_dataset, train_env_handles, train_dataloader
+ 
+     # Loading a large dataset is minutes of single-threaded parsing on the driver,
+@@ -2555,6 +2575,25 @@ def setup_single_controller(
+     print_setup_timing_summary(setup_timing_metrics)
+ 
+     # Build actor args and return
++    val_dataloader: Optional[StatefulDataLoader] = None
++    if validation_enabled:
++        val_dataset = val_data.get("dataset")
++        if val_dataset is None or len(val_dataset) == 0:
++            raise ValueError(
++                "SingleController validation needs a nonempty validation dataset "
++                "(data.validation)"
++            )
++        val_dataloader = StatefulDataLoader(
++            val_dataset,
++            batch_size=algo_cfg.val_batch_size,
++            shuffle=False,
++            collate_fn=rl_collate_fn,
++            num_workers=data_config["num_workers"],
++        )
++        print(
++            f"  ✓ Validation dataloader loaded with {len(val_dataset)} samples",
++            flush=True,
++        )
+     actor_args = SingleControllerActorArgs(
+         gen_handle=generation,
+         trainer_handle=trainer,
+@@ -2581,6 +2620,10 @@ def setup_single_controller(
+         advantage_actors=advantage_actors,
+         fleet_monitor=fleet_monitor,
+         generation_router=generation_router,
++        val_dataloader=val_dataloader,
++        val_env_handles=val_data.get("env_handles") if validation_enabled else None,
++        tokenizer=tokenizer,
++        processor=processor,
+         teacher_worker_groups=teacher_worker_groups,
+         alias_to_group_alias=alias_to_group_alias,
+         # PPO extras
+-- 
+2.43.0
+
