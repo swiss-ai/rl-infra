@@ -1,0 +1,4 @@
+# Chonk SFT v0.3 (iteration 17,903, trained at 131,072 tokens; swiss-ai/apertus-program#1349): chonk-sftv02.yaml with
+# the new checkpoint (same architecture, tokenizer and message format).
+defaults: chonk-sftv02.yaml
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903

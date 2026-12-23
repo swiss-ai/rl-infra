@@ -1,0 +1,968 @@
+From c10c81607472bf379fc246fbbc1fb30faff4519d Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Tue, 22 Dec 2026 22:38:26 +0100
+Subject: [PATCH 86/86] Single controller: adaptive AIMD in-flight prompt
+ concurrency from vLLM telemetry
+
+Adds an optional async_rl.adaptive_inflight controller that replaces the fixed
+max_inflight_prompts semaphore with a resizable AdaptiveInflightGate driven by
+live vLLM KV-cache usage, waiting-queue depth per engine, and preemption
+counters. Starts at min(max_inflight_prompts, 2 * min_inflight_prompts) (or an
+explicit initial_inflight_prompts), ramps up additively when at capacity with
+headroom, backs off multiplicatively on preemptions or KV/waiting pressure, and
+holds steady during refit pauses. Disabled by default.
+
+Tests: tests/unit/single_controller/test_adaptive_inflight.py.
+---
+ nemo_rl/algorithms/single_controller.py       | 130 ++++++-
+ .../adaptive_inflight.py                      | 257 +++++++++++++
+ .../single_controller_utils/config.py         | 107 ++++++
+ .../test_adaptive_inflight.py                 | 348 ++++++++++++++++++
+ 4 files changed, 839 insertions(+), 3 deletions(-)
+ create mode 100644 nemo_rl/algorithms/single_controller_utils/adaptive_inflight.py
+ create mode 100644 tests/unit/single_controller/test_adaptive_inflight.py
+
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index e0caf4e8a..f2fa5aca6 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -129,6 +129,10 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
+     rows_to_train,
+     split_meta_by_prompt_group,
+ )
++from nemo_rl.algorithms.single_controller_utils.adaptive_inflight import (
++    AdaptiveInflightController,
++    AdaptiveInflightGate,
++)
+ from nemo_rl.algorithms.single_controller_utils.config import (
+     AdvantageConfig,
+     MasterConfig,
+@@ -679,6 +683,28 @@ class SingleControllerActor:
+         self._throughput_preemptions_by_worker: Optional[dict[int, int]] = None
+         self._throughput_rollout_counters: Optional[dict[str, int]] = None
+         self._rollout_telemetry_lock = asyncio.Lock()
++        self._adaptive_inflight_gate: Optional[AdaptiveInflightGate] = None
++        self._adaptive_inflight_controller: Optional[AdaptiveInflightController] = None
++        adaptive_cfg = getattr(self._async_cfg, "adaptive_inflight", None)
++        if adaptive_cfg is not None and adaptive_cfg.enabled:
++            max_limit = int(self._async_cfg.max_inflight_prompts)
++            raw_min = (
++                adaptive_cfg.min_inflight_prompts
++                if adaptive_cfg.min_inflight_prompts is not None
++                else self._algo_cfg.num_prompts_per_step
++            )
++            min_limit = max(1, min(max_limit, int(raw_min)))
++            initial_limit = (
++                int(adaptive_cfg.initial_inflight_prompts)
++                if adaptive_cfg.initial_inflight_prompts is not None
++                else min(max_limit, max(min_limit, 2 * min_limit))
++            )
++            self._adaptive_inflight_gate = AdaptiveInflightGate(
++                initial_limit, min_limit=min_limit, max_limit=max_limit
++            )
++            self._adaptive_inflight_controller = AdaptiveInflightController(
++                adaptive_cfg, self._adaptive_inflight_gate
++            )
+         self._rollout_completion_durations_s: deque[float] = deque(maxlen=10_000)
+         self._rollout_queue_wait_durations_s: deque[float] = deque(maxlen=10_000)
+ 
+@@ -981,6 +1007,13 @@ class SingleControllerActor:
+         )
+         if probe_task is not None:
+             tasks.append(probe_task)
++        adaptive_inflight_task = (
++            asyncio.create_task(self._adaptive_inflight_pump())
++            if getattr(self, "_adaptive_inflight_controller", None) is not None
++            else None
++        )
++        if adaptive_inflight_task is not None:
++            tasks.append(adaptive_inflight_task)
+         try:
+             done, _ = await asyncio.wait(
+                 set(tasks), return_when=asyncio.FIRST_COMPLETED
+@@ -1007,6 +1040,13 @@ class SingleControllerActor:
+             ):
+                 # Loops forever like the watchdog, so finishing at all means it raised.
+                 await probe_task
++            if (
++                not stop_after_rollout_checkpoint
++                and adaptive_inflight_task is not None
++                and adaptive_inflight_task in done
++            ):
++                # Loops forever like the watchdog, so finishing at all means it raised.
++                await adaptive_inflight_task
+             if rollout_telemetry_task is not None and rollout_telemetry_task in done:
+                 # This pump has no normal return path. Awaiting it propagates the
+                 # exception, including one concurrent with an orderly checkpoint stop.
+@@ -1771,7 +1811,12 @@ class SingleControllerActor:
+         Once every epoch is done, whatever is left in the spare pool is dispatched as
+         ordinary steps rather than discarded (see _drain_reserve_into_steps).
+         """
+-        sem = asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
++        adaptive_gate = getattr(self, "_adaptive_inflight_gate", None)
++        sem: Any = (
++            adaptive_gate
++            if adaptive_gate is not None
++            else asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
++        )
+         self._rollout_exhausted.clear()
+         print("rollout_pump: starting", flush=True)
+ 
+@@ -2140,7 +2185,7 @@ class SingleControllerActor:
+                     )
+                     self._rollout_runtime.filtered_reserve.append(prompt)
+ 
+-        async def wait_with_maybe_refill(lock: asyncio.Semaphore) -> None:
++        async def wait_with_maybe_refill(lock: Any) -> None:
+             if self._dynamic_sampling_enabled:
+                 while lock.locked():
+                     await maybe_refill()
+@@ -4556,6 +4601,79 @@ class SingleControllerActor:
+             self._rollout_runtime.finalizer_metrics_by_group.pop(group_id, None)
+             self._rollout_runtime.finalizer_rewards_by_group.pop(group_id, None)
+ 
++    async def _adaptive_inflight_pump(self) -> None:
++        """Adjust the rollout pump's in-flight concurrency cap from vLLM telemetry."""
++        controller = getattr(self, "_adaptive_inflight_controller", None)
++        if controller is None:
++            raise RuntimeError("adaptive inflight pump started while disabled")
++        adaptive_cfg = self._async_cfg.adaptive_inflight
++        print(
++            f"adaptive_inflight: enabled initial={controller.gate.limit} "
++            f"range=[{controller.gate.min_limit}, {controller.gate.max_limit}] "
++            f"kv=[{adaptive_cfg.kv_low:.2f}, {adaptive_cfg.kv_high:.2f}] "
++            f"kv_max={adaptive_cfg.kv_max_high:.2f} "
++            f"wait_per_engine={adaptive_cfg.max_waiting_per_engine:g} "
++            f"poll={adaptive_cfg.poll_interval_s:g}s",
++            flush=True,
++        )
++        while True:
++            await asyncio.sleep(adaptive_cfg.poll_interval_s)
++            await self._step_adaptive_inflight()
++
++    async def _step_adaptive_inflight(self) -> tuple[int, str]:
++        """Run one poll-and-update cycle of the adaptive in-flight controller."""
++        controller = getattr(self, "_adaptive_inflight_controller", None)
++        if controller is None:
++            return int(self._async_cfg.max_inflight_prompts), "disabled"
++        drain = getattr(self._gen, "drain_latest_logger_metrics", None)
++        if drain is None:
++            return controller.gate.limit, "no_metrics"
++        try:
++            generation_metrics = await asyncio.to_thread(drain)
++        except Exception as error:
++            warnings.warn(
++                "Adaptive inflight failed to poll generation telemetry: "
++                f"{type(error).__name__}: {error}",
++                stacklevel=2,
++            )
++            return controller.gate.limit, "poll_error"
++
++        signals = controller.extract_signals(generation_metrics)
++        old_limit = controller.gate.limit
++        at_capacity = (
++            controller.gate.in_use >= old_limit or self._rollout_slot_waiters > 0
++        )
++        generation_paused = not self._rollout_permitted.is_set()
++        new_limit, reason = controller.step(
++            signals,
++            at_capacity=at_capacity,
++            generation_paused=generation_paused,
++        )
++        if new_limit != old_limit:
++            kv_mean_s = (
++                f"{signals.kv_usage_mean:.3f}"
++                if signals.kv_usage_mean is not None
++                else "n/a"
++            )
++            kv_max_s = (
++                f"{signals.kv_usage_max:.3f}"
++                if signals.kv_usage_max is not None
++                else "n/a"
++            )
++            wait_s = (
++                f"{signals.waiting_per_engine:.1f}"
++                if signals.waiting_per_engine is not None
++                else "n/a"
++            )
++            print(
++                f"adaptive_inflight: limit {old_limit} -> {new_limit} "
++                f"({reason}, kv_mean={kv_mean_s}, kv_max={kv_max_s}, "
++                f"wait/eng={wait_s}, preempt={signals.preemptions_delta}, "
++                f"in_use={controller.gate.in_use})",
++                flush=True,
++            )
++        return new_limit, reason
++
+     async def _rollout_telemetry_pump(self) -> None:
+         """Sample generation and publication throughput at a fixed cadence."""
+         interval_s = self._master_config.rollout_checkpointing.telemetry_interval_s
+@@ -4650,9 +4768,15 @@ class SingleControllerActor:
+         if running:
+             metrics["vllm_requests_running"] = sum(running.values())
+         if waiting:
+-            metrics["vllm_requests_waiting"] = sum(waiting.values())
++            waiting_total = sum(waiting.values())
++            metrics["vllm_requests_waiting"] = waiting_total
++            metrics["vllm_requests_waiting_per_engine"] = waiting_total / len(waiting)
+         if kv_usage:
+             metrics["vllm_kv_cache_usage_mean"] = sum(kv_usage.values()) / len(kv_usage)
++            metrics["vllm_kv_cache_usage_max"] = max(kv_usage.values())
++        adaptive_gate = getattr(self, "_adaptive_inflight_gate", None)
++        if adaptive_gate is not None:
++            metrics["controller_effective_inflight_limit"] = float(adaptive_gate.limit)
+         preempted_values = _latest_generation_values(
+             generation_metrics, "num_preemptions"
+         )
+diff --git a/nemo_rl/algorithms/single_controller_utils/adaptive_inflight.py b/nemo_rl/algorithms/single_controller_utils/adaptive_inflight.py
+new file mode 100644
+index 000000000..bfdef40a9
+--- /dev/null
++++ b/nemo_rl/algorithms/single_controller_utils/adaptive_inflight.py
+@@ -0,0 +1,257 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Adaptive AIMD concurrency limiter for the single controller rollout pump.
++
++Replaces a static ``max_inflight_prompts`` cap with a resizable gate driven by
++live vLLM KV-cache occupancy, waiting-queue depth, and preemption counters so
++that one configuration adapts cleanly across experts with different response
++lengths, KV dtypes, and multi-turn environment idle times.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from collections import deque
++from dataclasses import dataclass
++from typing import Any, Mapping, Optional, Protocol
++
++
++class AdaptiveInflightPolicy(Protocol):
++    poll_interval_s: float
++    kv_low: float
++    kv_high: float
++    kv_max_high: float
++    max_waiting_per_engine: float
++    ramp_max_waiting_per_engine: float
++    increase_fraction: float
++    min_increase_step: int
++    decrease_factor: float
++
++
++class AdaptiveInflightGate:
++    """Dynamic-limit concurrency gate compatible with asyncio.Semaphore usage.
++
++    Implements ``acquire()``, ``release()``, and ``locked()`` so it drops into
++    ``_rollout_pump`` without changing the dispatch loop. Waiters are woken in
++    FIFO order and cancellations never leak permits.
++    """
++
++    def __init__(
++        self, initial_limit: int, *, min_limit: int, max_limit: int
++    ) -> None:
++        if min_limit < 1 or max_limit < min_limit:
++            raise ValueError(
++                f"Invalid AdaptiveInflightGate bounds: min_limit={min_limit}, max_limit={max_limit}"
++            )
++        self._min_limit = int(min_limit)
++        self._max_limit = int(max_limit)
++        self._limit = max(self._min_limit, min(self._max_limit, int(initial_limit)))
++        self._in_use = 0
++        self._waiters: deque[asyncio.Future[None]] = deque()
++
++    @property
++    def limit(self) -> int:
++        return self._limit
++
++    @property
++    def min_limit(self) -> int:
++        return self._min_limit
++
++    @property
++    def max_limit(self) -> int:
++        return self._max_limit
++
++    @property
++    def in_use(self) -> int:
++        return self._in_use
++
++    def locked(self) -> bool:
++        return self._in_use >= self._limit
++
++    def _wake_up_next(self) -> None:
++        while self._waiters and self._in_use < self._limit:
++            fut = self._waiters.popleft()
++            if not fut.done():
++                self._in_use += 1
++                fut.set_result(None)
++
++    async def acquire(self) -> bool:
++        while self._waiters and self._waiters[0].done():
++            self._waiters.popleft()
++        if not self._waiters and self._in_use < self._limit:
++            self._in_use += 1
++            return True
++        fut = asyncio.get_running_loop().create_future()
++        self._waiters.append(fut)
++        try:
++            await fut
++        except BaseException:
++            if fut.done() and not fut.cancelled():
++                # A permit was transferred right before cancellation; hand it back.
++                self.release()
++            else:
++                try:
++                    self._waiters.remove(fut)
++                except ValueError:
++                    pass
++            raise
++        return True
++
++    def release(self) -> None:
++        if self._in_use <= 0:
++            raise ValueError("AdaptiveInflightGate released too many times")
++        self._in_use -= 1
++        self._wake_up_next()
++
++    def set_limit(self, new_limit: int) -> int:
++        clamped = max(self._min_limit, min(self._max_limit, int(new_limit)))
++        self._limit = clamped
++        self._wake_up_next()
++        return clamped
++
++
++@dataclass(frozen=True)
++class AdaptiveInflightSignals:
++    num_engines: int
++    kv_usage_mean: Optional[float]
++    kv_usage_max: Optional[float]
++    waiting_total: Optional[float]
++    waiting_per_engine: Optional[float]
++    preemptions_delta: int
++
++
++def _latest_worker_values(
++    generation_metrics: Mapping[Any, Any], metric_name: str
++) -> dict[Any, float]:
++    values: dict[Any, float] = {}
++    for worker_id, worker_metrics in generation_metrics.items():
++        if not isinstance(worker_metrics, Mapping):
++            continue
++        samples = worker_metrics.get(metric_name)
++        if not samples:
++            continue
++        last = samples[-1]
++        if isinstance(last, (tuple, list)) and len(last) >= 2:
++            raw = last[1]
++        else:
++            raw = last
++        if isinstance(raw, (int, float)):
++            values[worker_id] = float(raw)
++    return values
++
++
++class AdaptiveInflightController:
++    """AIMD controller that tunes an AdaptiveInflightGate from vLLM telemetry."""
++
++    def __init__(
++        self, cfg: AdaptiveInflightPolicy, gate: AdaptiveInflightGate
++    ) -> None:
++        self._cfg = cfg
++        self._gate = gate
++        self._prev_preemptions_by_worker: Optional[dict[Any, int]] = None
++
++    @property
++    def gate(self) -> AdaptiveInflightGate:
++        return self._gate
++
++    def extract_signals(
++        self, generation_metrics: Mapping[Any, Any]
++    ) -> AdaptiveInflightSignals:
++        running = _latest_worker_values(generation_metrics, "inflight_batch_sizes")
++        waiting = _latest_worker_values(generation_metrics, "num_pending_samples")
++        kv_usage = _latest_worker_values(generation_metrics, "kv_cache_usage_perc")
++        preempt_vals = _latest_worker_values(generation_metrics, "num_preemptions")
++
++        num_engines = max(len(running), len(waiting), len(kv_usage))
++        kv_mean = (sum(kv_usage.values()) / len(kv_usage)) if kv_usage else None
++        kv_max = max(kv_usage.values()) if kv_usage else None
++        waiting_total = sum(waiting.values()) if waiting else None
++        waiting_per_engine = (
++            (waiting_total / num_engines)
++            if (waiting_total is not None and num_engines > 0)
++            else None
++        )
++
++        preemptions_delta = 0
++        if preempt_vals:
++            curr = {wid: int(val) for wid, val in preempt_vals.items()}
++            prev = self._prev_preemptions_by_worker
++            if prev is not None:
++                preemptions_delta = sum(
++                    count - prev[wid]
++                    if wid in prev and count >= prev[wid]
++                    else count
++                    for wid, count in curr.items()
++                )
++            self._prev_preemptions_by_worker = curr
++
++        return AdaptiveInflightSignals(
++            num_engines=num_engines,
++            kv_usage_mean=kv_mean,
++            kv_usage_max=kv_max,
++            waiting_total=waiting_total,
++            waiting_per_engine=waiting_per_engine,
++            preemptions_delta=preemptions_delta,
++        )
++
++    def step(
++        self,
++        signals: AdaptiveInflightSignals,
++        *,
++        at_capacity: bool,
++        generation_paused: bool,
++    ) -> tuple[int, str]:
++        if generation_paused:
++            return self._gate.limit, "paused"
++        if signals.num_engines == 0:
++            return self._gate.limit, "no_metrics"
++
++        cfg = self._cfg
++        backoff_reason: Optional[str] = None
++        if signals.preemptions_delta > 0:
++            backoff_reason = "backoff_preempt"
++        elif signals.kv_usage_max is not None and signals.kv_usage_max > cfg.kv_max_high:
++            backoff_reason = "backoff_kv_max"
++        elif signals.kv_usage_mean is not None and signals.kv_usage_mean > cfg.kv_high:
++            backoff_reason = "backoff_kv_mean"
++        elif (
++            signals.waiting_per_engine is not None
++            and signals.waiting_per_engine > cfg.max_waiting_per_engine
++        ):
++            backoff_reason = "backoff_waiting"
++
++        if backoff_reason is not None:
++            curr = self._gate.limit
++            target = int(curr * cfg.decrease_factor)
++            if target >= curr and curr > self._gate.min_limit:
++                target = curr - 1
++            return self._gate.set_limit(target), backoff_reason
++
++        if (
++            at_capacity
++            and self._gate.limit < self._gate.max_limit
++            and signals.preemptions_delta == 0
++            and (signals.kv_usage_mean is None or signals.kv_usage_mean < cfg.kv_low)
++            and (signals.kv_usage_max is None or signals.kv_usage_max < cfg.kv_max_high)
++            and (
++                signals.waiting_per_engine is None
++                or signals.waiting_per_engine <= cfg.ramp_max_waiting_per_engine
++            )
++        ):
++            step = max(
++                cfg.min_increase_step, int(self._gate.limit * cfg.increase_fraction)
++            )
++            return self._gate.set_limit(self._gate.limit + step), "ramp_up"
++
++        return self._gate.limit, "hold"
+diff --git a/nemo_rl/algorithms/single_controller_utils/config.py b/nemo_rl/algorithms/single_controller_utils/config.py
+index cba52e137..18adef4a5 100644
+--- a/nemo_rl/algorithms/single_controller_utils/config.py
++++ b/nemo_rl/algorithms/single_controller_utils/config.py
+@@ -488,6 +488,79 @@ class WatchdogConfig(BaseModel, extra="allow"):
+         return self
+ 
+ 
++class AdaptiveInflightConfig(BaseModel, extra="forbid"):
++    """AIMD dynamic in-flight prompt concurrency driven by live vLLM telemetry.
++
++    When enabled, the rollout pump starts from ``initial_inflight_prompts`` (or
++    ``min(max_inflight_prompts, 2 * min_inflight_prompts)``) and smoothly tunes
++    the effective cap between ``min_inflight_prompts`` and
++    ``async_rl.max_inflight_prompts`` based on vLLM KV-cache occupancy,
++    waiting-queue depth, and preemption counters.
++    """
++
++    enabled: bool = False
++    poll_interval_s: float = 10.0
++    min_inflight_prompts: Optional[int] = None
++    initial_inflight_prompts: Optional[int] = None
++    kv_low: float = 0.75
++    kv_high: float = 0.85
++    kv_max_high: float = 0.92
++    max_waiting_per_engine: float = 16.0
++    ramp_max_waiting_per_engine: float = 2.0
++    increase_fraction: float = 0.05
++    min_increase_step: int = 8
++    decrease_factor: float = 0.90
++
++    @model_validator(mode="after")
++    def _validate_thresholds(self) -> "AdaptiveInflightConfig":
++        if self.poll_interval_s <= 0:
++            raise ValueError(
++                f"async_rl.adaptive_inflight.poll_interval_s must be > 0 (got {self.poll_interval_s})"
++            )
++        if not (0.0 < self.kv_low < self.kv_high <= 1.0):
++            raise ValueError(
++                "async_rl.adaptive_inflight requires 0 < kv_low < kv_high <= 1.0 "
++                f"(got kv_low={self.kv_low}, kv_high={self.kv_high})"
++            )
++        if not (self.kv_high <= self.kv_max_high <= 1.0):
++            raise ValueError(
++                "async_rl.adaptive_inflight requires kv_high <= kv_max_high <= 1.0 "
++                f"(got kv_high={self.kv_high}, kv_max_high={self.kv_max_high})"
++            )
++        if self.ramp_max_waiting_per_engine < 0 or (
++            self.max_waiting_per_engine < self.ramp_max_waiting_per_engine
++        ):
++            raise ValueError(
++                "async_rl.adaptive_inflight requires 0 <= ramp_max_waiting_per_engine <= "
++                f"max_waiting_per_engine (got {self.ramp_max_waiting_per_engine}, "
++                f"{self.max_waiting_per_engine})"
++            )
++        if self.increase_fraction <= 0:
++            raise ValueError(
++                f"async_rl.adaptive_inflight.increase_fraction must be > 0 (got {self.increase_fraction})"
++            )
++        if self.min_increase_step < 1:
++            raise ValueError(
++                f"async_rl.adaptive_inflight.min_increase_step must be >= 1 (got {self.min_increase_step})"
++            )
++        if not (0.0 < self.decrease_factor < 1.0):
++            raise ValueError(
++                "async_rl.adaptive_inflight.decrease_factor must be in (0, 1) "
++                f"(got {self.decrease_factor})"
++            )
++        if self.min_inflight_prompts is not None and self.min_inflight_prompts < 1:
++            raise ValueError(
++                "async_rl.adaptive_inflight.min_inflight_prompts must be >= 1 "
++                f"(got {self.min_inflight_prompts})"
++            )
++        if self.initial_inflight_prompts is not None and self.initial_inflight_prompts < 1:
++            raise ValueError(
++                "async_rl.adaptive_inflight.initial_inflight_prompts must be >= 1 "
++                f"(got {self.initial_inflight_prompts})"
++            )
++        return self
++
++
+ class AsyncRLConfig(BaseModel, extra="allow"):
+     # Stream every consumed sample's untruncated token tensors to JSONL. Files
+     # are published only after the optimizer step completes; disabled by default.
+@@ -530,6 +603,10 @@ class AsyncRLConfig(BaseModel, extra="allow"):
+     min_groups_for_streaming_train: int = 32
+     # Cap on in-flight generate_and_push calls in the rollout pump.
+     max_inflight_prompts: int = 32
++    # Optional AIMD dynamic in-flight prompt cap driven by live vLLM telemetry.
++    adaptive_inflight: AdaptiveInflightConfig = Field(
++        default_factory=AdaptiveInflightConfig
++    )
+     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
+     max_buffered_rollouts: int = 64
+     # Enable per-rollout diagnostic prints (prompt content / completion previews).
+@@ -1604,6 +1681,36 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
+                 f"(got {algo_cfg.num_generations_per_prompt})."
+             )
+ 
++    adaptive_cfg = async_config.adaptive_inflight
++    if adaptive_cfg.enabled:
++        min_inf = (
++            adaptive_cfg.min_inflight_prompts
++            if adaptive_cfg.min_inflight_prompts is not None
++            else algo_cfg.num_prompts_per_step
++        )
++        if min_inf > async_config.max_inflight_prompts:
++            raise ValueError(
++                f"async_rl.adaptive_inflight min_inflight_prompts ({min_inf}) "
++                f"exceeds async_rl.max_inflight_prompts ({async_config.max_inflight_prompts})."
++            )
++        if adaptive_cfg.initial_inflight_prompts is not None and not (
++            min_inf <= adaptive_cfg.initial_inflight_prompts <= async_config.max_inflight_prompts
++        ):
++            raise ValueError(
++                "async_rl.adaptive_inflight.initial_inflight_prompts "
++                f"({adaptive_cfg.initial_inflight_prompts}) must lie within "
++                f"[{min_inf}, {async_config.max_inflight_prompts}]."
++            )
++        gen_cfg = master_config.policy.get("generation", {})
++        if gen_cfg.get("backend") == "vllm":
++            vllm_cfg = gen_cfg.get("vllm_cfg", {})
++            if not vllm_cfg.get("enable_vllm_metrics_logger", False):
++                raise ValueError(
++                    "async_rl.adaptive_inflight.enabled requires "
++                    "policy.generation.vllm_cfg.enable_vllm_metrics_logger: true "
++                    "so vLLM reports KV usage, waiting requests, and preemptions."
++                )
++
+     if not is_ppo_run(master_config):
+         # A value block without `ppo` is inert -- nothing builds the critic --
+         # and a config carrying one is asking for PPO by every reading except
+diff --git a/tests/unit/single_controller/test_adaptive_inflight.py b/tests/unit/single_controller/test_adaptive_inflight.py
+new file mode 100644
+index 000000000..7a94504ae
+--- /dev/null
++++ b/tests/unit/single_controller/test_adaptive_inflight.py
+@@ -0,0 +1,348 @@
++"""Unit tests for adaptive AIMD in-flight concurrency (patch 0097)."""
++
++from __future__ import annotations
++
++import asyncio
++from dataclasses import dataclass
++from types import SimpleNamespace
++
++import pytest
++
++from nemo_rl.algorithms.single_controller_utils.adaptive_inflight import (
++    AdaptiveInflightController,
++    AdaptiveInflightGate,
++    AdaptiveInflightSignals,
++)
++
++
++@dataclass
++class _Policy:
++    poll_interval_s: float = 10.0
++    kv_low: float = 0.75
++    kv_high: float = 0.85
++    kv_max_high: float = 0.92
++    max_waiting_per_engine: float = 16.0
++    ramp_max_waiting_per_engine: float = 2.0
++    increase_fraction: float = 0.05
++    min_increase_step: int = 8
++    decrease_factor: float = 0.90
++
++
++def _metrics(
++    *,
++    kv: list[float],
++    waiting: list[int] | None = None,
++    running: list[int] | None = None,
++    preemptions: list[int] | None = None,
++) -> dict[int, dict[str, list[tuple[float, float]]]]:
++    out: dict[int, dict[str, list[tuple[float, float]]]] = {}
++    n = len(kv)
++    waiting = waiting if waiting is not None else [0] * n
++    running = running if running is not None else [10] * n
++    preemptions = preemptions if preemptions is not None else [0] * n
++    for i in range(n):
++        out[i] = {
++            "kv_cache_usage_perc": [(1.0, kv[i])],
++            "num_pending_samples": [(1.0, waiting[i])],
++            "inflight_batch_sizes": [(1.0, running[i])],
++            "num_preemptions": [(1.0, preemptions[i])],
++        }
++    return out
++
++
++# ---------------------------------------------------------------------------
++# AdaptiveInflightGate tests
++# ---------------------------------------------------------------------------
++
++
++def test_gate_acquire_release_and_locked():
++    async def run():
++        gate = AdaptiveInflightGate(2, min_limit=1, max_limit=5)
++        assert not gate.locked()
++        await gate.acquire()
++        await gate.acquire()
++        assert gate.locked()
++        assert gate.in_use == 2
++
++        gate.release()
++        assert not gate.locked()
++        assert gate.in_use == 1
++        gate.release()
++        assert gate.in_use == 0
++
++        with pytest.raises(ValueError):
++            gate.release()
++
++    asyncio.run(run())
++
++
++def test_gate_increase_wakes_waiters_fifo():
++    async def run():
++        gate = AdaptiveInflightGate(1, min_limit=1, max_limit=4)
++        await gate.acquire()
++        order: list[int] = []
++
++        async def waiter(idx: int) -> None:
++            await gate.acquire()
++            order.append(idx)
++
++        t1 = asyncio.create_task(waiter(1))
++        t2 = asyncio.create_task(waiter(2))
++        t3 = asyncio.create_task(waiter(3))
++        await asyncio.sleep(0)
++        assert order == []
++
++        # Increasing limit from 1 -> 3 wakes t1 and t2 in FIFO order; t3 keeps waiting.
++        gate.set_limit(3)
++        await asyncio.sleep(0)
++        assert order == [1, 2]
++        assert gate.in_use == 3
++        assert not t3.done()
++
++        gate.release()
++        await asyncio.sleep(0)
++        assert order == [1, 2, 3]
++        assert gate.in_use == 3
++        await asyncio.gather(t1, t2, t3)
++
++    asyncio.run(run())
++
++
++def test_gate_decrease_below_in_use_blocks_until_drained():
++    async def run():
++        gate = AdaptiveInflightGate(3, min_limit=1, max_limit=5)
++        for _ in range(3):
++            await gate.acquire()
++        gate.set_limit(1)
++        assert gate.locked()
++        assert gate.in_use == 3
++
++        acquired = False
++
++        async def waiter():
++            nonlocal acquired
++            await gate.acquire()
++            acquired = True
++
++        t = asyncio.create_task(waiter())
++        await asyncio.sleep(0)
++        # Releasing 1 drops in_use to 2 (still >= limit 1) -> waiter stays blocked.
++        gate.release()
++        await asyncio.sleep(0)
++        assert not acquired
++        # Releasing a 2nd drops in_use to 1 (still >= limit 1) -> still blocked.
++        gate.release()
++        await asyncio.sleep(0)
++        assert not acquired
++        # Releasing the 3rd drops in_use to 0 (< limit 1) -> waiter wakes and takes 1.
++        gate.release()
++        await t
++        assert acquired
++        assert gate.in_use == 1
++
++    asyncio.run(run())
++
++
++def test_gate_cancellation_does_not_leak_permits():
++    async def run():
++        gate = AdaptiveInflightGate(1, min_limit=1, max_limit=3)
++        await gate.acquire()
++
++        # Case 1: cancelled while still queued.
++        t1 = asyncio.create_task(gate.acquire())
++        await asyncio.sleep(0)
++        t1.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await t1
++        assert gate.in_use == 1
++
++        # Case 2: woken by release(), then cancelled before resuming.
++        t2 = asyncio.create_task(gate.acquire())
++        t3 = asyncio.create_task(gate.acquire())
++        await asyncio.sleep(0)
++        gate.release()  # hands permit to t2
++        t2.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await t2
++        # t2 must return its permit so t3 receives it cleanly.
++        await asyncio.wait_for(t3, timeout=1.0)
++        assert gate.in_use == 1
++        gate.release()
++        assert gate.in_use == 0
++
++    asyncio.run(run())
++
++
++def test_gate_clamps_bounds():
++    gate = AdaptiveInflightGate(999, min_limit=4, max_limit=10)
++    assert gate.limit == 10
++    assert gate.set_limit(1) == 4
++    assert gate.set_limit(50) == 10
++    with pytest.raises(ValueError):
++        AdaptiveInflightGate(1, min_limit=0, max_limit=5)
++    with pytest.raises(ValueError):
++        AdaptiveInflightGate(5, min_limit=6, max_limit=5)
++
++
++# ---------------------------------------------------------------------------
++# AdaptiveInflightController AIMD tests
++# ---------------------------------------------------------------------------
++
++
++def test_controller_ramp_up_requires_at_capacity():
++    gate = AdaptiveInflightGate(100, min_limit=50, max_limit=500)
++    ctrl = AdaptiveInflightController(_Policy(), gate)
++    sig = ctrl.extract_signals(_metrics(kv=[0.40, 0.45], waiting=[0, 0]))
++
++    # Not at capacity -> hold (no idle drift).
++    limit, reason = ctrl.step(sig, at_capacity=False, generation_paused=False)
++    assert (limit, reason) == (100, "hold")
++
++    # At capacity -> additive ramp up (+max(8, 5% of 100) = +8).
++    limit, reason = ctrl.step(sig, at_capacity=True, generation_paused=False)
++    assert (limit, reason) == (108, "ramp_up")
++
++
++def test_controller_deadband_holds_steady():
++    gate = AdaptiveInflightGate(200, min_limit=50, max_limit=500)
++    ctrl = AdaptiveInflightController(_Policy(), gate)
++    sig = ctrl.extract_signals(_metrics(kv=[0.78, 0.82], waiting=[0, 2]))
++
++    limit, reason = ctrl.step(sig, at_capacity=True, generation_paused=False)
++    assert (limit, reason) == (200, "hold")
++
++
++def test_controller_backoff_triggers_and_floor():
++    gate = AdaptiveInflightGate(200, min_limit=100, max_limit=500)
++    ctrl = AdaptiveInflightController(_Policy(), gate)
++
++    # First sample sets preemption baseline (delta = 0), high kv_mean triggers backoff.
++    s1 = ctrl.extract_signals(_metrics(kv=[0.86, 0.88], preemptions=[5, 5]))
++    assert s1.preemptions_delta == 0
++    assert ctrl.step(s1, at_capacity=True, generation_paused=False) == (
++        180,
++        "backoff_kv_mean",
++    )
++
++    # High kv_max on a single hot shard triggers backoff even if mean is in deadband.
++    s2 = ctrl.extract_signals(_metrics(kv=[0.60, 0.95], preemptions=[5, 5]))
++    assert ctrl.step(s2, at_capacity=True, generation_paused=False) == (
++        162,
++        "backoff_kv_max",
++    )
++
++    # High waiting per engine triggers backoff.
++    s3 = ctrl.extract_signals(_metrics(kv=[0.70, 0.70], waiting=[20, 20], preemptions=[5, 5]))
++    assert ctrl.step(s3, at_capacity=True, generation_paused=False) == (
++        145,
++        "backoff_waiting",
++    )
++
++    # New preemptions trigger backoff (highest priority).
++    s4 = ctrl.extract_signals(_metrics(kv=[0.50, 0.50], waiting=[0, 0], preemptions=[7, 5]))
++    assert s4.preemptions_delta == 2
++    assert ctrl.step(s4, at_capacity=True, generation_paused=False) == (
++        130,
++        "backoff_preempt",
++    )
++
++    # Repeated backoffs never go below min_limit.
++    for _ in range(20):
++        s_hot = AdaptiveInflightSignals(
++            num_engines=2,
++            kv_usage_mean=0.90,
++            kv_usage_max=0.95,
++            waiting_total=0.0,
++            waiting_per_engine=0.0,
++            preemptions_delta=0,
++        )
++        ctrl.step(s_hot, at_capacity=True, generation_paused=False)
++    assert gate.limit == 100
++
++
++def test_controller_paused_and_worker_restart():
++    gate = AdaptiveInflightGate(200, min_limit=50, max_limit=500)
++    ctrl = AdaptiveInflightController(_Policy(), gate)
++
++    # Seed baseline preemptions = 10.
++    ctrl.extract_signals(_metrics(kv=[0.50], preemptions=[10]))
++    # During refit pause, even high KV / preemptions hold the limit steady.
++    s_paused = ctrl.extract_signals(_metrics(kv=[0.95], preemptions=[12]))
++    assert s_paused.preemptions_delta == 2
++    assert ctrl.step(s_paused, at_capacity=True, generation_paused=True) == (
++        200,
++        "paused",
++    )
++
++    # Worker restarts and preemption counter resets from 12 -> 3 (counted as +3).
++    s_restart = ctrl.extract_signals(_metrics(kv=[0.50], preemptions=[3]))
++    assert s_restart.preemptions_delta == 3
++    assert ctrl.step(s_restart, at_capacity=True, generation_paused=False) == (
++        180,
++        "backoff_preempt",
++    )
++
++
++# ---------------------------------------------------------------------------
++# Config validation & SingleControllerActor integration tests
++# ---------------------------------------------------------------------------
++
++
++def test_adaptive_inflight_config_validation():
++    from nemo_rl.algorithms.single_controller_utils.config import (
++        AdaptiveInflightConfig,
++    )
++
++    cfg = AdaptiveInflightConfig(enabled=True)
++    assert cfg.kv_low == 0.75
++    assert cfg.kv_high == 0.85
++
++    with pytest.raises(ValueError):
++        AdaptiveInflightConfig(enabled=True, kv_low=0.85, kv_high=0.80)
++    with pytest.raises(ValueError):
++        AdaptiveInflightConfig(enabled=True, kv_high=0.90, kv_max_high=0.85)
++    with pytest.raises(ValueError):
++        AdaptiveInflightConfig(enabled=True, decrease_factor=1.0)
++    with pytest.raises(ValueError):
++        AdaptiveInflightConfig(enabled=True, poll_interval_s=0)
++    with pytest.raises(ValueError):
++        AdaptiveInflightConfig(
++            enabled=True, ramp_max_waiting_per_engine=10.0, max_waiting_per_engine=5.0
++        )
++
++
++def test_actor_step_adaptive_inflight_updates_gate():
++    from nemo_rl.algorithms.single_controller import SingleControllerActor
++
++    async def run():
++        gate = AdaptiveInflightGate(100, min_limit=50, max_limit=500)
++        ctrl = AdaptiveInflightController(_Policy(), gate)
++
++        actor_cls = getattr(SingleControllerActor, "__ray_actor_class__", SingleControllerActor)
++        actor = object.__new__(actor_cls)
++        actor._adaptive_inflight_gate = gate
++        actor._adaptive_inflight_controller = ctrl
++        actor._async_cfg = SimpleNamespace(
++            max_inflight_prompts=500, adaptive_inflight=_Policy()
++        )
++        actor._rollout_slot_waiters = 1
++        actor._rollout_permitted = asyncio.Event()
++        actor._rollout_permitted.set()
++
++        samples = [
++            _metrics(kv=[0.50, 0.55], waiting=[0, 0]),
++            _metrics(kv=[0.88, 0.90], waiting=[0, 0]),
++        ]
++        actor._gen = SimpleNamespace(drain_latest_logger_metrics=lambda: samples.pop(0))
++
++        # Step 1: low KV + waiter present -> ramp up 100 -> 108.
++        limit1, reason1 = await actor._step_adaptive_inflight()
++        assert (limit1, reason1) == (108, "ramp_up")
++        assert gate.limit == 108
++
++        # Step 2: high KV -> back off 108 -> int(108 * 0.9) = 97.
++        limit2, reason2 = await actor._step_adaptive_inflight()
++        assert (limit2, reason2) == (97, "backoff_kv_mean")
++        assert gate.limit == 97
++
++    asyncio.run(run())
+-- 
+2.43.0
+

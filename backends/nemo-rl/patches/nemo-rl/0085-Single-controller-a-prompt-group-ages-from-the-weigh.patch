@@ -1,0 +1,447 @@
+From c4b0316a196b13f3f33b50c954276fb0a1f2c78d Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Mon, 21 Dec 2026 22:28:15 +0100
+Subject: [PATCH 85/86] Single controller: a prompt group ages from the weight
+ version vLLM held at its first generated token
+
+The vLLM worker stamps each request with the weight version it holds when the request yields its first output; the
+controller sets that version while generation is paused for a refit (and once at start). A prompt group starts at the
+earliest stamp of its rollouts: committed groups carry it to the sampler, and an in-flight group has no version until
+one of its rollouts has generated, so the stale abort skips it and aborts only groups a finished rollout proves stale.
+---
+ nemo_rl/algorithms/single_controller.py       |  23 ++++
+ nemo_rl/experience/rollout_manager.py         |  82 ++++++++++++-
+ nemo_rl/experience/rollouts.py                |  20 +++
+ .../generation/vllm/vllm_worker_async.py      |  15 ++-
+ .../experience/test_generation_start_stamp.py | 114 ++++++++++++++++++
+ tests/unit/experience/test_rollout_manager.py |   3 +-
+ 6 files changed, 253 insertions(+), 4 deletions(-)
+ create mode 100644 tests/unit/experience/test_generation_start_stamp.py
+
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index bb88c5fb8..e0caf4e8a 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -2105,6 +2105,16 @@ class SingleControllerActor:
+                 self._buffer_capacity.release()
+                 sem.release()
+ 
++        set_version = getattr(
++            getattr(self, "_gen", None), "set_rollout_weight_version", None
++        )
++        if set_version is not None:
++            # The version vLLM stamps on first tokens until the first sync (a resumed
++            # run starts at its restored version, not 0).
++            try:
++                await asyncio.to_thread(set_version, self._trainer_version)
++            except NotImplementedError:
++                pass
+         dataloader_iterator = self._iter_prompt_batches()
+ 
+         async def maybe_refill() -> None:
+@@ -4475,6 +4485,9 @@ class SingleControllerActor:
+             stale_groups: list[tuple[str, asyncio.Task[None]]] = []
+             for group_id, inflight in self._inflight_by_group_id.items():
+                 task, start_version = inflight
++                if start_version is None:
++                    # No rollout of the group has generated yet: it has no age.
++                    continue
+                 if self._sampler.should_abort_inflight(
+                     start_weight_version=start_version,
+                     current_train_weight=self._trainer_version,
+@@ -5210,6 +5223,16 @@ class SingleControllerActor:
+                     "version they began on",
+                     stacklevel=1,
+                 )
++        set_version = getattr(
++            getattr(self, "_gen", None), "set_rollout_weight_version", None
++        )
++        if set_version is not None and not self._master_config.token_capture.enabled:
++            # vLLM stamps each rollout's first token with this version (a group ages
++            # from there); set while paused, before generation runs on the new weights.
++            try:
++                await asyncio.to_thread(set_version, self._trainer_version)
++            except NotImplementedError:
++                pass
+         print("▶️ Requesting generation resume after refit", flush=True)
+         generation_resumed_after_refit = await asyncio.to_thread(
+             self._gen.resume_generation_after_refit, timeout_s=timeout_s
+diff --git a/nemo_rl/experience/rollout_manager.py b/nemo_rl/experience/rollout_manager.py
+index 5149f46eb..d51739a39 100644
+--- a/nemo_rl/experience/rollout_manager.py
++++ b/nemo_rl/experience/rollout_manager.py
+@@ -15,6 +15,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import contextvars
+ import copy
+ import enum
+ import json
+@@ -23,6 +24,7 @@ import uuid
+ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+ from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+ from dataclasses import dataclass, field
++from functools import partial
+ from typing import TYPE_CHECKING, Any, Optional, Protocol
+ 
+ import ray.exceptions
+@@ -193,6 +195,55 @@ _PARKED_REDISPATCH_BACKOFF_S = 0.5
+ _MAX_PARKED_REDISPATCH_BACKOFF_S = 5.0
+ 
+ 
++class _GenerationStartStamp:
++    """Earliest weight version at which a prompt group's rollouts began generating.
++
++    vLLM workers stamp each request with the weight version they hold at its first
++    generated token. A group's age counts from the earliest of these, not from its
++    dispatch, so time spent waiting in vLLM's queue does not age it.
++    """
++
++    __slots__ = ("version", "_listener")
++
++    def __init__(self) -> None:
++        self.version: Optional[int] = None
++        self._listener: Optional[Callable[[int], None]] = None
++
++    def listen(self, listener: Callable[[int], None]) -> None:
++        self._listener = listener
++
++    def note(self, version: int) -> None:
++        if self.version is None or version < self.version:
++            self.version = version
++            if self._listener is not None:
++                self._listener(version)
++
++
++# The stamp of the prompt group whose rollouts run in this context (set per attempt by
++# generate_and_push; sibling tasks inherit it).
++_GENERATION_START: contextvars.ContextVar[Optional[_GenerationStartStamp]] = (
++    contextvars.ContextVar("nrl_generation_start", default=None)
++)
++
++
++def _restamp_inflight(
++    registry: dict[str, Any], key: str, task: Any, version: int
++) -> None:
++    """Give an in-flight entry its group's known generation start (stale-abort input)."""
++    if key in registry:
++        registry[key] = (task, version)
++
++
++def _note_generation_start(gen_metrics: dict[str, Any]) -> None:
++    """Pass a turn's first-token weight version to its prompt group's stamp."""
++    version = gen_metrics.pop("_generation_start_weight_version", None)
++    if version is None:
++        return
++    stamp = _GENERATION_START.get()
++    if stamp is not None:
++        stamp.note(int(version))
++
++
+ def _nemo_gym_metric_namespace(row: Mapping[str, Any]) -> str:
+     """Return the best available namespace for NeMo-Gym rollout metrics."""
+     attribution_key = get_nemo_gym_attribution_key(row)
+@@ -759,6 +810,7 @@ class AsyncRolloutImpl:
+ 
+             # Check if response was truncated (hit max_tokens without stop token)
+             response_truncated = gen_metrics.pop("_response_truncated", None)
++            _note_generation_start(gen_metrics)
+             if response_truncated is not None and response_truncated[0]:
+                 truncated = True
+ 
+@@ -978,6 +1030,14 @@ class AsyncRolloutImpl:
+                 # Load-accounting metric only -- a malformed value must not fail the
+                 # rollout, but the catch stays narrow so a real error still surfaces.
+                 print(f"Error extracting gen_leader_worker_idx: {e}")
++        if "generation_start_weight_version" in output:
++            v = output["generation_start_weight_version"][0]
++            try:
++                gen_metrics["_generation_start_weight_version"] = (
++                    int(v[0]) if isinstance(v, (list, tuple)) else int(v)
++                )
++            except (IndexError, TypeError, ValueError) as e:
++                print(f"Error extracting generation_start_weight_version: {e}")
+         if "truncated" in output:
+             gen_metrics["_response_truncated"] = output["truncated"]
+ 
+@@ -2776,6 +2836,8 @@ class RolloutManager:
+         # about the prompt rather than about the fleet.
+         while infra_attempts < policy.max_infra_attempts:
+             start_version = self._weight_version
++            # Replaced by the earliest first-token version of the group's rollouts.
++            generation_start = _GenerationStartStamp()
+             # A lineage-tracked prompt reuses its durable logical ID only after the
+             # prior attempt's buffer slot was removed successfully. Ordinary callers
+             # get a fresh TQ group ID per attempt: rows a failed attempt may have
+@@ -2791,7 +2853,17 @@ class RolloutManager:
+                 if inflight_registry is not None:
+                     current_task = asyncio.current_task()
+                     assert current_task is not None
+-                    inflight_registry[tq_group_id] = (current_task, start_version)
++                    # No start version until a rollout has generated: a group still
++                    # waiting for vLLM has no age and is never aborted as stale.
++                    inflight_registry[tq_group_id] = (current_task, None)
++                    generation_start.listen(
++                        partial(
++                            _restamp_inflight,
++                            inflight_registry,
++                            tq_group_id,
++                            current_task,
++                        )
++                    )
+                 inflight_samples = getattr(self, "_inflight_samples", None)
+                 if inflight_samples is not None:
+                     inflight_samples[tq_group_id] = input_sample
+@@ -2805,7 +2877,13 @@ class RolloutManager:
+                         attempt_extra_env_info[NEMO_GYM_GROUP_ATTEMPT_KEY] = (
+                             group_attempt
+                         )
+-                    record = await self.run_rollout(attempt_input_sample)
++                    stamp_token = _GENERATION_START.set(generation_start)
++                    try:
++                        record = await self.run_rollout(attempt_input_sample)
++                    finally:
++                        _GENERATION_START.reset(stamp_token)
++                    if generation_start.version is not None:
++                        start_version = generation_start.version
+                 finally:
+                     if inflight_registry is not None:
+                         inflight_registry.pop(tq_group_id, None)
+diff --git a/nemo_rl/experience/rollouts.py b/nemo_rl/experience/rollouts.py
+index c53d0ac47..7aeeaaa39 100644
+--- a/nemo_rl/experience/rollouts.py
++++ b/nemo_rl/experience/rollouts.py
+@@ -803,6 +803,15 @@ def generate_responses(
+     }
+     _add_r3_fallback_metrics(gen_metrics, generation_outputs)
+ 
++    # The weight version vLLM held at this turn's first generated token.
++    if "generation_start_weight_version" in generation_outputs:
++        starts = [
++            int(v[0]) if isinstance(v, (list, tuple)) else int(v)
++            for v in generation_outputs["generation_start_weight_version"]
++        ]
++        if starts:
++            gen_metrics["_generation_start_weight_version"] = min(starts)
++
+     # Add response_truncated to gen_metrics for use by caller
+     if response_truncated is not None:
+         gen_metrics["_response_truncated"] = response_truncated
+@@ -966,6 +975,15 @@ async def generate_responses_async(
+         except Exception as e:
+             print(f"Error occurred while extracting gen_leader_worker_idx: {e}")
+ 
++    # The weight version vLLM held at this turn's first generated token.
++    if "generation_start_weight_version" in generation_outputs:
++        starts = [
++            int(v[0]) if isinstance(v, (list, tuple)) else int(v)
++            for v in generation_outputs["generation_start_weight_version"]
++        ]
++        if starts:
++            gen_metrics["_generation_start_weight_version"] = min(starts)
++
+     # Add response_truncated to gen_metrics for use by caller
+     if response_truncated is not None:
+         gen_metrics["_response_truncated"] = response_truncated
+@@ -1214,6 +1232,7 @@ def run_multi_turn_rollout(
+ 
+         # Record response truncation (response hit max_tokens without stop token)
+         response_truncated = gen_metrics.pop("_response_truncated", None)
++        gen_metrics.pop("_generation_start_weight_version", None)
+         if response_truncated is not None:
+             for i, global_idx in enumerate(active_indices.tolist()):
+                 if response_truncated[i]:
+@@ -1531,6 +1550,7 @@ async def run_sample_multi_turn_rollout(
+ 
+             # Check if response was truncated (hit max_tokens without stop token)
+             response_truncated = gen_metrics.pop("_response_truncated", None)
++            gen_metrics.pop("_generation_start_weight_version", None)
+             if response_truncated is not None and response_truncated[0]:
+                 truncated = True
+ 
+diff --git a/nemo_rl/models/generation/vllm/vllm_worker_async.py b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+index 241e0e439..7d0a05e81 100644
+--- a/nemo_rl/models/generation/vllm/vllm_worker_async.py
++++ b/nemo_rl/models/generation/vllm/vllm_worker_async.py
+@@ -2663,6 +2663,7 @@ class VllmAsyncGenerationWorkerImpl(
+         stop_strings: Optional[list[str]],
+         request_id: str,
+         device: torch.device,
++        start_version_sink: Optional[list[int]] = None,
+     ) -> tuple[RolloutResult, Optional[Any]]:
+         """Serve one rollout from this engine: its budget, sampling, generation and result.
+ 
+@@ -2694,6 +2695,10 @@ class VllmAsyncGenerationWorkerImpl(
+         async for output in self.llm.generate(
+             prompt=prompt, sampling_params=sampling_params, request_id=request_id
+         ):
++            if final_output is None and start_version_sink is not None:
++                # First output = first generated token: the weights this rollout
++                # starts on (the controller sets the version before each resume).
++                start_version_sink.append(self._rollout_weight_version)
+             final_output = output
+         if final_output is None:
+             raise RuntimeError(f"No output received for request {request_id}")
+@@ -2743,6 +2748,7 @@ class VllmAsyncGenerationWorkerImpl(
+         prompt = self._tokenize_prompt_with_bos(
+             format_prompt_for_vllm_generation(data, 0)
+         )
++        start_version_sink: list[int] = []
+         result, _ = await self._serve_rollout(
+             prompt,
+             prompt_token_ids=input_ids[:input_length].tolist(),
+@@ -2750,8 +2756,15 @@ class VllmAsyncGenerationWorkerImpl(
+             stop_strings=(data.get("stop_strings") or [None])[0],
+             request_id=str(uuid.uuid4()),
+             device=input_ids.device,
++            start_version_sink=start_version_sink,
+         )
+-        yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
++        output = rollout_output(result, input_ids=input_ids, input_length=input_length)
++        # The weight version at the first generated token (the current one when
++        # nothing was generated); the rollout manager ages the group from it.
++        output["generation_start_weight_version"] = [
++            start_version_sink[0] if start_version_sink else self._rollout_weight_version
++        ]
++        yield 0, output
+ 
+     async def generate_text_async(
+         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
+diff --git a/tests/unit/experience/test_generation_start_stamp.py b/tests/unit/experience/test_generation_start_stamp.py
+new file mode 100644
+index 000000000..ff396fed7
+--- /dev/null
++++ b/tests/unit/experience/test_generation_start_stamp.py
+@@ -0,0 +1,114 @@
++"""A prompt group's age counts from the weight version vLLM held at its first generated token (patch 0096)."""
++
++import asyncio
++
++from nemo_rl.experience import rollout_manager as rm
++
++
++def test_stamp_keeps_the_earliest_version_and_tells_the_listener():
++    stamp = rm._GenerationStartStamp()
++    seen = []
++    stamp.listen(seen.append)
++    stamp.note(7)
++    stamp.note(9)
++    stamp.note(5)
++    stamp.note(6)
++    assert stamp.version == 5
++    assert seen == [7, 5]
++
++
++def test_inflight_entry_has_no_age_until_a_rollout_generates():
++    registry = {"g": ("task", None)}
++    stamp = rm._GenerationStartStamp()
++    stamp.listen(lambda v: rm._restamp_inflight(registry, "g", "task", v))
++    assert registry["g"] == ("task", None)
++    stamp.note(3)
++    assert registry["g"] == ("task", 3)
++    registry.pop("g")
++    stamp.note(2)  # the entry is gone after the rollout ends: nothing is re-added
++    assert "g" not in registry
++
++
++def test_sibling_tasks_report_to_their_own_group():
++    async def rollout(version):
++        await asyncio.sleep(0.01 * version)
++        metrics = {"_generation_start_weight_version": version, "other": 1}
++        rm._note_generation_start(metrics)
++        assert "_generation_start_weight_version" not in metrics
++        assert metrics == {"other": 1}
++
++    async def group(versions):
++        stamp = rm._GenerationStartStamp()
++        token = rm._GENERATION_START.set(stamp)
++        try:
++            await asyncio.gather(*(asyncio.ensure_future(rollout(v)) for v in versions))
++        finally:
++            rm._GENERATION_START.reset(token)
++        return stamp.version
++
++    async def main():
++        return await asyncio.gather(group([4, 2, 3]), group([6, 5]))
++
++    assert asyncio.run(main()) == [2, 5]
++    assert rm._GENERATION_START.get() is None
++
++
++def test_metrics_without_a_stamp_change_nothing():
++    metrics = {"mean_generation_length": 1.0}
++    rm._note_generation_start(metrics)
++    assert metrics == {"mean_generation_length": 1.0}
++
++
++def test_native_generate_response_propagates_generation_start_stamp():
++    import torch
++    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++
++    class _FakeTokenizer:
++        pad_token_id = 0
++        name_or_path = "fake"
++
++        def decode(self, token_ids, skip_special_tokens=True):
++            return "ok"
++
++    class _FakeGen:
++        cfg = {}
++
++        def __init__(self, version_payload):
++            self._version_payload = version_payload
++
++        async def generate_async(self, data):
++            out = BatchedDataDict(
++                {
++                    "output_ids": torch.tensor([[10, 11, 12, 13]]),
++                    "unpadded_sequence_lengths": torch.tensor([4]),
++                    "generation_start_weight_version": self._version_payload,
++                }
++            )
++            yield 0, out
++
++    async def run_case(version_payload):
++        impl = object.__new__(rm.AsyncRolloutImpl)
++        impl._tokenizer = _FakeTokenizer()
++        impl._policy_generation = _FakeGen(version_payload)
++        impl._timeouts = rm.RolloutTimeouts()
++        impl._deadline_registry = None
++
++        stamp = rm._GenerationStartStamp()
++        registry = {"g1": ("task", None)}
++        stamp.listen(lambda v: rm._restamp_inflight(registry, "g1", "task", v))
++        token = rm._GENERATION_START.set(stamp)
++        try:
++            _, _, gen_metrics = await impl._generate_response(
++                [{"role": "user", "content": "hi", "token_ids": torch.tensor([10, 11])}],
++                stop_strings=None,
++            )
++            rm._note_generation_start(gen_metrics)
++        finally:
++            rm._GENERATION_START.reset(token)
++        return stamp.version, registry["g1"], gen_metrics
++
++    for payload, expected in [([3], 3), ([[4]], 4), ([(5,)], 5)]:
++        version, entry, metrics = asyncio.run(run_case(payload))
++        assert version == expected
++        assert entry == ("task", expected)
++        assert "_generation_start_weight_version" not in metrics
+diff --git a/tests/unit/experience/test_rollout_manager.py b/tests/unit/experience/test_rollout_manager.py
+index 2ea73f2e3..92681b03c 100644
+--- a/tests/unit/experience/test_rollout_manager.py
++++ b/tests/unit/experience/test_rollout_manager.py
+@@ -593,7 +593,8 @@ class TestGenerateAndPushFlow:
+             assert len(registry) == 1
+             task, start_version = next(iter(registry.values()))
+             assert task is asyncio.current_task()
+-            assert start_version == 3
++            # Patch 0096: in-flight groups stay unstamped (None) until a rollout generates.
++            assert start_version is None
+ 
+         mgr = _make_manager(buf, _FakeImpl(on_run=_assert_registered))
+         mgr.set_weight_version(3)
+-- 
+2.43.0
+

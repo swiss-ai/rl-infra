@@ -1,0 +1,54 @@
+From 0b76e38c99e81ddaceffceeef49430ed763eba36 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Fri, 18 Dec 2026 17:57:18 +0100
+Subject: [PATCH 82/86] Single controller: env.train_off_head keeps the trainer
+ off the Ray head node
+
+Patch 0042 gave the legacy path env.train_off_head: trainer bundles need the off_head resource that ray.sub gives every node but the head, where the driver runs (Chonk run 12 at 131K ran the head node out of host memory with four trainer ranks on it). The single controller builds its clusters in its own setup and ignored the key; it now applies the same constraint when no segment topology constrains the trainer. Because this path places generation before the trainer, its first vLLM node is pinned to the head (the GPU node without off_head, by Ray's node:<ip> resource): otherwise vLLM can take off-head nodes and leave the trainer too few (smoke job 4227796 timed out on its placement groups).
+---
+ .../single_controller_utils/setup.py          | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/nemo_rl/algorithms/single_controller_utils/setup.py b/nemo_rl/algorithms/single_controller_utils/setup.py
+index e79852d8c..23225cf00 100644
+--- a/nemo_rl/algorithms/single_controller_utils/setup.py
++++ b/nemo_rl/algorithms/single_controller_utils/setup.py
+@@ -430,6 +430,15 @@ def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
+     return sum(config.num_nodes for config in teacher_configs)
+ 
+ 
++def _head_gpu_node_resource() -> Optional[str]:
++    """Ray's ``node:<ip>`` resource of the GPU node ray.sub gave no "off_head" (the head's)."""
++    for node in ray.nodes():
++        resources = node.get("Resources", {})
++        if node.get("Alive") and resources.get("GPU", 0) > 0 and "off_head" not in resources:
++            return f"node:{node['NodeManagerAddress']}"
++    return None
++
++
+ def _build_clusters(
+     master_config: MasterConfig,
+ ) -> tuple[
+@@ -589,6 +598,19 @@ def _build_clusters(
+                 )
+                 teacher_topology = remaining_topology
+ 
++    # env.train_off_head (NeMo-RL patch 0042 on the legacy path): keep the trainer off the
++    # node of the Ray head, where the driver runs; ray.sub gives every other node the
++    # "off_head" resource. Only where no segment topology constrains the trainer already.
++    if train_constraints is None and (master_config.env or {}).get("train_off_head"):
++        train_constraints = [{"off_head": 0.001}] * train_nodes
++        print("  ✓ Trainer nodes exclude the Ray head node (off_head)", flush=True)
++        # This path places generation before the trainer: unconstrained, vLLM can take
++        # off-head nodes and leave the trainer too few. Pin its first node to the head,
++        # the one GPU node without "off_head", by Ray's node:<ip> resource.
++        head = _head_gpu_node_resource()
++        if inference_constraints is None and inference_nodes > 0 and head is not None:
++            inference_constraints = [{head: 0.001}] + [{} for _ in range(inference_nodes - 1)]
++            print(f"  ✓ First generation node on the Ray head node ({head})", flush=True)
+     train_cluster = RayVirtualCluster(
+         name="sc_train_cluster",
+         bundle_ct_per_node_list=[train_gpus_per_node] * train_nodes,
+-- 
+2.43.0
+

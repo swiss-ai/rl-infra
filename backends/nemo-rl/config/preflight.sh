@@ -197,15 +197,22 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
   echo "  single controller: sampler $(r async_rl.sampler.name) (lookahead ${sc_age:-?}), train on ${sc_min} groups, in flight $(r async_rl.max_inflight_prompts), buffered ${sc_buf}, data plane $(r data_plane.backend) (enabled $(r data_plane.enabled)), save data plane $(r checkpointing.save_data_plane)"
   on data_plane.enabled || err "single controller needs data_plane.enabled: true (TransferQueue)"
   a=$(r grpo.async_grpo); [[ -z "${a}" || "${a}" == null ]] || err "single controller reads async_rl; set grpo.async_grpo: null"
-  [[ "$(r grpo.val_period)" == 0 ]] && ! on grpo.val_at_start && ! on grpo.val_at_end \
-    || err "single controller has no validation: set grpo.val_period=0, grpo.val_at_start=false, grpo.val_at_end=false"
+  # Validation runs grpo.validate between steps (NeMo-RL patch 0078); data.validation is checked above.
   # grpo.reward_shaping and grpo.reward_scaling run on the single controller at the pin (its advantage stage,
   # NVIDIA-NeMo/RL #4882). So does dynamic sampling: each slot of a step replaces a zero-variance group with a new prompt
-  # (NeMo-RL checks the rest at setup: in_order sampler, no token capture, grpo.dynamic_sampling_max_gen_batches).
+  # (NeMo-RL checks the rest at setup: in_order or windowed sampler, no token capture,
+  # grpo.dynamic_sampling_max_gen_batches). Under windowed (NeMo-RL patch 0084) no step is stamped, so there is no
+  # per-step refill limit: grpo.dynamic_sampling_max_gen_batches must be null.
   # skip_zero_advantage_groups (patch 0074) drops those groups without refilling them; with both on it has nothing left
   # to drop.
   if on grpo.use_dynamic_sampling; then
-    [[ "$(r async_rl.sampler.name)" == in_order ]] || err "single controller: grpo.use_dynamic_sampling needs async_rl.sampler.name: in_order"
+    case "$(r async_rl.sampler.name)" in
+      in_order) ;;
+      windowed)
+        g=$(r grpo.dynamic_sampling_max_gen_batches)
+        [[ -z "${g}" || "${g}" == null ]] || err "single controller: grpo.use_dynamic_sampling with the windowed sampler needs grpo.dynamic_sampling_max_gen_batches: null (it is ${g})" ;;
+      *) err "single controller: grpo.use_dynamic_sampling needs async_rl.sampler.name: in_order or windowed" ;;
+    esac
     on grpo.skip_zero_advantage_groups && err "single controller: grpo.use_dynamic_sampling refills zero-variance groups; set grpo.skip_zero_advantage_groups: false"
   fi
   if [[ "${backend}" == vllm ]]; then
@@ -219,7 +226,11 @@ if [[ "${SCRIPT:-}" == *run_grpo_single_controller.py ]]; then
   on checkpointing.enabled && ! on checkpointing.save_data_plane && err "single controller with checkpoints needs checkpointing.save_data_plane: true"
   if isnum "${sc_age}"; then
     (( sc_age == 0 )) || on loss_fn.use_importance_sampling_correction || err "single controller with lookahead ${sc_age} needs loss_fn.use_importance_sampling_correction"
-    if isnum "${prompts}" && isnum "${sc_buf}"; then
+    # A gated sampler admits one batch per version ahead and needs room for all of them; windowed never gates, so the
+    # buffer only has to hold the groups one step trains on (NeMo-RL's required_buffer_capacity).
+    if [[ "$(r async_rl.sampler.name)" == windowed ]]; then
+      isnum "${sc_buf}" && isnum "${sc_min}" && { (( sc_buf >= sc_min )) || err "async_rl.max_buffered_rollouts ${sc_buf} < min_groups_for_streaming_train ${sc_min}; no step could be assembled"; }
+    elif isnum "${prompts}" && isnum "${sc_buf}"; then
       (( sc_buf >= prompts * (sc_age + 1) )) || err "async_rl.max_buffered_rollouts ${sc_buf} < ${prompts} prompts x (lookahead ${sc_age} + 1); the rollout pump would deadlock"
     fi
   fi
@@ -293,23 +304,39 @@ if [[ "$(r checkpointing.enabled)" != false && -n "${must}" && "${must}" != null
   must_s=$(( 10#$md*86400 + 10#$mh*3600 + 10#$mm*60 + 10#$ms ))
   (( must_s < $(secs "${JOB_TIME}") )) || warn "checkpoint_must_save_by ${must} is not before the job time ${JOB_TIME}: the job is killed before it saves"
 fi
-# Dataset files: every data_path under `data`, with ${oc.env:VAR} as the job will see it (run.sh exports those
-# variables). A path that is not absolute after that (a Hugging Face dataset name) is not checked.
-data_files=0
-while IFS= read -r line; do
-  key="${line%%: *}"; path="${line#*: }"
-  while [[ "${path}" =~ \$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*)(,([^}]*))?\} ]]; do
-    match="${BASH_REMATCH[0]}"; name="${BASH_REMATCH[1]}"; fallback="${BASH_REMATCH[3]}"
-    value="${!name:-${fallback}}"; path="${path//"${match}"/"${value}"}"
-  done
-  if [[ "${path}" == *'${'* ]]; then
-    warn "${key} = ${path}: an interpolation this check cannot resolve, file not checked"
-  elif [[ "${path}" == /* ]]; then
-    data_files=$((data_files + 1))
-    [[ -e "${path}" ]] || err "dataset file missing: ${key} = ${path}"
-  fi
-done < <(yq r "${merged}" --printMode pv 'data.**.data_path' 2>/dev/null)
-echo "  datasets: ${data_files} files checked"
+# Files a run reads, with ${oc.env:VAR} as the job will see it (run.sh exports those variables): every data_path under
+# `data`, and every system_prompt_file and prompt_file there (the thinking-level frames; a missing one fails the job
+# at data loading). A path that is not absolute after that (a Hugging Face dataset name) is not checked.
+# The job sees RL_INFRA_DIR (the frames are under it); here it is this checkout unless the caller set it.
+: "${RL_INFRA_DIR:=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
+check_files() {   # <yq path> <what>; counts into checked_files
+  local line key path match name fallback value
+  while IFS= read -r line; do
+    key="${line%%: *}"; path="${line#*: }"
+    [[ -z "${path}" || "${path}" == null ]] && continue
+    # A reference to another key of the config (${frames.default}), followed up to five levels.
+    local hops=0
+    while [[ "${path}" =~ \$\{([A-Za-z_][A-Za-z0-9_.]*)\} ]] && (( hops < 5 )); do
+      match="${BASH_REMATCH[0]}"; value="$(yq r "${merged}" "${BASH_REMATCH[1]}" 2>/dev/null)"
+      [[ -n "${value}" && "${value}" != null ]] || break
+      path="${path//"${match}"/"${value}"}"; hops=$((hops + 1))
+    done
+    while [[ "${path}" =~ \$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*)(,([^}]*))?\} ]]; do
+      match="${BASH_REMATCH[0]}"; name="${BASH_REMATCH[1]}"; fallback="${BASH_REMATCH[3]}"
+      value="${!name:-${fallback}}"; path="${path//"${match}"/"${value}"}"
+    done
+    if [[ "${path}" == *'${'* ]]; then
+      warn "${key} = ${path}: an interpolation this check cannot resolve, file not checked"
+    elif [[ "${path}" == /* ]]; then
+      checked_files=$((checked_files + 1))
+      [[ -e "${path}" ]] || err "$2 missing: ${key} = ${path}"
+    fi
+  done < <(yq r "${merged}" --printMode pv "$1" 2>/dev/null)
+}
+checked_files=0; check_files 'data.**.data_path' "dataset file"; data_files=${checked_files}
+checked_files=0; check_files 'data.**.system_prompt_file' "system prompt file"
+check_files 'data.**.prompt_file' "prompt file"
+echo "  datasets: ${data_files} files checked; prompt and frame files: ${checked_files} checked"
 for k in "${new_keys[@]}"; do
   err "override ${k} sets a key the config does not have; NeMo-RL rejects that, add it as +${k}=..."
 done

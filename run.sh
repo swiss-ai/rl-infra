@@ -325,8 +325,8 @@ fi
 # --- debug run: short and without validation or checkpoints, unless the command line says otherwise
 if [[ "${DEBUG}" == 1 ]]; then
     # val_period 1000 keeps a task's validation data loading without running it; 0 when the task has no validation
-    # (NeMo-RL then wants no validation data) and on the Single-Controller path, which refuses any other value.
-    VP=1000; [[ "${SC}" == 1 || "$(cfg grpo.val_period)" == 0 ]] && VP=0
+    # (NeMo-RL then wants no validation data).
+    VP=1000; [[ "$(cfg grpo.val_period)" == 0 ]] && VP=0
     OVR+=(grpo.max_num_steps=3 grpo.val_at_start=false grpo.val_at_end=false grpo.val_period="${VP}"
           checkpointing.enabled=false)
 fi

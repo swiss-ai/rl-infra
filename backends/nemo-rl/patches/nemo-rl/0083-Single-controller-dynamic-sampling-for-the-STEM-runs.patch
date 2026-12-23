@@ -1,0 +1,781 @@
+From 750841f20874d617bc23317a3d8305da4516c730 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Sat, 19 Dec 2026 03:53:47 +0100
+Subject: [PATCH 83/86] Single controller: dynamic sampling for the STEM runs
+
+Dynamic sampling judged a prompt group on the environment's raw rewards, but with
+grpo.reward_shaping.stop_properly_penalty_coef the advantage stage scales a truncated answer's reward by the
+coefficient. A group whose only spread came from a correct but truncated answer was kept and trained with no spread
+left; a group of correct answers with one of them truncated was dropped although it has spread. The filter now
+applies the same truncation rule (shaped_filter_reward) and leaves the length decay and the DAPO overlong buffer out:
+a group whose answers are all correct is dropped whatever their lengths.
+
+grpo.dynamic_sampling_max_gen_batches: null means no limit, on the single controller and the legacy loop: a step
+samples until it is full.
+
+Under dynamic sampling every finished prompt group, kept or dropped, goes to <logger.log_dir>/prompt_groups.jsonl:
+dataset, a stable prompt id, its pass over the data, the rewards before and after the truncation rule, the
+truncation flags and the generated tokens. Per step, W&B gets each dataset's kept and dropped groups and its pass.
+The log restores its pass counts from the file after a restart, opens the file at the first write (the rollout
+manager is pickled into the controller actor) and only warns once when a write fails.
+
+Tests: tests/unit/single_controller/test_dynamic_sampling_stem.py.
+---
+ nemo_rl/algorithms/grpo.py                    |  15 +-
+ nemo_rl/algorithms/single_controller.py       |  23 +-
+ .../single_controller_utils/config.py         |   5 +-
+ .../single_controller_utils/setup.py          |  30 +++
+ nemo_rl/experience/dynamic_sampling.py        |  26 +-
+ nemo_rl/experience/prompt_group_log.py        | 164 +++++++++++++
+ nemo_rl/experience/rollout_manager.py         |  75 +++++-
+ .../test_dynamic_sampling_stem.py             | 228 ++++++++++++++++++
+ 8 files changed, 550 insertions(+), 16 deletions(-)
+ create mode 100644 nemo_rl/experience/prompt_group_log.py
+ create mode 100644 tests/unit/single_controller/test_dynamic_sampling_stem.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index 3863f9a64..d7d89d2c2 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -440,8 +440,8 @@ class GRPOConfig(BaseModel, extra="allow"):
+     # whether to discard prompts whose rewards have zero standard deviation
+     use_dynamic_sampling: bool = False
+     # When using dynamic sampling, the maximum number of batches to generate
+-    # before throwing an error
+-    dynamic_sampling_max_gen_batches: int = 10
++    # before throwing an error; null: no limit, a step samples until it is full
++    dynamic_sampling_max_gen_batches: int | None = 10
+     # When using dynamic sampling, generation prompt batch size will equal
+     # num_prompts_per_step * batch_multiplier
+     batch_multiplier: float = 1.0
+@@ -2325,10 +2325,17 @@ def dynamic_sampling(
+                 dynamic_sampling_max_gen_batches = (
+                     master_config.grpo.dynamic_sampling_max_gen_batches
+                 )
+-                assert dynamic_sampling_max_gen_batches > 0, (
++                assert (
++                    dynamic_sampling_max_gen_batches is None
++                    or dynamic_sampling_max_gen_batches > 0
++                ), (
+                     "When using grpo.use_dynamic_sampling, grpo.dynamic_sampling_max_gen_batches must be > 0"
+                 )
+-                if dynamic_sampling_num_gen_batches <= dynamic_sampling_max_gen_batches:
++                if (
++                    dynamic_sampling_max_gen_batches is None
++                    or dynamic_sampling_num_gen_batches
++                    <= dynamic_sampling_max_gen_batches
++                ):
+                     print(
+                         f"Generation sample buffer size: {filtered_prompts_size} is smaller than train_prompts_size: {train_prompts_size}. Processed {dynamic_sampling_num_gen_batches} batches so far out of {dynamic_sampling_max_gen_batches}."
+                     )
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index c13119394..81c219ee8 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -793,12 +793,18 @@ class SingleControllerActor:
+         )
+         # v1's per-step generation-batch allowance, in prompts: the batch a step was
+         # admitted with plus every resample it draws.
+-        self._filtered_prompt_budget: int = (
+-            grpo_cfg.dynamic_sampling_max_gen_batches
+-            * self._algo_cfg.num_prompts_per_step
+-            if grpo_cfg is not None
+-            else 0
+-        )
++        # None (grpo.dynamic_sampling_max_gen_batches: null): no limit, a step
++        # samples until it is full.
++        self._filtered_prompt_budget: Optional[int]
++        if grpo_cfg is None:
++            self._filtered_prompt_budget = 0
++        elif grpo_cfg.dynamic_sampling_max_gen_batches is None:
++            self._filtered_prompt_budget = None
++        else:
++            self._filtered_prompt_budget = (
++                grpo_cfg.dynamic_sampling_max_gen_batches
++                * self._algo_cfg.num_prompts_per_step
++            )
+         # Prompts a step has drawn beyond the batch it was admitted with.
+         self._filtered_prompts_by_step: dict[int, int] = {}
+         # Set once the dataloader has nothing left, so waiters stop waiting.
+@@ -1992,7 +1998,7 @@ class SingleControllerActor:
+                             )
+                             spent = (
+                                 f"{drawn}/"
+-                                f"{self._filtered_prompt_budget - self._algo_cfg.num_prompts_per_step}"
++                                f"{'no limit' if self._filtered_prompt_budget is None else self._filtered_prompt_budget - self._algo_cfg.num_prompts_per_step}"
+                                 " for this step"
+                             )
+                         else:
+@@ -2397,6 +2403,9 @@ class SingleControllerActor:
+         if target_step is None:
+             return
+         drawn = self._filtered_prompts_by_step.get(target_step, 0) + 1
++        if self._filtered_prompt_budget is None:
++            self._filtered_prompts_by_step[target_step] = drawn
++            return
+         allowance = self._filtered_prompt_budget - self._algo_cfg.num_prompts_per_step
+         if drawn <= allowance:
+             self._filtered_prompts_by_step[target_step] = drawn
+diff --git a/nemo_rl/algorithms/single_controller_utils/config.py b/nemo_rl/algorithms/single_controller_utils/config.py
+index b64a0ff43..fcc02a828 100644
+--- a/nemo_rl/algorithms/single_controller_utils/config.py
++++ b/nemo_rl/algorithms/single_controller_utils/config.py
+@@ -1560,7 +1560,10 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
+                 "a finished group from a later step, so every dropped group stalls its "
+                 "step for a full fresh rollout. Disable one of the two."
+             )
+-        if grpo_cfg.dynamic_sampling_max_gen_batches < 1:
++        if (
++            grpo_cfg.dynamic_sampling_max_gen_batches is not None
++            and grpo_cfg.dynamic_sampling_max_gen_batches < 1
++        ):
+             raise ValueError(
+                 f"{algo_prefix}.dynamic_sampling_max_gen_batches must be >= 1 when "
+                 f"{algo_prefix}.use_dynamic_sampling is set (got "
+diff --git a/nemo_rl/algorithms/single_controller_utils/setup.py b/nemo_rl/algorithms/single_controller_utils/setup.py
+index 23225cf00..c2231ed82 100644
+--- a/nemo_rl/algorithms/single_controller_utils/setup.py
++++ b/nemo_rl/algorithms/single_controller_utils/setup.py
+@@ -897,6 +897,34 @@ def _generation_max_seq_len(generation_config) -> int:
+ _TRAINER_BUILD_DATASET_WAIT_S = 20.0
+ 
+ 
++def _filter_truncated_reward_coef(
++    master_config: MasterConfig, algo_cfg: Any
++) -> Optional[float]:
++    """The truncation rule dynamic sampling applies before it compares a group's rewards.
++
++    ``grpo.reward_shaping.stop_properly_penalty_coef`` when reward shaping is on, as the
++    advantage stage applies it; None on PPO, with shaping off, or under the DAPO overlong
++    buffer (length-dependent, like the length decay, which the filter leaves out).
++    """
++    if is_ppo_run(master_config):
++        return None
++    shaping = cast(GRPOConfig, algo_cfg).reward_shaping
++    if not shaping.enabled:
++        return None
++    return shaping.stop_properly_penalty_coef
++
++
++def _prompt_group_log_path(master_config: MasterConfig, algo_cfg: Any) -> Optional[str]:
++    """``<logger.log_dir>/prompt_groups.jsonl`` under dynamic sampling, else None."""
++    if not algo_cfg.use_dynamic_sampling:
++        return None
++    log_dir = getattr(master_config.logger, "log_dir", None)
++    if not log_dir:
++        return None
++    os.makedirs(log_dir, exist_ok=True)
++    return os.path.join(log_dir, "prompt_groups.jsonl")
++
++
+ def _check_skip_zero_advantage_groups(master_config: MasterConfig) -> None:
+     """Refuse grpo.skip_zero_advantage_groups where an equal-reward group still trains.
+ 
+@@ -2588,6 +2616,8 @@ def setup_single_controller(
+             else cast(GRPOConfig, algo_cfg).masked_reward_policy
+         ),
+         overlong_filtering=algo_cfg.overlong_filtering,
++        truncated_reward_coef=_filter_truncated_reward_coef(master_config, algo_cfg),
++        prompt_group_log_path=_prompt_group_log_path(master_config, algo_cfg),
+     )
+ 
+     # Print setup timing metrics
+diff --git a/nemo_rl/experience/dynamic_sampling.py b/nemo_rl/experience/dynamic_sampling.py
+index 739986fa5..db0ae0931 100644
+--- a/nemo_rl/experience/dynamic_sampling.py
++++ b/nemo_rl/experience/dynamic_sampling.py
+@@ -47,11 +47,27 @@ def rewards_carry_no_signal(rewards: Sequence[float]) -> bool:
+     return len(rewards) <= 1 or max(rewards) == min(rewards)
+ 
+ 
++def shaped_filter_reward(completion: Any, truncated_reward_coef: Optional[float]) -> float:
++    """The reward the dynamic-sampling filter judges: the truncation rule applied, nothing more.
++
++    With ``truncated_reward_coef`` (``grpo.reward_shaping.stop_properly_penalty_coef``
++    when reward shaping is on) a truncated answer's reward is scaled by it, as the
++    advantage stage scales it later. The length decay and the DAPO overlong buffer
++    are left out: they make the rewards of a group whose answers are all correct
++    differ by length alone, and such a group is dropped. ``None`` keeps the
++    environment's reward.
++    """
++    if truncated_reward_coef is not None and completion.truncated:
++        return completion.reward * truncated_reward_coef
++    return completion.reward
++
++
+ def participating_rewards(
+     record: PromptGroupRecord,
+     *,
+     masked_reward_policy: Optional[str],
+     overlong_filtering: bool,
++    truncated_reward_coef: Optional[float] = None,
+ ) -> list[float]:
+     """The rewards that vote in this group's baseline and std.
+ 
+@@ -70,14 +86,20 @@ def participating_rewards(
+     ``overlong_filtering`` so do truncated ones -- the rows the loss drops later in
+     the step. Under ``include`` both still vote: their rewards are measurements of
+     the policy even though they carry no loss.
++
++    Each reward is ``shaped_filter_reward`` of its completion: with
++    ``truncated_reward_coef`` the truncation rule of the reward shaping applies.
+     """
+     if record.loss_multiplier == 0:
+         return []
+     # None is PPO: no group-relative baseline exists to mask rows out of.
+     if masked_reward_policy != "exclude":
+-        return [completion.reward for completion in record.completions]
++        return [
++            shaped_filter_reward(completion, truncated_reward_coef)
++            for completion in record.completions
++        ]
+     return [
+-        completion.reward
++        shaped_filter_reward(completion, truncated_reward_coef)
+         for completion in record.completions
+         if not mask_sample_flagged(completion.env_extras)
+         and not (overlong_filtering and completion.truncated)
+diff --git a/nemo_rl/experience/prompt_group_log.py b/nemo_rl/experience/prompt_group_log.py
+new file mode 100644
+index 000000000..b306a9728
+--- /dev/null
++++ b/nemo_rl/experience/prompt_group_log.py
+@@ -0,0 +1,164 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""One JSONL line per finished prompt group, kept or dropped by dynamic sampling.
++
++Dynamic sampling drops the groups whose rewards are all equal, so the trained rows
++say nothing about the prompts the policy always or never solves. This log keeps every
++finished group with its dataset (``task_name``) and a stable prompt id; the k-th line
++of a prompt is its k-th pass over the data (``pass``). A prompt at 0 of 16 in every
++pass is a candidate for a data check; one solved in an early pass and not in a later
++one shows forgetting.
++
++After a restart the counts are read back from the file. Groups generated after the
++last checkpoint are generated again and then appear twice; ``time`` and the weight
++versions tell the copies apart.
++"""
++
++import hashlib
++import json
++import os
++import time
++from typing import Any, Optional, Sequence
++
++
++def prompt_id(task_name: str, prompt: Sequence[Any]) -> str:
++    """A stable id for a prompt: the hash of its dataset and its messages' roles and text."""
++    parts = [task_name]
++    for message in prompt or []:
++        if isinstance(message, dict):
++            parts.append(str(message.get("role", "")))
++            parts.append(
++                json.dumps(message.get("content", ""), sort_keys=True, default=str)
++            )
++        else:
++            parts.append(str(message))
++    return hashlib.sha1("\x1f".join(parts).encode("utf-8")).hexdigest()[:16]
++
++
++def generated_tokens(message_log: Any) -> int:
++    """Tokens of the assistant messages of one completion (all turns)."""
++    total = 0
++    for message in message_log or []:
++        if isinstance(message, dict) and message.get("role") == "assistant":
++            token_ids = message.get("token_ids")
++            if token_ids is not None:
++                total += int(len(token_ids))
++    return total
++
++
++class PromptGroupLog:
++    """Appends one line per finished group to ``path`` and counts passes per prompt.
++
++    The file is opened at the first write, so the log can be pickled with the rollout
++    manager before that.
++    """
++
++    def __init__(self, path: str) -> None:
++        self.path = path
++        self._handle: Optional[Any] = None
++        self._restored = False
++        self._passes: dict[str, int] = {}
++        self._task_pass: dict[str, int] = {}
++        # target step -> task name -> [kept, dropped]
++        self._step_counts: dict[int, dict[str, list[int]]] = {}
++
++    def __getstate__(self) -> dict[str, Any]:
++        state = dict(self.__dict__)
++        state["_handle"] = None
++        return state
++
++    def _restore(self) -> None:
++        self._restored = True
++        if not os.path.exists(self.path):
++            return
++        with open(self.path) as handle:
++            for line in handle:
++                try:
++                    row = json.loads(line)
++                except ValueError:
++                    continue
++                pid = row.get("prompt_id")
++                if pid is None:
++                    continue
++                passes = max(self._passes.get(pid, 0), int(row.get("pass", 0)))
++                self._passes[pid] = passes
++                task = row.get("task_name")
++                if task is not None:
++                    self._task_pass[task] = max(self._task_pass.get(task, 0), passes)
++
++    def write(
++        self,
++        record: Any,
++        *,
++        target_step: Optional[int],
++        kept: bool,
++        filter_rewards: Sequence[float],
++        start_version: Optional[int],
++        end_version: Optional[int],
++    ) -> None:
++        """Append ``record`` (a PromptGroupRecord) and count it for its step."""
++        if not self._restored:
++            self._restore()
++        task = str((record.metadata or {}).get("task_name", ""))
++        pid = prompt_id(task, record.prompt)
++        passes = self._passes.get(pid, 0) + 1
++        self._passes[pid] = passes
++        self._task_pass[task] = max(self._task_pass.get(task, 0), passes)
++        completions = record.completions
++        shaped = [float(reward) for reward in filter_rewards]
++        truncated = [bool(completion.truncated) for completion in completions]
++        row = {
++            "time": round(time.time(), 3),
++            "task_name": task,
++            "prompt_id": pid,
++            "pass": passes,
++            "target_step": target_step,
++            "start_weight_version": start_version,
++            "end_weight_version": end_version,
++            "kept": bool(kept),
++            "num_positive": sum(reward > 0 for reward in shaped),
++            "num_truncated": sum(truncated),
++            "rewards": [float(completion.reward) for completion in completions],
++            "filter_rewards": shaped,
++            "truncated": truncated,
++            "generated_tokens": [
++                generated_tokens(completion.message_log) for completion in completions
++            ],
++        }
++        if self._handle is None:
++            self._handle = open(self.path, "a", buffering=1)
++        self._handle.write(json.dumps(row) + "\n")
++        if target_step is not None:
++            counts = self._step_counts.setdefault(target_step, {}).setdefault(
++                task, [0, 0]
++            )
++            counts[0 if kept else 1] += 1
++
++    def drain_step_metrics(self, step: int) -> dict[str, float]:
++        """Per-dataset kept and dropped groups of ``step``, and each dataset's pass so far.
++
++        Forgets ``step`` and older steps, as ``drain_step_reward_metrics`` does.
++        """
++        counts = self._step_counts.get(step, {})
++        for old_step in list(self._step_counts):
++            if old_step <= step:
++                del self._step_counts[old_step]
++        metrics: dict[str, float] = {}
++        for task, (kept, dropped) in sorted(counts.items()):
++            metrics[f"dynamic_sampling/{task}/kept_groups"] = float(kept)
++            metrics[f"dynamic_sampling/{task}/dropped_groups"] = float(dropped)
++        for task, passes in sorted(self._task_pass.items()):
++            metrics[f"dynamic_sampling/{task}/pass"] = float(passes)
++        return metrics
+diff --git a/nemo_rl/experience/rollout_manager.py b/nemo_rl/experience/rollout_manager.py
+index e0dcd2376..06d23a278 100644
+--- a/nemo_rl/experience/rollout_manager.py
++++ b/nemo_rl/experience/rollout_manager.py
+@@ -56,7 +56,9 @@ from nemo_rl.experience.dynamic_sampling import (
+     participating_rewards,
+     record_group_rewards,
+     rewards_carry_no_signal,
++    shaped_filter_reward,
+ )
++from nemo_rl.experience.prompt_group_log import PromptGroupLog
+ from nemo_rl.experience.failures import (
+     FailureClass,
+     GenerationUnavailable,
+@@ -2211,6 +2213,11 @@ class _LedgerDispatchRecorder:
+ class RolloutManager:
+     """Routes to AsyncRolloutImpl (native async) or AsyncNemoGymRolloutImpl (NeMo-Gym), and pushes results to a TQReplayBuffer."""
+ 
++    # Declared on the class so managers built without __init__ (test stubs) have them.
++    _truncated_reward_coef: Optional[float] = None
++    _prompt_group_log: Optional["PromptGroupLog"] = None
++    _prompt_group_log_warned: bool = False
++
+     def __init__(
+         self,
+         tokenizer: TokenizerType,
+@@ -2237,6 +2244,11 @@ class RolloutManager:
+         # own grpo values, so these are not a second home for those defaults.
+         masked_reward_policy: Optional[str] = None,
+         overlong_filtering: bool = False,
++        # Dynamic sampling judges a group after this truncation rule (the reward
++        # shaping's stop_properly_penalty_coef); None keeps the environment's reward.
++        truncated_reward_coef: Optional[float] = None,
++        # One JSONL line per finished group, kept or dropped (prompt_group_log.py).
++        prompt_group_log_path: Optional[str] = None,
+     ) -> None:
+         assert num_generations_per_prompt >= 1, (
+             "num_generations_per_prompt must be >= 1"
+@@ -2245,6 +2257,10 @@ class RolloutManager:
+         self._filter_zero_variance_groups = filter_zero_variance_groups
+         self._masked_reward_policy = masked_reward_policy
+         self._overlong_filtering = overlong_filtering
++        self._truncated_reward_coef = truncated_reward_coef
++        self._prompt_group_log = (
++            PromptGroupLog(prompt_group_log_path) if prompt_group_log_path else None
++        )
+         # Resolved before the impl is built: the NeMo-Gym impl reads its row-retry
+         # budget out of it at construction time, and shares the counters so its
+         # row-level re-dispatches land in the same place as everything else.
+@@ -2524,6 +2540,7 @@ class RolloutManager:
+             record,
+             masked_reward_policy=self._masked_reward_policy,
+             overlong_filtering=self._overlong_filtering,
++            truncated_reward_coef=self._truncated_reward_coef,
+         )
+ 
+     def _is_zero_variance_group(self, record: PromptGroupRecord) -> bool:
+@@ -2547,9 +2564,49 @@ class RolloutManager:
+             zero_variance=zero_variance,
+         )
+ 
++    def _log_prompt_group(
++        self,
++        record: PromptGroupRecord,
++        *,
++        target_step: Optional[int],
++        kept: bool,
++        start_version: Optional[int],
++        end_version: Optional[int],
++    ) -> None:
++        """Append a finished group to the prompt-group log; a failure only warns once."""
++        log = self._prompt_group_log
++        if log is None:
++            return
++        try:
++            log.write(
++                record,
++                target_step=target_step,
++                kept=kept,
++                filter_rewards=[
++                    shaped_filter_reward(completion, self._truncated_reward_coef)
++                    for completion in record.completions
++                ],
++                start_version=start_version,
++                end_version=end_version,
++            )
++        except Exception as error:  # the log must never fail a rollout
++            if not self._prompt_group_log_warned:
++                self._prompt_group_log_warned = True
++                print(
++                    f"  warn: prompt-group log {log.path}: {error!r}; "
++                    "later failures are not reported",
++                    flush=True,
++                )
++
+     def drain_step_reward_metrics(self, step: int) -> dict[str, float]:
+-        """Report this step's rewards and retire this and older step tallies."""
+-        return drain_step_reward_metrics(self._step_rewards, step)
++        """Report this step's rewards and retire this and older step tallies.
++
++        With the prompt-group log, also its per-dataset counts for the step.
++        """
++        metrics = drain_step_reward_metrics(self._step_rewards, step)
++        if self._prompt_group_log is not None:
++            metrics.update(self._prompt_group_log.drain_step_metrics(step))
++        return metrics
+ 
+     async def generate_and_push(
+         self,
+@@ -2701,6 +2758,13 @@ class RolloutManager:
+                         replacement_index=replacement_index,
+                         zero_variance=True,
+                     )
++                    self._log_prompt_group(
++                        record,
++                        target_step=target_step,
++                        kept=False,
++                        start_version=start_version,
++                        end_version=self._weight_version,
++                    )
+                     # Report the voting rows; under exclude they differ from the group size.
+                     scored = voting[0] if voting else float("nan")
+                     print(
+@@ -2726,6 +2790,13 @@ class RolloutManager:
+                     replacement_index=replacement_index,
+                     zero_variance=self._is_zero_variance_group(record),
+                 )
++                self._log_prompt_group(
++                    record,
++                    target_step=target_step,
++                    kept=True,
++                    start_version=start_version,
++                    end_version=end_version,
++                )
+             except Exception as error:
+                 # A failed rollout must not leave an unready slot that can block an
+                 # in-order sampler. commit() rolls back any DataPlane rows it wrote.
+diff --git a/tests/unit/single_controller/test_dynamic_sampling_stem.py b/tests/unit/single_controller/test_dynamic_sampling_stem.py
+new file mode 100644
+index 000000000..c90a8f41d
+--- /dev/null
++++ b/tests/unit/single_controller/test_dynamic_sampling_stem.py
+@@ -0,0 +1,228 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Dynamic sampling for the STEM runs: the filter's truncation rule, no refill limit,
++and the prompt-group log."""
++
++import json
++import pickle
++from types import SimpleNamespace
++
++import pytest
++from pydantic import TypeAdapter
++
++from nemo_rl.algorithms.grpo import GRPOConfig
++from nemo_rl.algorithms.single_controller import SingleControllerActor
++from nemo_rl.experience.dynamic_sampling import (
++    participating_rewards,
++    rewards_carry_no_signal,
++    shaped_filter_reward,
++)
++from nemo_rl.experience.prompt_group_log import PromptGroupLog, prompt_id
++from nemo_rl.experience.rollout_manager import RolloutManager
++
++
++def _completion(reward, *, truncated=False, tokens=10):
++    return SimpleNamespace(
++        reward=reward,
++        truncated=truncated,
++        env_extras=None,
++        message_log=[
++            {"role": "user", "content": "q", "token_ids": [0, 1]},
++            {"role": "assistant", "content": "a", "token_ids": list(range(tokens))},
++        ],
++    )
++
++
++def _record(completions, *, task="clean2-dapo_clean", text="What is 1+1?"):
++    return SimpleNamespace(
++        completions=completions,
++        loss_multiplier=1.0,
++        prompt=[{"role": "user", "content": text}],
++        metadata={"task_name": task},
++    )
++
++
++def _manager(coef=None, log_path=None):
++    manager = RolloutManager.__new__(RolloutManager)
++    manager._step_rewards = {}
++    manager._masked_reward_policy = None
++    manager._overlong_filtering = False
++    manager._truncated_reward_coef = coef
++    manager._prompt_group_log = PromptGroupLog(log_path) if log_path else None
++    return manager
++
++
++# The filter's rewards
++
++
++def test_shaped_filter_reward_scales_only_truncated_answers():
++    assert shaped_filter_reward(_completion(1.0, truncated=True), 0.0) == 0.0
++    assert shaped_filter_reward(_completion(1.0, truncated=True), 0.5) == 0.5
++    assert shaped_filter_reward(_completion(1.0), 0.0) == 1.0
++    assert shaped_filter_reward(_completion(1.0, truncated=True), None) == 1.0
++
++
++def test_a_truncated_correct_answer_counts_as_wrong_for_the_filter():
++    """15 correct answers and one correct but truncated: after the truncation rule the
++    group has spread (the advantage stage gives the truncated one 0), so it is kept."""
++    record = _record([_completion(1.0) for _ in range(15)] + [_completion(1.0, truncated=True)])
++    assert _manager(coef=0.0)._is_zero_variance_group(record) is False
++    # Without the rule (the environment's reward) the group would be dropped.
++    assert _manager(coef=None)._is_zero_variance_group(record) is True
++
++
++def test_an_all_correct_group_is_dropped_whatever_the_lengths():
++    """The length decay would give these rewards spread; the filter leaves it out."""
++    record = _record([_completion(1.0, tokens=100 * (i + 1)) for i in range(16)])
++    assert _manager(coef=0.0)._is_zero_variance_group(record) is True
++
++
++def test_a_group_without_a_correct_answer_is_dropped():
++    record = _record(
++        [_completion(0.0) for _ in range(12)]
++        + [_completion(1.0, truncated=True) for _ in range(4)]
++    )
++    assert _manager(coef=0.0)._is_zero_variance_group(record) is True
++
++
++def test_a_mixed_group_is_kept():
++    record = _record([_completion(1.0)] + [_completion(0.0) for _ in range(15)])
++    assert _manager(coef=0.0)._is_zero_variance_group(record) is False
++
++
++def test_participating_rewards_default_keeps_the_environment_reward():
++    record = _record([_completion(1.0, truncated=True), _completion(1.0)])
++    rewards = participating_rewards(record, masked_reward_policy=None, overlong_filtering=False)
++    assert rewards == [1.0, 1.0]
++    assert rewards_carry_no_signal(rewards) is True
++
++
++# No refill limit
++
++
++def _actor(budget, max_gen_batches, num_prompts_per_step=4):
++    actor = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
++    actor._filtered_prompt_budget = budget
++    actor._filtered_prompts_by_step = {}
++    actor._algo_cfg = SimpleNamespace(
++        num_prompts_per_step=num_prompts_per_step,
++        dynamic_sampling_max_gen_batches=max_gen_batches,
++    )
++    return actor
++
++
++def test_no_limit_never_stops_a_step():
++    actor = _actor(budget=None, max_gen_batches=None)
++    for _ in range(10_000):
++        actor._charge_filtered_prompt(7)
++    assert actor._filtered_prompts_by_step[7] == 10_000
++
++
++def test_a_limit_still_stops_a_step():
++    # 2 batches of 4 prompts: 4 replacements beyond the admitted batch.
++    actor = _actor(budget=8, max_gen_batches=2)
++    for _ in range(4):
++        actor._charge_filtered_prompt(0)
++    with pytest.raises(RuntimeError, match="dynamic sampling drew 5"):
++        actor._charge_filtered_prompt(0)
++
++
++def test_the_config_accepts_null_as_no_limit():
++    annotation = GRPOConfig.model_fields["dynamic_sampling_max_gen_batches"].annotation
++    assert TypeAdapter(annotation).validate_python(None) is None
++    assert TypeAdapter(annotation).validate_python(10) == 10
++    assert GRPOConfig.model_fields["dynamic_sampling_max_gen_batches"].default == 10
++
++
++# The prompt-group log
++
++
++def test_prompt_id_is_stable_and_depends_on_the_dataset():
++    prompt = [{"role": "user", "content": "x"}]
++    assert prompt_id("a", prompt) == prompt_id("a", [{"role": "user", "content": "x"}])
++    assert prompt_id("a", prompt) != prompt_id("b", prompt)
++    assert prompt_id("a", prompt) != prompt_id("a", [{"role": "user", "content": "y"}])
++
++
++def _rows(path):
++    with open(path) as handle:
++        return [json.loads(line) for line in handle]
++
++
++def test_the_log_writes_kept_and_dropped_groups_and_counts_passes(tmp_path):
++    path = tmp_path / "prompt_groups.jsonl"
++    manager = _manager(coef=0.0, log_path=str(path))
++    dropped = _record([_completion(0.0) for _ in range(15)] + [_completion(1.0, truncated=True)])
++    kept = _record([_completion(1.0)] + [_completion(0.0) for _ in range(15)], text="other")
++    manager._log_prompt_group(dropped, target_step=3, kept=False, start_version=2, end_version=3)
++    manager._log_prompt_group(kept, target_step=3, kept=True, start_version=2, end_version=3)
++    manager._log_prompt_group(dropped, target_step=4, kept=False, start_version=3, end_version=4)
++    rows = _rows(path)
++    assert [row["pass"] for row in rows] == [1, 1, 2]
++    assert [row["kept"] for row in rows] == [False, True, False]
++    first = rows[0]
++    assert first["task_name"] == "clean2-dapo_clean"
++    assert first["rewards"][-1] == 1.0 and first["filter_rewards"][-1] == 0.0
++    assert first["num_positive"] == 0 and first["num_truncated"] == 1
++    assert first["generated_tokens"] == [10] * 16
++    assert rows[1]["num_positive"] == 1
++
++    metrics = manager.drain_step_reward_metrics(3)
++    assert metrics["dynamic_sampling/clean2-dapo_clean/kept_groups"] == 1.0
++    assert metrics["dynamic_sampling/clean2-dapo_clean/dropped_groups"] == 1.0
++    assert metrics["dynamic_sampling/clean2-dapo_clean/pass"] == 2.0
++    # Step 3 is drained; step 4 still counts its group.
++    assert manager.drain_step_reward_metrics(3).get(
++        "dynamic_sampling/clean2-dapo_clean/kept_groups"
++    ) is None
++    assert manager.drain_step_reward_metrics(4)["dynamic_sampling/clean2-dapo_clean/dropped_groups"] == 1.0
++
++
++def test_the_log_resumes_its_pass_counts_from_the_file(tmp_path):
++    path = tmp_path / "prompt_groups.jsonl"
++    record = _record([_completion(0.0) for _ in range(16)])
++    first = PromptGroupLog(str(path))
++    for step in range(2):
++        first.write(record, target_step=step, kept=False, filter_rewards=[0.0] * 16,
++                    start_version=step, end_version=step)
++    second = PromptGroupLog(str(path))
++    second.write(record, target_step=5, kept=False, filter_rewards=[0.0] * 16,
++                 start_version=5, end_version=5)
++    assert [row["pass"] for row in _rows(path)] == [1, 2, 3]
++
++
++def test_the_log_pickles_before_and_after_writing(tmp_path):
++    log = PromptGroupLog(str(tmp_path / "prompt_groups.jsonl"))
++    pickle.loads(pickle.dumps(log))
++    log.write(_record([_completion(1.0)]), target_step=0, kept=True, filter_rewards=[1.0],
++              start_version=0, end_version=0)
++    copy = pickle.loads(pickle.dumps(log))
++    assert copy._handle is None and copy._passes == log._passes
++
++
++def test_a_failing_log_only_warns(tmp_path, capsys):
++    manager = _manager(coef=0.0, log_path=str(tmp_path / "missing-dir" / "log.jsonl"))
++    record = _record([_completion(1.0), _completion(0.0)])
++    manager._log_prompt_group(record, target_step=0, kept=True, start_version=0, end_version=0)
++    manager._log_prompt_group(record, target_step=0, kept=True, start_version=0, end_version=0)
++    out = capsys.readouterr().out
++    assert out.count("warn: prompt-group log") == 1
++
++
++def test_no_log_without_a_path():
++    manager = _manager(coef=0.0)
++    manager._log_prompt_group(_record([_completion(1.0)]), target_step=0, kept=True,
++                              start_version=0, end_version=0)
++    assert "dynamic_sampling/" not in " ".join(manager.drain_step_reward_metrics(0))
+-- 
+2.43.0
+
