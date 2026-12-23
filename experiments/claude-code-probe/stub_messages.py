@@ -90,7 +90,7 @@ SCENARIOS: dict[str, Callable[[int, str, dict], Reply]] = {
     "basic": lambda k, wd, st: _basic(k, wd),
     # the same with a thinking block before each reply (Apertus 2 reasons on every turn): echoed or dropped?
     "thinking": lambda k, wd, st: _basic(k, wd, thinking=True),
-    # a tool call whose input is what Gym would send for arguments that are not JSON (proposed patch 0049)
+    # a tool call whose input is what Gym would send for arguments that are not JSON (patch 0051)
     "badargs": lambda k, wd, st: Reply(
         [_call("Bash", {"_ng_unparsed_arguments": "ls -la"})] if k == 0 else [_text("Done.")]
     ),

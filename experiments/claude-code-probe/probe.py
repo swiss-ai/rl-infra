@@ -3,7 +3,7 @@ requests the way Gym's token capture would (login node, no GPU).
 
     python probe.py <gym checkout> <archive dir> <out dir> [scenario ...]
 
-<gym checkout>: a Gym tree with patch 0048 (ClaudeCodeNemoGym) applied; <archive dir>: fetch-claude-code.sh's CC_DIR
+<gym checkout>: a Gym tree with patch 0050 (ClaudeCodeNemoGym) applied; <archive dir>: fetch-claude-code.sh's CC_DIR
 (the probe unpacks the linux-arm64 or linux-x64 binary for this machine). For each scenario (stub_messages.SCENARIOS)
 and profile (default, bare) it builds the adapter with an api_base under a capture prefix, takes the command of
 `create_run_agent_commands` with the pod paths (binary, log, CLAUDE_CONFIG_DIR) moved under <out dir>, runs it in a

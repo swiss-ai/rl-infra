@@ -6,8 +6,8 @@
 #   AGENT=pi        run PV: the pi coding agent 1.5.2 (Gym 0048), the release tree Breithorn mounts into each pod
 #                   (Gym 0049); untested on the cluster
 #   AGENT=claude-code  run CV: Claude Code 2.1.326 (Gym 0050-0056; probed with experiments/claude-code-probe), the
-#                   release binary fetched once (fetch-claude-code.sh) and uploaded gzipped into each pod; 64K
-#                   smokes trained (jobs 1061395, 1061605), a full run is still pending
+#                   release binary fetched once (fetch-claude-code.sh) and uploaded gzipped into each pod; at 64K
+#                   a 10-step run (job 1064832) and a 20-step A/B against OpenCode trained (README.md, run CV)
 # (another agent = a new AGENT value: common.sh agent_v_tag / agent_v_agent / agent_v_overlays / check_gym_agents,
 # its overlay run-<tag>.yaml, check.py)
 # The agent calls the model through the per-pod chisel tunnel (pod 127.0.0.1:8000 -> policy_model), and the token

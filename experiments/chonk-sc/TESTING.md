@@ -92,7 +92,7 @@ CTX=65536 AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh               
 CTX=65536 RUNS=pv bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=pi bash experiments/chonk-sc/run-agent-v.sh
 
-# run CV (Claude Code instead of OpenCode; probed against a stub and 64K smoke-tested, full run pending, README.md "Run CV")
+# run CV (Claude Code instead of OpenCode; 64K: a 10-step run and a 20-step A/B, README.md "Run CV")
 CTX=65536 RUNS=cv bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=claude-code bash experiments/chonk-sc/run-agent-v.sh
 
@@ -137,8 +137,8 @@ label) before starting the next run.
   since 2026-11-27); the runs use them (Gym 0047, pi 0049) and upload nothing; the trial logs show each binary's
   `--version`.
 - **Claude Code**: Breithorn does not mount it yet, so the gzipped release binary is uploaded per sandbox
-  (about 170 MB through the OpenSandbox gateway; Gym 0050 checks its sha256 in the pod). Run CV has done
-  64K one-step smokes (job 1061605); a full run is still pending. A mounted binary would avoid the upload
-  (see `README.md` "Run CV" and `PORTING.md`).
+  (about 170 MB through the OpenSandbox gateway; Gym 0050 checks its sha256 in the pod). Run CV has trained
+  at 64K: a 10-step run (job 1064832) and a 20-step A/B against OpenCode (jobs 5476097, 5476106). A mounted
+  binary would avoid the upload (see `README.md` "Run CV" and `PORTING.md`).
 - Gym runs at a pinned commit plus 56 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
   their way upstream into swiss-ai/nemo-gym.
