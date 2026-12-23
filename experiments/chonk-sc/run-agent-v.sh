@@ -17,6 +17,10 @@
 #                   image mounted into each pod at /opt/rl-tools/antigravity/<version>/agy, or with ANTIGRAVITY_INSTALL=upload
 #                   the pinned release archive fetched here (fetch-antigravity.sh) and uploaded into each pod; it speaks
 #                   only the Gemini API, which Gym's model server serves (Gym 0070); local tools only, no subagents
+#   AGENT=claude-code  run CC: Claude Code 2.1.326 (Gym 0072-0079; probed with experiments/claude-code-probe), the
+#                   agent-image-volumes OCI image mounted into each pod at /opt/rl-tools/claude-code/<version>/claude;
+#                   at 64K a 10-step run (job 1064832) and a 20-step A/B against OpenCode trained, both still with the
+#                   uploaded binary (README.md, run CC)
 # (another agent = a new AGENT value: common.sh agent_v_tag / agent_v_agent / agent_v_overlays / check_gym_agents,
 # its overlay run-<tag>.yaml, check.py)
 # The agent calls the model through the per-pod chisel tunnel (pod 127.0.0.1:8000 -> policy_model), and the token
@@ -38,8 +42,8 @@
 #   SMOKE=2 AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
 #   = STEPS=3 PROMPTS=4 JOB_TIME=04:30:00 (long context 06:00:00)
 # 10 steps (the defaults): AGENT=opencode bash experiments/chonk-sc/run-agent-v.sh
-# Check first: RUNS=ov (AGENT=opencode), RUNS=pv (AGENT=pi) or RUNS=hv (AGENT=hermes) bash experiments/chonk-sc/check.sh
-# (same env as here).
+# Check first: RUNS=ov (AGENT=opencode), RUNS=pv (AGENT=pi), RUNS=hv (AGENT=hermes) or RUNS=cc (AGENT=claude-code)
+# bash experiments/chonk-sc/check.sh (same env as here).
 # Env: AGENT (required), STEPS (10), PROMPTS (8; x 8 rollouts, train_global_batch_size PROMPTS x 8, a multiple
 # of the data-parallel size), SANDBOXES (64: harbor_agent concurrency = at most 64 pods on Breithorn; one pod per
 # trial, the agent pod is stopped before the verifier pod starts), CTX (24576; 16384 = the 12-node recipe),
@@ -53,7 +57,8 @@
 # OPENCODE_TIMEOUT_SEC), HERMES_VERSION (0.23.6); for AGENT=codex:
 # CODEX_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), CODEX_VERSION (0.174.0); for AGENT=antigravity:
 # ANTIGRAVITY_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), ANTIGRAVITY_VERSION (1.5.30), ANTIGRAVITY_INSTALL (mounted;
-# upload until the image is mounted), ANTIGRAVITY_DIR ($SCRATCH/antigravity; upload only)
+# upload until the image is mounted), ANTIGRAVITY_DIR ($SCRATCH/antigravity; upload only); for AGENT=claude-code:
+# CC_TIMEOUT_SEC (as OPENCODE_TIMEOUT_SEC), CC_VERSION (2.1.326), CC_PROFILE (default or bare)
 # ($SCRATCH/chisel), the long-context knobs (common.sh: SFT_CKPT, THINKING, CP, KCP, CAP, NCCL_MIN, MAX_NEW, MAX_TURNS,
 # AGENT_CAP, TTL, MASK_AGENT_TIMEOUT, MASK_OVERFLOW, KCP_MEGATRON_DIR, KCP_FLA_DIR, KCP_EDF_NAME, HANG_*),
 # and as run-v.sh: VERIFIED_STORE, HARBOR_ROOT ($SCRATCH/osb/harbor_verified), COLLECT_ARGS, EXCLUDE_CAMPAIGNS,
@@ -165,7 +170,7 @@ for chk in check_gym_capture "check_gym_agents ${AGENT}" check_nemo_rl_clone; do
         exit 1
     fi
 done
-for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC COPILOT_VERSION COPILOT_TIMEOUT_SEC CODEX_VERSION CODEX_TIMEOUT_SEC ANTIGRAVITY_VERSION ANTIGRAVITY_TIMEOUT_SEC ANTIGRAVITY_INSTALL ANTIGRAVITY_DIR; do
+for v in OPENCODE_VERSION OPENCODE_TIMEOUT_SEC OPENCODE_DEBUG PI_VERSION PI_TIMEOUT_SEC HERMES_VERSION HERMES_TIMEOUT_SEC COPILOT_VERSION COPILOT_TIMEOUT_SEC CODEX_VERSION CODEX_TIMEOUT_SEC ANTIGRAVITY_VERSION ANTIGRAVITY_TIMEOUT_SEC ANTIGRAVITY_INSTALL ANTIGRAVITY_DIR CC_VERSION CC_TIMEOUT_SEC CC_PROFILE; do
     [[ -z "${!v:-}" ]] || export "${v}"
 done
 # chisel: the client runs on the node (linux arm64, from CHISEL_DIR — fetched here by fetch-chisel.sh,
@@ -189,6 +194,7 @@ case "${AGENT}" in
         else
             AGENT_IN_POD="/opt/rl-tools/antigravity/${ANTIGRAVITY_VERSION:-1.5.30}/agy (mounted)"
         fi ;;
+    claude-code) AGENT_IN_POD="/opt/rl-tools/claude-code/${CC_VERSION:-2.1.326}/claude (mounted)" ;;
     *) AGENT_IN_POD="/opt/rl-tools/opencode/${OPENCODE_VERSION:-1.17.11}/opencode (mounted)" ;;
 esac
 echo "== chisel client on the node: ${CHISEL_DIR}/chisel_${CHISEL_VERSION}_linux_arm64; in the pods (mounted):" \
@@ -212,7 +218,16 @@ AGENT_END="${OPENCODE_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != openhands ]] || AGENT_END="${OPENHANDS_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != codex ]] || AGENT_END="${CODEX_TIMEOUT_SEC:-1740}"
 [[ "${AGENT}" != antigravity ]] || AGENT_END="${ANTIGRAVITY_TIMEOUT_SEC:-1740}"
+[[ "${AGENT}" != claude-code ]] || AGENT_END="${CC_TIMEOUT_SEC:-1740}"
 [[ "${LONG_CTX}" != 1 ]] || echo "== long context: SFT ${SFT_CKPT}, thinking ${THINKING}, CP ${CP} KCP ${KCP}, cap ${CAP:-none}," \
      "${MAX_NEW:-6144} tokens per turn, ${MAX_TURNS:-30} turns, agent cap ${AGENT_CAP:-1800} s, ${AGENT} ends at ${AGENT_END} s," \
      "TTL ${TTL:-3600} s, mask agent timeout ${MASK_AGENT_TIMEOUT}, mask overflow ${MASK_OVERFLOW}, recipe copy ${AGENT_V_RECIPE}"
+# Claude Code sends no prompt of CTX - MAX_NEW - 3000 tokens or more (its blocking limit, terminal_reason
+# blocking_limit), and its own first prompt is about 4.8K Apertus 2 tokens: below 64K most episodes end there
+# (smokes on Santis: 8 of 16 trials at 16K, 28 of 32 at 32K, 1 of 32 at 64K).
+if [[ "${AGENT}" == claude-code ]] && (( CTX < 65536 )); then
+    echo "== WARNING: Claude Code stops before a prompt of ${CTX} - ${MAX_NEW:-6144} - 3000 tokens; with its first" \
+         "prompt of about 4.8K tokens that leaves about $(( CTX - ${MAX_NEW:-6144} - 3000 - 4800 )) tokens per episode." \
+         "Run CC trains at CTX=65536 (README.md, run CC)." >&2
+fi
 exec bash "${ROOT}/run-harbor-osb.sh" "${AGENT_V_ARGS[@]}" "$@"

@@ -198,7 +198,8 @@ sft_task_copy() {
 }
 
 # Run OV (run-agent-v.sh AGENT=opencode): OpenCode inside each pod on Kostas' verified tasks (the task file of
-# run V), on the SC path; run PV (AGENT=pi) the same with the pi coding agent: an in-pod agent only makes OpenAI-compatible HTTP calls, so its token IDs come from Gym's
+# run V), on the SC path; run PV (AGENT=pi) the same with the pi coding agent, run CC (AGENT=claude-code) with Claude
+# Code (Anthropic Messages): an in-pod agent only makes HTTP calls to the model server, so its token IDs come from Gym's
 # token capture at the model endpoint, which only the SC entrypoint turns on (NeMo-RL
 # single_controller_utils/setup.py token_capture; the Gym entrypoint of run V has none). Another in-pod agent is
 # one more AGENT value: a case in agent_v_tag, agent_v_overlays and check_gym_agents (and check.py).
@@ -212,7 +213,8 @@ verified_task_copy() {
     grep -q '^env:' "$1" && ! grep -qE '^(defaults|script):' "$1" || { echo "verified_task_copy: unexpected ${VERIFIED_TASK}" >&2; return 1; }
 }
 
-# agent_v_tag <agent>: the run's short name (run OV = opencode, run PV = pi); unknown agents fail here first.
+# agent_v_tag <agent>: the run's short name (run OV = opencode, run PV = pi, run CC = claude-code); unknown agents
+# fail here first.
 agent_v_tag() {
     case "$1" in
         opencode) echo ov ;;
@@ -222,11 +224,12 @@ agent_v_tag() {
         codex) echo cx ;;
         openhands) echo oh ;;
         antigravity) echo ag ;;
-        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV), hermes (run HV), copilot (run CV), codex (run CX), openhands (run OH) or antigravity (run AG), not '$1'" >&2; return 1 ;;
+        claude-code) echo cc ;;
+        *) echo "agent_v_tag: AGENT must be opencode (run OV), pi (run PV), hermes (run HV), copilot (run CV), codex (run CX), openhands (run OH), antigravity (run AG) or claude-code (run CC), not '$1'" >&2; return 1 ;;
     esac
 }
 
-# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv / RUNS=hv / RUNS=cv / RUNS=cx / RUNS=oh / RUNS=ag).
+# agent_v_agent <tag>: the inverse (check.sh RUNS=ov / RUNS=pv / RUNS=hv / RUNS=cv / RUNS=cx / RUNS=oh / RUNS=ag / RUNS=cc).
 agent_v_agent() {
     case "$1" in
         ov) echo opencode ;;
@@ -236,6 +239,7 @@ agent_v_agent() {
         cx) echo codex ;;
         oh) echo openhands ;;
         ag) echo antigravity ;;
+        cc) echo claude-code ;;
         *) echo "agent_v_agent: no in-pod agent run '$1'" >&2; return 1 ;;
     esac
 }
@@ -272,14 +276,14 @@ agent_v_defaults() {
     : "${STEPS:=10}" "${PROMPTS:=8}" "${SANDBOXES:=64}" "${GATEWAY_PROXY:=0}" "${MODEL_CALLS:=1}"
     : "${HARBOR_ROOT:=${SCRATCH}/osb/harbor_verified}"
     [[ "${GATEWAY_PROXY}" == [01] ]] || { echo "agent_v_defaults: GATEWAY_PROXY must be 0 or 1, not ${GATEWAY_PROXY}" >&2; return 1; }
-    # OpenCode / pi end 60 s before Harbor's agent cap, so their exit status and log are recorded (run-ov.yaml,
-    # run-pv.yaml)
+    # OpenCode / pi / Claude Code end 60 s before Harbor's agent cap, so their exit status and log are recorded
+    # (run-ov.yaml, run-pv.yaml, run-cc.yaml)
     if [[ -n "${AGENT_CAP}" ]]; then
         : "${OPENCODE_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${PI_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
         : "${HERMES_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${COPILOT_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${OPENHANDS_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
-        : "${CODEX_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${ANTIGRAVITY_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
+        : "${CODEX_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${ANTIGRAVITY_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}" "${CC_TIMEOUT_SEC:=$(( AGENT_CAP - 60 ))}"
         export OPENCODE_TIMEOUT_SEC PI_TIMEOUT_SEC HERMES_TIMEOUT_SEC COPILOT_TIMEOUT_SEC OPENHANDS_TIMEOUT_SEC CODEX_TIMEOUT_SEC
-        export ANTIGRAVITY_TIMEOUT_SEC
+        export ANTIGRAVITY_TIMEOUT_SEC CC_TIMEOUT_SEC
     fi
     export CTX STEPS PROMPTS SANDBOXES GATEWAY_PROXY MODEL_CALLS HARBOR_ROOT AGENT_V_RECIPE AGENT_V_DP
 }
@@ -288,7 +292,8 @@ agent_v_defaults() {
 #   run-b-harbor-sc.yaml run-s-sft.yaml     SC, token capture, the SFT model, pod labels, credentials by file
 #   <agent overlay>, tunnel-sc.yaml          the agent in the pod (model URL = the tunnel's pod end), the tunnel
 #   run-agent-v.yaml                        what the verified tasks need on SC for any in-pod agent
-#   run-<tag>.yaml                          the agent's settings for these tasks (run-ov.yaml, run-pv.yaml: WORKDIR, 1740 s)
+#   run-<tag>.yaml                          the agent's settings for these tasks (run-ov.yaml, run-pv.yaml, run-cc.yaml:
+#                                           WORKDIR, 1740 s)
 agent_v_overlays() {
     printf '%s\n' "${HERE}/run-b-harbor-sc.yaml" "${HERE}/run-s-sft.yaml"
     case "$1" in
@@ -306,7 +311,9 @@ agent_v_overlays() {
                     "${HERE}/run-agent-v.yaml" "${HERE}/run-oh.yaml" ;;
         antigravity) printf '%s\n' "${CAPTURE_SC}/antigravity-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
                     "${HERE}/run-agent-v.yaml" "${HERE}/run-ag.yaml" ;;
-        *) echo "agent_v_overlays: AGENT must be opencode, pi, hermes, copilot, codex, openhands or antigravity, not $1" >&2; return 1 ;;
+        claude-code) printf '%s\n' "${CAPTURE_SC}/claude-code-sc.yaml" "${CAPTURE_SC}/tunnel-sc.yaml" \
+                    "${HERE}/run-agent-v.yaml" "${HERE}/run-cc.yaml" ;;
+        *) echo "agent_v_overlays: AGENT must be opencode, pi, hermes, copilot, codex, openhands, antigravity or claude-code, not $1" >&2; return 1 ;;
     esac
 }
 
@@ -370,14 +377,15 @@ compose_cfg() {
         # W: run O on SWE-Lego (run-s.sh AGENT=opencode TASKS=swe-lego): + run-s-swe-lego.yaml
         w) compose_cfg o "$2" || return 1
            printf '  - %s\n' "$(realpath "${HERE}/run-s-swe-lego.yaml")" >> "$2" ;;
-        # OV / PV / HV / CV / CX / OH / AG: run-agent-v.sh AGENT=opencode / pi / hermes / copilot / codex / openhands /
-        # antigravity (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs agent_v_defaults first (the recipe follows CTX)
-        ov|pv|hv|cv|cx|oh|ag) local o agent
+        # OV / PV / HV / CV / CX / OH / AG / CC: run-agent-v.sh AGENT=opencode / pi / hermes / copilot / codex / openhands /
+        # antigravity / claude-code (run-harbor-osb.sh writes RECIPE, TASK, OVERLAY...); needs agent_v_defaults first (the
+        # recipe follows CTX)
+        ov|pv|hv|cv|cx|oh|ag|cc) local o agent
            agent="$(agent_v_agent "$1")" || return 1
            verified_task_copy "${2%.yaml}-task.yaml" || return 1
            printf 'defaults:\n  - %s\n  - %s\n' "${AGENT_V_RECIPE}" "$(realpath "${2%.yaml}-task.yaml")" > "$2"
            while read -r o; do printf '  - %s\n' "$(realpath "${o}")" >> "$2"; done < <(agent_v_overlays "${agent}") ;;
-        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv, hv, cv, cx, oh or ag" >&2; return 1 ;;
+        *) echo "compose_cfg: run must be a, b, s, o, w, ov, pv, hv, cv, cx, oh, ag or cc" >&2; return 1 ;;
     esac
 }
 
@@ -666,8 +674,8 @@ check_gym_capture() {
 }
 
 # check_gym_agents <agent>: the in-pod agent (opencode: runs O/OV; pi: run PV; hermes: run HV; copilot: run CV;
-# codex: run CX; openhands: run OH; antigravity: run AG) and the per-pod model tunnel are in the Gym checkout (after
-# check_gym_capture). Returns the number of failures.
+# codex: run CX; openhands: run OH; antigravity: run AG; claude-code: run CC) and the per-pod model tunnel are in the
+# Gym checkout (after check_gym_capture). Returns the number of failures.
 check_gym_agents() {
     local g="${NEMO_RL_DIR}/3rdparty/Gym-workspace/Gym" fails=0
     local ca="${g}/responses_api_agents/harbor_agent/custom_agents"
@@ -771,6 +779,51 @@ check_gym_agents() {
             grep -q "def antigravity_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
                 && ok "Gym patch 0071: failure classes from the CLI's stream-json events (agent/antigravity.txt)" \
                 || bad "Gym patch 0071 missing (antigravity_end_flags in harbor_agent/failure_classes.py)" ;;
+        claude-code)
+            grep -q "class ClaudeCodeNemoGym" "${ca}/claude_code_nemo_gym.py" 2>/dev/null \
+                && grep -q "claude_bin" "${ca}/claude_code_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0072: ClaudeCodeNemoGym (the agent-image-volumes mount at /opt/rl-tools/claude-code/<version>/claude, capture-safe settings)" \
+                || bad "Gym patch 0072 missing (ClaudeCodeNemoGym with claude_bin, custom_agents/claude_code_nemo_gym.py)"
+            # without it a Claude Code rollout that ran into the context limit reads as ok
+            grep -q "def claude_code_end_flags" "${g}/responses_api_agents/harbor_agent/failure_classes.py" 2>/dev/null \
+                && ok "Gym patch 0072: failure classes from Claude Code's events (agent/claude-code.txt)" \
+                || bad "Gym patch 0072 missing (claude_code_end_flags in harbor_agent/failure_classes.py)"
+            # without it Claude Code's echo of a call (schema defaults filled in, string numbers converted) matches no
+            # parent and the rollout is masked (probe: Edit's replace_all)
+            grep -q "def normalize_to_schema" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
+                && ok "Gym patch 0073: tool calls compared against the request's tool schemas (Claude Code's echo)" \
+                || bad "Gym patch 0073 missing (normalize_to_schema in nemo_gym/token_id_capture/fingerprint.py)"
+            # without it an overflow makes Claude Code re-send its request with a resume prompt (one more root each)
+            grep -q "_is_context_overflow_placeholder" "${g}/nemo_gym/base_responses_api_model.py" 2>/dev/null \
+                && ok "Gym patch 0073: context overflow answered with 400 prompt is too long on /v1/messages" \
+                || bad "Gym patch 0073 missing (_is_context_overflow_placeholder in nemo_gym/base_responses_api_model.py)"
+            # without it NeMo-RL's Apertus 2 encoder rejects every request (Claude Code's environment system message)
+            grep -q "late_system_messages_as_user" "${g}/responses_api_models/vllm_model/app.py" 2>/dev/null \
+                && ok "Gym patch 0074: late system messages sent as user messages (vllm_model)" \
+                || bad "Gym patch 0074 missing (late_system_messages_as_user in responses_api_models/vllm_model/app.py)"
+            # without it Claude Code echoes a command without its leading `cd <cwd> && ` (and other rewrites): the next
+            # call matches no parent and the rollout is masked (19 of 32 at 64K, job 1061276)
+            grep -q "CLAUDE_CODE_HUMBLE_HAMMOCK" \
+                "${g}/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0075: Claude Code echoes tool calls as the model sent them" \
+                || bad "Gym patch 0075 missing (CLAUDE_CODE_HUMBLE_HAMMOCK in custom_agents/claude_code_nemo_gym.py)"
+            # without it a reply of reasoning alone (finished as length) that Claude Code drops and re-sends leaves the
+            # next call with two parents, and the rollout is masked (2 of 32 at 64K, job 1061395)
+            grep -qE "^FINGERPRINT_VERSION = ([8-9]|[1-9][0-9]+)$" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
+                && ok "Gym patch 0076: a reply of reasoning alone hashes the empty-turn marker" \
+                || bad "Gym patch 0076 missing (FINGERPRINT_VERSION 8 in nemo_gym/token_id_capture/fingerprint.py)"
+            # without it a dropped empty reply stays a childless sibling of the continuation: ambiguous_terminal
+            grep -q "empty_reply" "${g}/nemo_gym/token_id_capture/staging/records.py" 2>/dev/null \
+                && ok "Gym patch 0077: an empty reply is not a terminal call" \
+                || bad "Gym patch 0077 missing (empty_reply in nemo_gym/token_id_capture/staging/records.py)"
+            # without it consecutive empty replies leave several empty leaves: ambiguous_terminal
+            grep -q "childless empty leaves" "${g}/nemo_gym/token_id_capture/staging/terminal.py" 2>/dev/null \
+                && ok "Gym patch 0078: consecutive empty replies select the latest terminal" \
+                || bad "Gym patch 0078 missing (empty-leaf selection in nemo_gym/token_id_capture/staging/terminal.py)"
+            # without it a tool call written with 4.0, which Claude Code echoes as 4, matches no parent (job 1154429)
+            grep -qE "^FINGERPRINT_VERSION = (9|[1-9][0-9]+)$" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
+                && ok "Gym patch 0079: whole-number floats in tool calls compare as integers" \
+                || bad "Gym patch 0079 missing (FINGERPRINT_VERSION 9 in nemo_gym/token_id_capture/fingerprint.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"

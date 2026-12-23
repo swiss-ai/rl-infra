@@ -297,9 +297,9 @@ def expect(name, got, want):
 
 
 print("  --- plan")
-# runs OV / PV / HV / CV / CX / OH / AG (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh
-# exports (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
-AV = EXPECT in ("ov", "pv", "hv", "cv", "cx", "oh", "ag")
+# runs OV / PV / HV / CV / CX / OH / AG / CC (run-agent-v.sh): the expected values are the launcher's knobs, which
+# check.sh exports (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
+AV = EXPECT in ("ov", "pv", "hv", "cv", "cx", "oh", "ag", "cc")
 ENV = os.environ
 if AV:
     av_ctx, av_steps, av_prompts = int(ENV["CTX"]), int(ENV["STEPS"]), int(ENV["PROMPTS"])
@@ -533,6 +533,22 @@ else:
                    vm.get("gemini_end_turn_on_cut_or_empty"), True)
             expect("vllm_model propagate_context_overflow_errors (a context-length 400 ends the CLI's run)",
                    vm.get("propagate_context_overflow_errors"), True)
+        if EXPECT == "cc":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "ClaudeCodeNemoGym")
+            expect("Claude Code version (Gym 0072: probed against 2.1.326)", kw.get("version"), "2.1.326")
+            expect("Claude Code binary (Gym 0072: the agent-image-volumes mount)", kw.get("claude_bin"),
+                   "/opt/rl-tools/claude-code/2.1.326/claude")
+            expect("Claude Code profile (CC_PROFILE)", kw.get("claude_profile"), ENV.get("CC_PROFILE") or "default")
+            expect("claude_workdir unset (the task's WORKDIR, run-cc.yaml)", kw.get("claude_workdir"), None)
+            expect("Claude Code timeout (CC_TIMEOUT_SEC, default agent cap - 60)", kw.get("claude_timeout_sec"),
+                   int(ENV.get("CC_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("claude_timeout_sec") < av_cap else fail)(
+                f"Claude Code timeout {kw.get('claude_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi / hermes / copilot / codex / openhands / antigravity kwargs",
+                   sorted(k for k in kw if k.startswith(
+                       ("opencode_", "pi_", "hermes_", "copilot_", "codex_", "openhands_", "antigravity_"))), [])
+            expect("late_system_messages_as_user (Gym 0074, Apertus 2 takes system messages only first)",
+                   vm.get("late_system_messages_as_user"), True)
         expect("sampling_overrides = train profile",
                dict(vm.get("sampling_overrides") or {}),
                {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})
