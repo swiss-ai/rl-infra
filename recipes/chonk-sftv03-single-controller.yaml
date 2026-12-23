@@ -1,0 +1,47 @@
+# Chonk SFT v0.3 (chonk-sftv03.yaml) on NeMo-RL's single controller, as minichonk-single-controller.yaml is for
+# MiniChonk: a CPU-only Ray actor runs rollouts and training as two pumps over a TransferQueue data plane. Opt-in: a
+# task takes it with
+#   recipe: recipes/chonk-sftv03-single-controller.yaml
+#   script: examples/run_grpo_single_controller.py
+# Model, trainer, vLLM, batch, loss and reward shaping are
+# chonk-sftv02.yaml's; this file changes only what the single controller needs:
+# - async_rl replaces grpo.async_grpo, which must be null: max_trajectory_age_steps 4 is the in_order sampler with
+#   lookahead 4, each step training exactly the prompts stamped for it, the whole step at once. The caps are num_prompts_per_step x 5 for the recipe's 512 prompts; a task with another
+#   num_prompts_per_step sets them again.
+# - dynamic sampling (NeMo-RL patch 0083): a prompt group whose 16 rewards are equal after the truncation rule
+#   (before the length decay) is dropped and its slot refilled from the upcoming prompts, until the step holds
+#   num_prompts_per_step groups with reward spread; no limit on refills. skip_zero_advantage_groups is off: no
+#   such group reaches training. Every finished group, kept or dropped, goes to <log_dir>/prompt_groups.jsonl.
+#   The refills use the data faster than the steps do, so max_num_epochs is 10 (an epoch is one pass of the
+#   step mix, as the loader counts it), far more than a run uses: max_num_steps ends the run, and each dataset
+#   restarts on its own when it runs out. Without dynamic sampling a task sets
+#   grpo.use_dynamic_sampling: false, skip_zero_advantage_groups: true and max_num_epochs: 1, as chonk-sftv02.yaml.
+# - data_plane: TransferQueue's in-process simple backend; checkpoints keep the unconsumed rollouts.
+# - rollout and vLLM telemetry every 60 s (rollout/throughput/* in W&B, vLLM preemptions with patch 0076).
+# Validation runs between steps (grpo.validate, NeMo-RL patch 0078).
+defaults: chonk-sftv03.yaml
+
+grpo:
+  async_grpo: null
+  use_dynamic_sampling: true
+  dynamic_sampling_max_gen_batches: null
+  skip_zero_advantage_groups: false
+  max_num_epochs: 10
+
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 4
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: 2560
+  max_buffered_rollouts: 2560
+
+rollout_checkpointing:
+  telemetry_interval_s: 60
+
+data_plane:
+  enabled: true
+  backend: simple
+
+checkpointing:
+  save_data_plane: true

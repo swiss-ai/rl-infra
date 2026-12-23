@@ -14,8 +14,8 @@
 #   SC runs it since NeMo-RL patch 0074, with a pure GRPO loss (no KL penalty).
 # - checkpoints keep the unconsumed rollouts (save_data_plane), which SC requires with checkpointing on.
 # - rollout telemetry every 60 s, vLLM preemptions included (rollout_checkpointing.telemetry_interval_s).
-# SC also refuses validation: the task sets grpo.val_at_start/val_at_end false and val_period 0 (experts/main.yaml,
-# which goes on top of this recipe, turns them on). Several dataloaders run since NeMo-RL patch 0073. Patches that change
+# Validation runs between steps as in the legacy loop (grpo.validate, NeMo-RL patch 0078): experts/main.yaml, which
+# goes on top of this recipe, turns it on; a task without validation data sets grpo.val_period 0. Several dataloaders run since NeMo-RL patch 0073. Patches that change
 # grpo.py's loop (judge pool, rollout dumps, save before validation, non-finite logprob drop) do not act here;
 # preflight.sh checks the rest (backends/nemo-rl/config/preflight.sh, "single controller").
 defaults: minichonk.yaml
