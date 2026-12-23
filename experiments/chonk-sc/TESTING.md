@@ -100,6 +100,10 @@ SMOKE=1 CTX=65536 AGENT=hermes bash experiments/chonk-sc/run-agent-v.sh
 CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh
 # (before the image is pushed: ANTIGRAVITY_INSTALL=upload on both lines; the release archive is uploaded into each pod)
+# run CC (Claude Code, the agent-image-volumes OCI image mounted into every sandbox; at 64K a 10-step run and a 20-step
+# A/B trained with the binary then still uploaded, README.md "Run CC")
+CTX=65536 RUNS=cc bash experiments/chonk-sc/check.sh
+SMOKE=1 CTX=65536 AGENT=claude-code bash experiments/chonk-sc/run-agent-v.sh
 
 # run V (Terminus-2)
 SMOKE=1 CTX=65536 DRY_RUN=1 bash experiments/chonk-sc/run-v-24k.sh
@@ -142,7 +146,10 @@ label) before starting the next run.
   since 2026-11-27); the runs use them (Gym 0049, pi 0052) and upload nothing; the trial logs show each binary's
   `--version`. OpenCode and chisel ran on the cluster: job 1070032 (run OV smoke at 32K, 2026-11-30), 31/31 started
   pods used both mounts; pi: job 1073825 (run PV smoke at 64K, 2026-12-01), 32/32 trials used the mount.
-- Gym runs at a pinned commit plus 54 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
+- **Claude Code**: mounted like the others (`/opt/rl-tools/claude-code/<version>/claude`, Gym 0072). Run CC trained
+  at 64K with the gzipped release binary still uploaded per sandbox: a 10-step run (job 1064832) and a 20-step A/B
+  against OpenCode (jobs 5476097, 5476106); the mount replaces that upload (see `README.md` "Run CC").
+- Gym runs at a pinned commit plus 79 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
   their way upstream into swiss-ai/nemo-gym.
 - **pi and token capture**: pi keeps only the parsed tool arguments and echoes a call whose arguments failed to parse
   as `{}` (or as the repaired JSON), so the strict capture fingerprint no longer matches the recorded reply and the

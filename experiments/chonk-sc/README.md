@@ -1,4 +1,4 @@
-# Apertus 2 Chonk on NeMo-RL's Single-Controller path (step 0, run A, run B, run S, run OV, run PV, run HV)
+# Apertus 2 Chonk on NeMo-RL's Single-Controller path (step 0, run A, run B, run S, run OV, run PV, run HV, run CC)
 
 **New here? Start with `TESTING.md`**: prerequisites, commands and expected results of runs V and OV at 64K.
 **`PORTING.md`**: which pieces to take for another model, task set, cluster or harness.
@@ -21,6 +21,7 @@ i.e. vLLM DP4 per node through NVIDIA-NeMo/RL#2517) trained through
 | `run-pv.yaml` | run PV (`run-agent-v.sh AGENT=pi`): the pi coding agent instead of OpenCode; not run on the cluster yet |
 | `run-hv.yaml` | run HV (`run-agent-v.sh AGENT=hermes`): Hermes Agent instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox |
 | `run-ag.yaml` | run AG (`run-agent-v.sh AGENT=antigravity`): Google's Antigravity CLI instead of OpenCode, on Gym's Gemini API routes; not run on the cluster yet |
+| `run-cc.yaml` | run CC (`run-agent-v.sh AGENT=claude-code`, Gym 0072-0079): Claude Code instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox; trained at 64K and 128K, then with the binary uploaded (section Run CC) |
 | `common.sh` | config composition, the long-context profile of runs V and OV, and the clone / Gym checks, shared by the scripts |
 
 Runs A and B: 3 steps, `async_rl` sampler `in_order` with lookahead 0 (synchronous), one chunk per
@@ -393,6 +394,68 @@ upload "installed the uploaded Antigravity CLI 1.5.30 at /installed-agent/antigr
 line of a failed run), `agent/antigravity/` (the CLI's log and transcripts), the capture's rejected rows, and in
 `model-calls/` that every call is `/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent` with the five
 tools, and that no call follows a cut or empty reply.
+
+## Run CC: Claude Code on the verified tasks (`run-agent-v.sh AGENT=claude-code`)
+
+Run OV with Claude Code 2.1.326 instead of OpenCode: same tasks, layout, tunnel, token capture and long-context
+profile, with `../harbor-capture-sc/claude-code-sc.yaml` and `run-cc.yaml` in place of `opencode-sc.yaml` and
+`run-ov.yaml`. Claude Code speaks Anthropic Messages to the Gym model server's `/v1/messages`. The agent-image-volumes OCI
+image (rl-registry `rl-tools/claude-code`, the native linux-x64 release binary; `images/agent-bin/build.sh claude-code`
+on the agent-image-volumes branch) is mounted into every sandbox at `/opt/rl-tools/claude-code/<version>/claude`;
+nothing is uploaded. The runs in the table below predate the mount: each sandbox got an uploaded copy of the gzipped
+binary (about 170 MB). `CC_TIMEOUT_SEC` (1740 s; `AGENT_CAP - 60` at long context) ends it before
+Harbor's agent cap; `CC_PROFILE=bare` uses `--bare`'s minimal system prompt. Claude Code is closed source, so its
+settings were checked by their effect with `../claude-code-probe/` (details in its README).
+
+Gym patches it needs:
+- 0072: the adapter (`ClaudeCodeNemoGym`): the mounted binary, capture-safe settings (no compaction, retries,
+  sub-agents, web tools, MCP or task-repository settings), `--max-turns`, failure classes from `agent/claude-code.txt`.
+- 0073: tool calls compared against the request's tool schemas, unparseable tool arguments served, and the
+  context-overflow placeholder answered with a 400 "prompt is too long", which ends the episode.
+- 0074: Claude Code's environment section, a system message after the first user message, reaches Apertus 2 as a
+  user message (`late_system_messages_as_user`); Apertus 2 takes system messages only first.
+- 0075: Claude Code echoes tool calls as the model sent them (`CLAUDE_CODE_HUMBLE_HAMMOCK=1`). By default it rewrites
+  some, e.g. drops a leading `cd /workspace && `, and the rollout is masked.
+- 0076-0078: a reply that Claude Code drops and re-sends (an empty or reasoning-only `max_tokens` reply) keeps the
+  rollout's lineage and is not taken as its last call.
+- 0079: a whole-number float in a tool call (`"limit": 4.0`) matches Claude Code's echo of it (`4`).
+
+| Run | Jobs | Result |
+|---|---|---|
+| One node: Qwen3-4B, micro tasks, 2x2x1 and 8x4x3 | 1060870, 1061238 | Trains; 5 of 96 rollouts masked by echo rewrites (fixed by 0075) |
+| Smokes at 16K (v0.1), 32K (v0.2, CP 4), 64K (CP 8, KCP) | 1061266, 1061268, 1061276 | No non-zero gradient: the blocking limit (below) ended 8 of 16 trials at 16K and 28 of 32 at 32K; echo rewrites masked 19 of 32 at 64K |
+| 64K smoke with 0075 | 1061395 | Grad norm 0.114, 21 of 32 valid; 2 masked after a dropped reasoning-only reply (fixed by 0076) |
+| 64K smoke with 0076 | 1061605 | 19 of 32 valid; 3 `ambiguous_terminal` (fixed by 0077); 3 uploads hit the 300 s write timeout |
+| 64K smoke with 0077 | 1064831 | 24 of 32 valid, mean reward 0.25; only FACET timeouts masked |
+| 10 steps, 64K, 8x8 | 1064832 | All steps trained (2h52m); 491 of 640 rollouts ok; 3 `ambiguous_terminal` (fixed by 0078), 2 `unresolved_parent` not yet explained |
+| 20-step A/B against OpenCode, 64K, 8x8 | 5476097, 5476106 | Reward 0.172 vs 0.168; valid 48.9 vs 56.0 of 64; context overflows 158 vs 23; capture failures 1 vs 38 |
+| SFT v0.3, 64K, 8x8, 10 steps | 1154428 | 3h53m; 10.7 of 64 valid per step; 393 of 640 rollouts overflowed; step 9 trained nothing (51 sandbox setup timeouts) |
+| SFT v0.3, 128K (32 nodes), 8x8, 10 steps | 1154429 | 7h57m; 22.2 of 64 valid per step; 259 of 640 overflowed; step 5 trained nothing (all 64 infra); 1 `unresolved_parent` (fixed by 0079) |
+
+Known limits:
+- Claude Code sends no prompt of context - max output - 3000 tokens or more (`terminal_reason: blocking_limit`,
+  counted as a context overflow; `CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE` moves the limit). Its first prompt is 4678
+  Apertus 2 tokens, so below 64K most episodes end there; `run-agent-v.sh` warns below `CTX=65536`.
+- About 3% of calls at 64K end as `length` with neither text nor a usable tool call (NeMo-RL's Apertus 2 output
+  parser). Claude Code drops such a reply and re-sends the request with "Output token limit hit. Resume directly
+  ..." appended; 0076-0078 keep these rollouts.
+- SFT v0.3 writes about 3x more output tokens per call than v0.2 and seldom ends an episode on its own: 61% of its
+  rollouts overflow at 64K (v0.2: 12%) and 40% at 128K.
+- The v0.1 model often writes Claude Code's tool names in lowercase (`bash`, `write`), which Claude Code rejects;
+  v0.2 does not.
+- FACET (`timeout_sec = 120` in its `task.toml`) times out in every trial.
+
+```bash
+CTX=65536 RUNS=cc bash experiments/chonk-sc/check.sh
+SMOKE=1 CTX=65536 AGENT=claude-code DRY_RUN=1 bash experiments/chonk-sc/run-agent-v.sh
+SMOKE=1 CTX=65536 AGENT=claude-code bash experiments/chonk-sc/run-agent-v.sh      # 1 step, 4 x 8
+```
+
+What to look at in the smoke: `agent/setup/` ("using the mounted claude-code at /opt/rl-tools/claude-code/2.1.326/claude, --version: 2.1.326";
+a missing image lists `/opt/rl-tools`), `agent/command-0/` (return
+code; 1 after an API error), `agent/claude-code.txt` (the `result` event's `terminal_reason`), the capture's
+rejected rows (each extra or rewritten call masks the rollout; roots 1, chains 1 per rollout), and in
+`model-calls/` that every request is `POST /v1/messages` with one system prompt per rollout.
 
 ## Long context: runs V and OV at 64K (`CTX=65536`)
 
