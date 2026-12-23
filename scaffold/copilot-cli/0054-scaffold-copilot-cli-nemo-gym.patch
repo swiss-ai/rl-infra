@@ -1,0 +1,612 @@
+From c9b865064cc461e1e66f57d6a0a788052c179e86 Mon Sep 17 00:00:00 2001
+From: "Philip Mueller, CSCS" <philip.mueller@cscs.ch>
+Date: Sat, 5 Dec 2026 10:23:31 +0100
+Subject: [PATCH] scaffold(harbor_agent): THROWAWAY CopilotCliNemoGym stub
+ (scaffold-only, not used)
+
+SCAFFOLD ONLY. Not wired into any run/launcher. Does NOT run GitHub Copilot CLI, does
+NOT train, does NOT use any Copilot output. Proprietary Copilot CLI not modified/vendored;
+notices retained; no GitHub trademarks; BYOK subscription/auth unverified; NOT a legal opinion.
+
+- custom_agents/copilot_cli_nemo_gym.py: CopilotCliNemoGym(CopilotCli) stub matching the
+  Harbor CustomAgent contract; preflight; check_model_credentials no-op (as HermesNemoGym);
+  api_base; BYOK copilot_env (COPILOT_PROVIDER_TYPE=openai, COPILOT_PROVIDER_BASE_URL,
+  COPILOT_MODEL=policy, COPILOT_PROVIDER_API_KEY omitted if no auth; BYOK by base-url;
+  #5343); install + run stubs raise; populate_context_post_run no-op; HARBOR_AGENT_IMPORT_PATH.
+- custom_agents/copilot_pod/install-copilot-cli.sh.j2: install STUB (exits 1; TODO).
+- custom_agents/test_copilot_cli_nemo_gym.py: scaffold tests (no live use).
+
+Signed-off-by: Philip Mueller, CSCS <philip.mueller@cscs.ch>
+---
+ .../custom_agents/copilot_cli_nemo_gym.py     | 225 +++++++++++++++
+ .../custom_agents/copilot_pod/README.md       |  21 ++
+ .../copilot_pod/install-copilot-cli.sh.j2     |  42 +++
+ .../test_copilot_cli_nemo_gym.py              | 267 ++++++++++++++++++
+ 4 files changed, 555 insertions(+)
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/copilot_pod/README.md
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/copilot_pod/install-copilot-cli.sh.j2
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
+
+diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
+new file mode 100644
+index 000000000..8c13e1616
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
+@@ -0,0 +1,225 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++# =====================================================================================
++# SCAFFOLD ONLY — THROWAWAY. NOT WIRED INTO ANY RUN/LAUNCHER. NOT USED. NOT TESTED LIVE.
++#
++# This is NOT a working harness. It does NOT run GitHub Copilot CLI, does NOT train, and
++# does NOT use any Copilot output. GitHub Copilot CLI (github.com/github/copilot-cli) is a
++# SEPARATE PROPRIETARY product, NOT open source: we do NOT modify, adapt, translate, fork,
++# vendor or redistribute it (modified or standalone); we retain its notices; no GitHub
++# trademarks are used. Copilot SERVICE terms are separate + plan-specific; NOTHING here is
++# a legal opinion; NOT claiming license cleanliness beyond what was verified. See
++# `.claude/HANDOFF.md`. `install`/`run` are stubs that raise; `check_model_credentials`
++# is a no-op ONLY for scaffolding (mirrors HermesNemoGym); BYOK env wiring is provided as
++# data (`copilot_env`) for inspection/tests, NOT verified against a real `copilot` binary.
++#
++# License note for THIS file: original scaffolding, Apache-2.0 (NVIDIA SPDX header above);
++# it contains no code copied from Copilot CLI.
++# =====================================================================================
++"""SCAFFOLD ONLY (not used): a NeMo Gym `harbor_agent` custom agent for GitHub Copilot CLI.
++
++Mirrors `HermesNemoGym` / `PiNemoGym` / `OpenCodeNemoGym`: a Harbor `CustomAgent`
++(`harbor.agents.installed.copilot_cli.CopilotCli`, itself a `BaseInstalledAgent`,
++proprietary Copilot CLI is the in-sandbox runtime, NOT modified here) pointed at a NeMo
++Gym model server. `harbor_agent_import_path` would be
++`responses_api_agents.harbor_agent.custom_agents.copilot_cli_nemo_gym:CopilotCliNemoGym`
++(`HARBOR_AGENT_IMPORT_PATH`); NOT added to any run launcher here.
++
++BYOK (bring your own key/model), from verified Copilot CLI facts (NOT re-verified here,
++NOT run): Copilot CLI activates BYOK when `COPILOT_PROVIDER_BASE_URL` is set;
++`COPILOT_PROVIDER_TYPE=openai` (OpenAI-compatible incl. vLLM / Ollama / Azure / Anthropic /
++local); `COPILOT_MODEL`; `COPILOT_PROVIDER_API_KEY` (OMIT if no auth); NOT `providers.json`
++alone; `--model` WITHOUT base-url silently substitutes the subscription model (issue #5343)
++-> always set base-url. Point at our `policy_model` vLLM `http://127.0.0.1:8000/v1`, no API
++key. Model id `policy` (Gym's model server replaces the request's model with its own).
++`COPILOT_PROVIDER_WIRE_API=completions` (OpenAI chat-completions wire, as Harbor's
++CopilotCli) is relevant but NOT asserted here. `COPILOT_CONNECTION_TOKEN` (container) /
++`GH_TOKEN` / `GITHUB_TOKEN` / `/login`, an active Copilot subscription + `Copilot Requests`,
++and whether those are required in pure-BYOK mode are UNVERIFIED; NOT required by this no-op.
++
++`check_model_credentials` is overridden to a no-op exactly as `HermesNemoGym` does: in our
++setup the model endpoint is the Gym server through the per-sandbox tunnel and needs no
++OpenAI-style credential; Harbor's own `CopilotCli.check_model_credentials` would
++`require_api_key_for_default_endpoint` for a custom provider. NOTE: a real Copilot CLI may
++still need GitHub/Copilot auth + subscription even in BYOK (UNVERIFIED); this no-op is
++scaffolding, not a claim.
++
++Copilot CLI itself supports MCP; under token capture (Gym token_id_capture) a rollout is
++usable only if its model calls form one chain. Copilot CLI retains prompts (service data
++terms!), and any extra calls / history rewrites / retries / title calls it makes can break
++capture lineage (`unresolved_parent`, `ambiguous_terminal`, ...) — harbor masking applies
++(`harbor_mask_infra`, `harbor_mask_agent_timeout`, `harbor_mask_context_overflow`, mask
++no-capture / failed trial / no verifier) but token-capture fit for Copilot is UNVERIFIED.
++`populate_context_post_run` is a no-op here; Harbor's CopilotCli would write ATIF, but under
++capture output items are rebuilt server-side. NOT VERIFIED.
++"""
++
++import shlex
++from pathlib import Path
++from typing import Any, Mapping
++
++from harbor.agents.installed.base import with_prompt_template
++from harbor.agents.installed.copilot_cli import CopilotCli
++from harbor.environments.base import BaseEnvironment
++from harbor.models.agent.context import AgentContext
++
++from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    ExecInput,
++    drop_shared_kwargs,
++    kwargs_for_harbor_options,
++)
++
++
++# Gym's model server replaces the request's model with its own (vllm_model/app.py); Copilot
++# CLI gets a fixed id. `COPILOT_MODEL` is set explicitly AND `COPILOT_PROVIDER_BASE_URL`
++# (base-url always set; issue #5343).
++MODEL_ID = "policy"
++PROVIDER_TYPE = "openai"  # COPILOT_PROVIDER_TYPE=openai (OpenAI-compatible; vLLM)
++# our policy_model, OpenAI-compatible vLLM; no API key. Default; harbor_agent passes api_base.
++POLICY_MODEL_BASE_URL = "http://127.0.0.1:8000/v1"
++
++INSTALL_TEMPLATE = Path(__file__).parent / "copilot_pod" / "install-copilot-cli.sh.j2"
++# where a real install would put `copilot`; SCAFFOLD, nothing installed
++COPILOT_BIN = "copilot"
++
++# `harbor_agent_import_path` value that would wire this agent (NOT added to any launcher).
++HARBOR_AGENT_IMPORT_PATH = (
++    "responses_api_agents.harbor_agent.custom_agents.copilot_cli_nemo_gym:CopilotCliNemoGym"
++)
++
++NAME = "copilot-cli-nemo-gym"
++
++
++class CopilotCliNemoGym(CopilotCli):
++    """SCAFFOLD ONLY (throwaway, not used): Harbor Copilot CLI agent on a NeMo Gym model server.
++
++    Stub matching the Harbor `CustomAgent` contract. `install` and `run` raise; nothing is
++    installed, executed or trained. BYOK wiring is exposed as data (`copilot_env`).
++    """
++
++    @classmethod
++    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
++        # Harbor 0.25 checks kwargs before any trial (Job.create); ours are taken by __init__.
++        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
++
++    @classmethod
++    def check_model_credentials(cls, connection, *, kwargs, env, explicit_env=None) -> None:
++        """No-op (as HermesNemoGym): the model endpoint is the Gym server through the sandbox
++        tunnel and needs no OpenAI-style credential; Harbor's key resolution for copilot is
++        skipped. SCAFFOLD ONLY — a real Copilot CLI may still require GitHub/Copilot auth +
++        an active subscription even in BYOK (UNVERIFIED)."""
++        return None
++
++    def __init__(
++        self,
++        *args: Any,
++        api_base: str | None = None,
++        api_key: str | None = None,
++        responses_create_params: dict[str, Any] | None = None,
++        max_turns: int | None = None,
++        model_info: dict[str, Any] | None = None,
++        copilot_timeout_sec: int | None = None,
++        copilot_workdir: str | None = None,
++        copilot_config: dict[str, Any] | None = None,
++        **kwargs: Any,
++    ) -> None:
++        # Harbor's base keeps `version`, `reasoning_effort`, ...; drop shared kwargs.
++        super().__init__(*args, **drop_shared_kwargs(kwargs))
++        if not api_base:
++            raise ValueError("CopilotCliNemoGym needs api_base (harbor_agent passes the model server URL)")
++        if copilot_timeout_sec is not None and int(copilot_timeout_sec) <= 0:
++            raise ValueError(f"copilot_timeout_sec must be positive, got {copilot_timeout_sec!r}")
++        if copilot_workdir is not None and not str(copilot_workdir).startswith("/"):
++            raise ValueError(f"copilot_workdir must be an absolute path, got {copilot_workdir!r}")
++        self._api_base = api_base
++        # BYOK no auth: default None -> COPILOT_PROVIDER_API_KEY is OMITTED. SCAFFOLD.
++        self._api_key = api_key
++        self._responses_create_params = responses_create_params or {}
++        self._max_turns = int(max_turns) if max_turns else None
++        self._model_info = model_info or {}
++        self._timeout_sec = int(copilot_timeout_sec) if copilot_timeout_sec is not None else None
++        self._workdir = copilot_workdir
++        self._config_overlay = copilot_config or {}
++
++    @staticmethod
++    def name() -> str:
++        return NAME
++
++    # --- install (STUB) -----------------------------------------------------------------------
++
++    def install_variables(self) -> dict[str, str]:
++        """Variables of the install script (INSTALL_TEMPLATE). SCAFFOLD; nothing installed."""
++        return {
++            "version": shlex.quote(str(getattr(self, "_version", "") or "")),
++            "copilot_bin": shlex.quote(COPILOT_BIN),
++        }
++
++    async def install(self, environment: BaseEnvironment) -> None:
++        """SCAFFOLD STUB. Not implemented; does NOT download/install Copilot CLI, does NOT run it.
++
++        Real wiring (NOT done, NOT verified; proprietary Copilot CLI not modified/vendored):
++        render `copilot_pod/install-copilot-cli.sh.j2`, upload, run as root via
++        `installed_compat.install_from_template`, or use image `ghcr.io/github/copilot-cli`
++        with `COPILOT_CONNECTION_TOKEN`, or `curl -fsSL https://gh.io/copilot-install | bash`;
++        GitHub auth (`/login`, `GH_TOKEN`/`GITHUB_TOKEN`, `COPILOT_CONNECTION_TOKEN`) + an
++        active Copilot subscription + `Copilot Requests` are UNVERIFIED in pure BYOK.
++        """
++        raise NotImplementedError("CopilotCliNemoGym.install: scaffold-only, not implemented, not used")
++
++    # --- BYOK wiring (data only; NOT executed) ------------------------------------------------
++
++    def copilot_env(self) -> dict[str, str]:
++        """BYOK env for Copilot CLI pointed at the NeMo Gym model server. NOT executed.
++
++        `COPILOT_PROVIDER_BASE_URL` presence activates BYOK; `COPILOT_PROVIDER_TYPE=openai`;
++        `COPILOT_MODEL=policy`; `COPILOT_PROVIDER_API_KEY` OMITTED when no auth (key set only
++        if `api_key` is given; NOT the case for our `policy_model`); NOT `providers.json`
++        alone; base-url always set (`--model` w/o base-url silently substitutes the
++        subscription model, issue #5343). Copilot service auth (`COPILOT_CONNECTION_TOKEN` /
++        `GH_TOKEN` / `GITHUB_TOKEN`, active subscription + `Copilot Requests`) NOT set;
++        UNVERIFIED in pure BYOK. `COPILOT_PROVIDER_WIRE_API=completions` relevant (Harbor's
++        CopilotCli sets it) but NOT asserted here.
++        """
++        env = {
++            "COPILOT_PROVIDER_TYPE": PROVIDER_TYPE,
++            "COPILOT_PROVIDER_BASE_URL": self._api_base,
++            "COPILOT_MODEL": MODEL_ID,
++        }
++        if self._api_key:  # omit COPILOT_PROVIDER_API_KEY if no auth
++            env["COPILOT_PROVIDER_API_KEY"] = self._api_key
++        return env
++
++    def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
++        """SCAFFOLD: what a real run would build; NOT executed, NOT verified.
++
++        Mirrors the installed-agent pattern (`installed_compat.run_commands`, pipefail,
++        `timeout -k`, instruction not on the shell command line ideally, no-raise on non-zero).
++        Copilot CLI's real flags are NOT asserted here (proprietary, not inspected, not run).
++        """
++        # NOTE: `instruction` deliberately not inlined; real wiring TBD. SCAFFOLD.
++        _ = instruction
++        argv = [COPILOT_BIN, "-p", "<instruction>", "--yolo", "--output-format", "json"]
++        run = f"{shlex.join(argv)} 2>&1 </dev/null"
++        return [ExecInput(command=run, env=self.copilot_env())]
++
++    @with_prompt_template
++    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
++        """SCAFFOLD STUB. Not implemented; does NOT run Copilot CLI; no output used for training."""
++        raise NotImplementedError("CopilotCliNemoGym.run: scaffold-only, not implemented, not used")
++
++    def populate_context_post_run(self, context: AgentContext) -> None:
++        # SCAFFOLD: no ATIF; under token capture the model server rebuilds the rollout. NOT VERIFIED.
++        pass
+diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_pod/README.md b/responses_api_agents/harbor_agent/custom_agents/copilot_pod/README.md
+new file mode 100644
+index 000000000..1b8b672bc
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/copilot_pod/README.md
+@@ -0,0 +1,21 @@
++# copilot_pod — SCAFFOLD ONLY (throwaway, NOT wired, NOT run, NOT used)
++
++`copilot_pod/` mirrors `hermes_pod/` / `pi_pod/` / `opencode_pod/`. It contains a **stub**
++install template `install-copilot-cli.sh.j2`. Nothing is installed; nothing is executed.
++
++- **NOT** a working Copilot CLI harness. `CopilotCliNemoGym.install` raises `NotImplementedError`.
++- **GitHub Copilot CLI (`github.com/github/copilot-cli`) is PROPRIETARY, NOT open source.**
++  We do **NOT** modify / adapt / translate / fork / vendor / redistribute it (modified or
++  standalone). We retain its license + notices. **No GitHub trademarks.** Copilot **service**
++  terms are separate + plan-specific; active Copilot subscription + `Copilot Requests`;
++  GitHub auth (`/login`, `GH_TOKEN` / `GITHUB_TOKEN`, `COPILOT_CONNECTION_TOKEN`).
++  **Whether active Copilot subscription + `Copilot Requests` + GitHub auth are required in
++  pure-BYOK mode is UNVERIFIED.** Copilot CLI retains prompts (service data terms).
++  **NOT A LEGAL OPINION. NOT claiming license cleanliness beyond what was verified.**
++- **BYOK (not executed; data only):** `COPILOT_PROVIDER_TYPE=openai`,
++  `COPILOT_PROVIDER_BASE_URL` (presence activates BYOK; NOT `providers.json` alone),
++  `COPILOT_MODEL`, `COPILOT_PROVIDER_API_KEY` (**omit** if no auth); NOT `providers.json`
++  alone; `--model` w/o base-url silently substitutes subscription model (issue #5343).
++  Point at `policy_model` vLLM `http://127.0.0.1:8000/v1`, no API key; `COPILOT_MODEL=policy`.
++  `COPILOT_PROVIDER_WIRE_API=completions` (Harbor's `CopilotCli`) relevant; NOT asserted.
++- **NOT used for training. NOT used at all.** No Copilot CLI source is vendored here.
+diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_pod/install-copilot-cli.sh.j2 b/responses_api_agents/harbor_agent/custom_agents/copilot_pod/install-copilot-cli.sh.j2
+new file mode 100644
+index 000000000..023178b8a
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/copilot_pod/install-copilot-cli.sh.j2
+@@ -0,0 +1,42 @@
++#!/bin/bash
++# =====================================================================================
++# SCAFFOLD ONLY — THROWAWAY. NOT WIRED. NOT RUN. NOT TESTED LIVE.
++#
++# Install stub for GitHub Copilot CLI (github.com/github/copilot-cli, PROPRIETARY, NOT
++# open source). This template intentionally does NOTHING and exits 1. It does NOT download,
++# unpack, vendor, modify, adapt, translate, or redistribute Copilot CLI; it does NOT run
++# `copilot`; it retains/keeps notices; no GitHub trademarks are used. Copilot SERVICE terms
++# are separate + plan-specific; active Copilot subscription + `Copilot Requests`; GitHub
++# auth (`/login`, `GH_TOKEN`/`GITHUB_TOKEN`, `COPILOT_CONNECTION_TOKEN`); NOTHING here is a
++# legal opinion; NOT claiming license cleanliness. NOT used for training; NOT used at all.
++#
++# Real wiring (TODO, NOT done, NOT verified; Copilot CLI not inspected as a built binary):
++#   - install `copilot` via official means ONLY (do NOT modify Copilot CLI):
++#       * official installer: `curl -fsSL https://gh.io/copilot-install | bash`
++#         (then `export PATH="$HOME/.local/bin:$PATH"`; `copilot --version`)
++#       * OR prebuilt container image `ghcr.io/github/copilot-cli` with `COPILOT_CONNECTION_TOKEN`
++#       * retain Copilot CLI's own license + notices; no GitHub trademarks
++#   - BYOK to our policy_model (env set by CopilotCliNemoGym.copilot_env, NOT executed here):
++#       COPILOT_PROVIDER_TYPE=openai            # OpenAI-compatible; vLLM / Ollama / Azure / Anthropic / local
++#       COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:8000/v1   # PRESENCE activates BYOK; NOT providers.json alone
++#       COPILOT_MODEL=policy                    # Gym model server replaces request model; base-url ALWAYS set
++#                                               # (`--model` w/o base-url silently substitutes subscription model, #5343)
++#       # COPILOT_PROVIDER_API_KEY: OMIT if no auth (our policy_model has no key)
++#       # COPILOT_PROVIDER_WIRE_API=completions  # OpenAI chat-completions wire (Harbor's CopilotCli); NOT asserted
++#   - Copilot SERVICE auth UNVERIFIED in pure BYOK: `/login`, `GH_TOKEN`/`GITHUB_TOKEN`,
++#     `COPILOT_CONNECTION_TOKEN`, active Copilot subscription + `Copilot Requests`. NOT required by our no-op
++#     `check_model_credentials`, but NOT verified against a real `copilot` binary. NOT a legal opinion.
++#   - token capture / harbor masking UNVERIFIED for Copilot CLI (extra calls, history rewrites, retries, MCP,
++#     `Copilot retains prompts`); see CopilotCliNemoGym docstring + `.claude/HANDOFF.md`.
++#
++# Rendered by CopilotCliNemoGym; `version`, `copilot_bin` arrive shell-quoted (SHELL-QUOTED SAFELY).
++# =====================================================================================
++set -euo pipefail
++
++version={{ version }}
++copilot_bin={{ copilot_bin }}
++
++echo "scaffold-only: Copilot CLI install not implemented (proprietary; NOT run; NOT used; NOT modified/vendored)" >&2
++echo "scaffold: version=${version} copilot_bin=${copilot_bin} (nothing installed)" >&2
++# TODO: implement official, unmodified Copilot CLI install + retain notices; verify BYOK subscription/auth.
++exit 1
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
+new file mode 100644
+index 000000000..1d82d6b82
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
+@@ -0,0 +1,267 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# =====================================================================================
++# SCAFFOLD ONLY — THROWAWAY. NOT WIRED INTO ANY RUN/LAUNCHER. NOT USED. NOT TESTED LIVE.
++# These tests check scaffolding (contract shape, BYOK env wiring, no-op credentials,
++# stubs, template presence). They do NOT run GitHub Copilot CLI, do NOT train, do NOT use
++# any Copilot output, and are NOT a claim that the harness works. GitHub Copilot CLI is a
++# SEPARATE PROPRIETARY product, NOT modified/vendored here. NOT a legal opinion.
++# =====================================================================================
++import inspect
++from pathlib import Path
++
++import pytest
++
++
++pytest.importorskip("harbor")
++
++from jinja2 import Environment  # noqa: E402
++
++from harbor.agents.installed.base import BaseInstalledAgent  # noqa: E402
++from harbor.agents.installed.copilot_cli import CopilotCli  # noqa: E402
++from harbor.models.agent.context import AgentContext  # noqa: E402
++
++from responses_api_agents.harbor_agent.custom_agents import copilot_cli_nemo_gym as mod  # noqa: E402
++from responses_api_agents.harbor_agent.custom_agents.copilot_cli_nemo_gym import CopilotCliNemoGym  # noqa: E402
++
++
++API_BASE = "http://127.0.0.1:8000/ng-rollout/3-1/training-token-capture/v1"
++POLICY_MODEL_BASE_URL = "http://127.0.0.1:8000/v1"
++MODEL = "/scratch/models/chonk-sft-v0.2"
++MODEL_INFO = {"max_input_tokens": 65536, "max_output_tokens": 16384}
++
++
++def _agent(tmp_path: Path, **kwargs) -> CopilotCliNemoGym:
++    return CopilotCliNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, **kwargs)
++
++
++class _Env:
++    """Minimal Harbor environment stand-in; records calls; every command exits return_code."""
++
++    def __init__(self, return_code: int = 0) -> None:
++        self.calls: list[dict] = []
++        self.uploads: list[tuple[bytes, str]] = []
++        self.return_code = return_code
++        self.default_user = None
++
++    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
++        from harbor.environments.base import ExecResult
++
++        self.calls.append({"command": command, "cwd": cwd, "env": env, "timeout_sec": timeout_sec, "user": user})
++        return ExecResult(stdout="out", stderr=None, return_code=self.return_code)
++
++    async def upload_file(self, source_path, target_path):
++        self.uploads.append((Path(source_path).read_bytes(), target_path))
++
++
++# --- contract ------------------------------------------------------------------------------------
++
++
++def test_is_a_harbor_custom_agent_subclass() -> None:
++    assert issubclass(CopilotCliNemoGym, CopilotCli)
++    assert issubclass(CopilotCliNemoGym, BaseInstalledAgent)
++
++
++def test_contract_methods_are_present() -> None:
++    # Harbor CustomAgent contract (harbor.agents.base.BaseAgent / BaseInstalledAgent).
++    for attr in ("name", "install", "run", "preflight", "check_model_credentials", "populate_context_post_run"):
++        assert callable(getattr(CopilotCliNemoGym, attr)), attr
++    assert inspect.iscoroutinefunction(CopilotCliNemoGym.install)
++    assert inspect.iscoroutinefunction(CopilotCliNemoGym.run)
++    assert CopilotCliNemoGym.name() == mod.NAME == "copilot-cli-nemo-gym"
++    assert CopilotCliNemoGym.options_model is CopilotCli.options_model  # inherited; extra="forbid"
++
++
++def test_harbor_agent_import_path_entry() -> None:
++    assert mod.HARBOR_AGENT_IMPORT_PATH == (
++        "responses_api_agents.harbor_agent.custom_agents.copilot_cli_nemo_gym:CopilotCliNemoGym"
++    )
++    module_path, _, cls = mod.HARBOR_AGENT_IMPORT_PATH.partition(":")
++    assert module_path.endswith("copilot_cli_nemo_gym") and cls == "CopilotCliNemoGym"
++
++
++def test_requires_api_base(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="api_base"):
++        CopilotCliNemoGym(logs_dir=tmp_path, model_name=MODEL)
++
++
++# --- check_model_credentials no-op (as HermesNemoGym) --------------------------------------------
++
++
++def test_check_model_credentials_needs_no_api_key() -> None:
++    """No-op: the Gym model endpoint needs no OpenAI-style credential. NOT a claim a real
++    Copilot CLI doesn't need GitHub/Copilot auth + subscription (UNVERIFIED)."""
++    assert CopilotCliNemoGym.check_model_credentials(object(), kwargs={}, env={}) is None
++    assert CopilotCliNemoGym.check_model_credentials(object(), kwargs={}, env={}, explicit_env=None) is None
++
++
++def test_does_not_override_resolve_model_connection_config() -> None:
++    # scaffold only no-ops credential checking; it does not rewire Harbor's model connection
++    assert "check_model_credentials" in CopilotCliNemoGym.__dict__
++    assert "resolve_model_connection_config" not in CopilotCliNemoGym.__dict__
++
++
++# --- preflight -----------------------------------------------------------------------------------
++
++
++def test_preflight_accepts_own_and_shared_kwargs() -> None:
++    kwargs = {
++        "api_base": API_BASE,
++        "responses_create_params": {"temperature": 1.0},
++        "temperature": 1.0,
++        "max_turns": 50,
++        "interleaved_thinking": False,
++        "model_info": MODEL_INFO,
++        "copilot_timeout_sec": 2940,
++        "copilot_workdir": "/app",
++        "copilot_config": {},
++        "reasoning_effort": "low",
++        # shared kwargs harbor_agent / Terminus-2 give every agent (dropped):
++        "enable_summarize": True,
++        "collect_rollout_details": False,
++        "trajectory_config": None,
++        "nemo_model_server_timeout_sec": 120.0,
++        "max_consecutive_truncations": 8,
++        "truncation_retry": "resample",
++        "context_limit_truncation": "overflow",
++    }
++    CopilotCliNemoGym.preflight(kwargs=kwargs, env={})
++
++
++def test_preflight_still_rejects_an_unknown_option() -> None:
++    with pytest.raises(ValueError, match="Unknown option 'not_an_option'"):
++        CopilotCliNemoGym.preflight(kwargs={"api_base": API_BASE, "not_an_option": 1}, env={})
++
++
++def test_unknown_kwargs_still_fail(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="Unknown option 'bogus'"):
++        _agent(tmp_path, bogus=1)
++
++
++# --- BYOK env wiring (data only; NOT executed) ---------------------------------------------------
++
++
++def test_byok_env_points_copilot_cli_at_policy_model(tmp_path: Path) -> None:
++    env = _agent(tmp_path).copilot_env()
++    assert env["COPILOT_PROVIDER_TYPE"] == "openai" == mod.PROVIDER_TYPE
++    assert env["COPILOT_PROVIDER_BASE_URL"] == API_BASE  # base-url always set; activates BYOK
++    assert env["COPILOT_MODEL"] == "policy" == mod.MODEL_ID
++    # no API key on our policy_model; COPILOT_PROVIDER_API_KEY omitted
++    assert "COPILOT_PROVIDER_API_KEY" not in env
++    # not `providers.json` alone; not Copilot-service auth; nothing asserted as verified
++    for key in ("COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_TYPE", "COPILOT_MODEL"):
++        assert key in env
++    assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env and "COPILOT_CONNECTION_TOKEN" not in env
++
++
++def test_byok_default_policy_model_base_url_constant() -> None:
++    assert mod.POLICY_MODEL_BASE_URL == POLICY_MODEL_BASE_URL == "http://127.0.0.1:8000/v1"
++
++
++def test_api_key_only_set_when_provided(tmp_path: Path) -> None:
++    assert "COPILOT_PROVIDER_API_KEY" not in _agent(tmp_path).copilot_env()
++    assert _agent(tmp_path, api_key="x").copilot_env()["COPILOT_PROVIDER_API_KEY"] == "x"
++
++
++def test_model_id_is_fixed_policy(tmp_path: Path) -> None:
++    # Gym's model server replaces the request's model with its own
++    agent = CopilotCliNemoGym(logs_dir=tmp_path, model_name="/some/long/path", api_base=API_BASE)
++    assert agent.copilot_env()["COPILOT_MODEL"] == "policy"
++
++
++# --- create_run_agent_commands (scaffold; NOT executed) ------------------------------------------
++
++
++def test_create_run_agent_commands_carries_byok_env_not_executed(tmp_path: Path) -> None:
++    cmds = _agent(tmp_path).create_run_agent_commands("fix it")
++    (cmd,) = cmds
++    assert isinstance(cmd, mod.ExecInput)
++    assert cmd.env == _agent(tmp_path).copilot_env()
++    assert cmd.env["COPILOT_PROVIDER_BASE_URL"] == API_BASE
++    # instruction not inlined into the shell command (scaffold; real wiring TBD); not run here
++    assert "fix it" not in cmd.command
++
++
++# --- stubs ---------------------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_install_is_a_stub_and_installs_nothing(tmp_path: Path) -> None:
++    env = _Env()
++    with pytest.raises(NotImplementedError, match="scaffold-only"):
++        await _agent(tmp_path).install(env)
++    assert env.calls == [] and env.uploads == []  # nothing downloaded/installed; Copilot CLI not run
++
++
++@pytest.mark.asyncio
++async def test_run_is_a_stub_and_runs_nothing(tmp_path: Path) -> None:
++    env = _Env()
++    with pytest.raises(NotImplementedError, match="scaffold-only"):
++        await _agent(tmp_path).run("do it", env, AgentContext())
++    assert env.calls == [] and env.uploads == []  # Copilot CLI not run; no output used for training
++
++
++def test_populate_context_post_run_is_a_noop_writes_no_atif(tmp_path: Path) -> None:
++    context = AgentContext()
++    _agent(tmp_path).populate_context_post_run(context)
++    assert not (tmp_path / "trajectory.json").exists()
++    assert context.is_empty()
++
++
++def test_install_variables_and_template_present(tmp_path: Path) -> None:
++    agent = _agent(tmp_path)
++    variables = agent.install_variables()
++    assert variables["copilot_bin"] == "copilot"
++    assert mod.INSTALL_TEMPLATE.is_file()
++    rendered = Environment().from_string(mod.INSTALL_TEMPLATE.read_text()).render(**variables)
++    assert "SCAFFOLD ONLY" in rendered
++    # nothing vendored/executed; proprietary Copilot CLI not modified; notices retained; no trademark use claim
++    assert "NOT run" in rendered or "not run" in rendered.lower()
++
++
++# --- kwargs validation ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("bad", [0, -5])
++def test_rejects_non_positive_timeout(tmp_path: Path, bad: int) -> None:
++    with pytest.raises(ValueError, match="copilot_timeout_sec"):
++        _agent(tmp_path, copilot_timeout_sec=bad)
++
++
++def test_workdir_must_be_absolute(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="absolute"):
++        _agent(tmp_path, copilot_workdir="app")
++    _agent(tmp_path, copilot_workdir="/app")  # ok
++
++
++def test_shared_kwargs_are_accepted_and_dropped(tmp_path: Path) -> None:
++    # harbor_agent always passes these (installed_compat.SHARED_AGENT_KWARGS); they must not leak to Harbor
++    agent = _agent(
++        tmp_path,
++        responses_create_params={"temperature": 1.0},
++        temperature=1.0,
++        max_turns=50,
++        interleaved_thinking=False,
++        model_info=MODEL_INFO,
++        enable_summarize=True,
++        collect_rollout_details=False,
++        trajectory_config=None,
++        nemo_model_server_timeout_sec=120.0,
++        max_consecutive_truncations=8,
++        truncation_retry="resample",
++        context_limit_truncation="overflow",
++    )
++    assert agent._max_turns == 50
++    assert agent._model_info == MODEL_INFO
+-- 
+2.56.0
+

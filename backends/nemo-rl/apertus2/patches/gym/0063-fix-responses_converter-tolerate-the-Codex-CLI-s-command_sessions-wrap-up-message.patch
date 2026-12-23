@@ -1,0 +1,101 @@
+diff --git a/nemo_gym/responses_converter.py b/nemo_gym/responses_converter.py
+index 4586f113d..761b6295a 100644
+--- a/nemo_gym/responses_converter.py
++++ b/nemo_gym/responses_converter.py
+@@ -485,12 +485,26 @@ class ResponsesConverter(BaseModel):
+                 ]
+             case "developer":
+                 state.flush_assistant()
+-                converted = [
+-                    NeMoGymChatCompletionDeveloperMessageParam(
+-                        content=content,
+-                        role="developer",
+-                    )
+-                ]
++                # The Codex CLI appends a developer-role message at the wrap-up call —
++                # its <command_sessions> session-state snapshot — after the conversation
++                # has already started (run 1107460: 5 of 32 rollouts ended in the wrap-up
++                # 400 because of it). Chat backends reject a developer message outside
++                # the leading run, so serve it as a user message instead of passing the
++                # role through and losing the call.
++                if state.messages and state.messages[-1]["role"] not in ("system", "developer"):
++                    converted = [
++                        NeMoGymChatCompletionUserMessageParam(
++                            content=content,
++                            role="user",
++                        )
++                    ]
++                else:
++                    converted = [
++                        NeMoGymChatCompletionDeveloperMessageParam(
++                            content=content,
++                            role="developer",
++                        )
++                    ]
+             case _:  # pragma: no cover
+                 raise NotImplementedError(f"Unrecognized role for message: `{m['role']}`")
+ 
+diff --git a/tests/unit_tests/test_responses_converter.py b/tests/unit_tests/test_responses_converter.py
+index 535587916..6c85f7aea 100644
+--- a/tests/unit_tests/test_responses_converter.py
++++ b/tests/unit_tests/test_responses_converter.py
+@@ -1648,6 +1648,59 @@ def test_downconverting_treats_empty_include_as_absent(converter: ResponsesConve
+     assert chat_params.messages == [{"content": [{"text": "hi", "type": "text"}], "role": "user"}]
+ 
+ 
++def test_downconverting_tolerates_a_trailing_developer_message(converter: ResponsesConverter):
++    """The Codex CLI's wrap-up call: a developer <command_sessions> snapshot after tool output.
++
++    Run 1107460's failing shape — a developer message appended after the conversation has
++    started downconverts to a chat message the backend rejects with HTTP 400. It must be
++    served as a user message instead (the #3640 approach), keeping the session state.
++    """
++    params = NeMoGymResponseCreateParamsNonStreaming(
++        input=[
++            {
++                "role": "developer",
++                "type": "message",
++                "content": [{"type": "input_text", "text": "You are a coding agent"}],
++            },
++            {
++                "role": "user",
++                "type": "message",
++                "content": [{"type": "input_text", "text": "Title: a task"}],
++            },
++            {
++                "type": "reasoning",
++                "id": "rs_1",
++                "summary": [{"type": "summary_text", "text": "Check files first"}],
++            },
++            {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd":"ls"}'},
++            {"type": "function_call_output", "call_id": "c1", "output": "README.md"},
++            {
++                "role": "developer",
++                "type": "message",
++                "content": [
++                    {
++                        "type": "input_text",
++                        "text": "<command_sessions>\nCurrent command sessions for this thread.\n29746: running\n</command_sessions>",
++                    }
++                ],
++            },
++        ]
++    )
++
++    converted = converter.responses_to_chat_completion_create_params(params)
++
++    # The leading developer message keeps its role; the trailing wrap-up snapshot is
++    # served as a user message so every chat backend accepts the downconverted request.
++    assert [m["role"] for m in converted.messages] == ["developer", "user", "assistant", "tool", "user"]
++    assert converted.messages[0]["content"] == [{"type": "text", "text": "You are a coding agent"}]
++    assert converted.messages[-1]["content"] == [
++        {
++            "type": "text",
++            "text": "<command_sessions>\nCurrent command sessions for this thread.\n29746: running\n</command_sessions>",
++        }
++    ]
++
++
+ def test_downconverting_null_responses_only_fields_treats_them_as_absent(converter: ResponsesConverter):
+     params = NeMoGymResponseCreateParamsNonStreaming(
+         input="hi",

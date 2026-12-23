@@ -1,0 +1,38 @@
+diff --git a/nemo_gym/responses_streaming.py b/nemo_gym/responses_streaming.py
+index 615b3996e..16c661a1c 100644
+--- a/nemo_gym/responses_streaming.py
++++ b/nemo_gym/responses_streaming.py
+@@ -252,6 +252,23 @@ def restore_namespace_tool_calls(items: list[dict], ns_map: NamespaceMap) -> lis
+     return restored
+ 
+ 
++def _normalize_usage(usage: Any) -> Any:
++    """Replace null integer counters in Responses usage with 0 for strict SSE clients (e.g. Codex)."""
++    if not isinstance(usage, dict):
++        return usage
++    normalized = dict(usage)
++    for key in ("input_tokens", "output_tokens", "total_tokens"):
++        if normalized.get(key) is None:
++            normalized[key] = 0
++    input_details = normalized.get("input_tokens_details")
++    if isinstance(input_details, dict) and input_details.get("cached_tokens") is None:
++        normalized["input_tokens_details"] = {**input_details, "cached_tokens": 0}
++    output_details = normalized.get("output_tokens_details")
++    if isinstance(output_details, dict) and output_details.get("reasoning_tokens") is None:
++        normalized["output_tokens_details"] = {**output_details, "reasoning_tokens": 0}
++    return normalized
++
++
+ def synthesize_responses_sse(response_json: dict[str, Any], ns_map: Optional[NamespaceMap] = None) -> Iterator[str]:
+     """Re-emit a complete Responses API response object as an SSE event stream.
+ 
+@@ -260,6 +277,9 @@ def synthesize_responses_sse(response_json: dict[str, Any], ns_map: Optional[Nam
+     so those two are the required minimum; ``response.created`` is included for clients that wait
+     for an acknowledgement before reading items.
+     """
++    if "usage" in response_json:
++        response_json = {**response_json, "usage": _normalize_usage(response_json["usage"])}
++
+     output_items = restore_namespace_tool_calls(response_json.get("output") or [], ns_map or {})
+ 
+     yield _sse_event(

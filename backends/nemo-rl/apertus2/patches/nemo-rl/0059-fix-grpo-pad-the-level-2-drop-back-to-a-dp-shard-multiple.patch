@@ -1,0 +1,752 @@
+From 981ff20ae6fcb68e6f01610206418ff4258f807b Mon Sep 17 00:00:00 2001
+From: Philip Mueller <claude@philipmueller.ch>
+Date: Sun, 13 Dec 2026 11:20:44 +0000
+Subject: [PATCH 59/59] fix(grpo): pad the level-2 drop back to a DP-shard multiple
+ with masked dummy rows
+
+The level-2 row filter (the degenerate no_records rows leave the logprob
+batch) is correct in itself, but the drop can leave a row count that is
+not a multiple of the DP shard count, and the DP sharding
+(shard_meta_for_dp -> BatchedDataDict.shard_by_batch_size,
+batched_data_dict.py:571) hard-asserts the multiple (the NCCL collective
+symmetry across DP ranks; uneven shards desynchronize the collectives),
+so the SC actor died with "AssertionError: Batch size (30) is not a
+multiple of shards (4)" on the first indivisible draw (run 1121283, the
+copilot cross-check; the hermes take-4 1121231 survived the same patch
+only because its drop counts 12/24/16 of 32 -> 20/8/16 rows were all
+divisible by 4). The revision makes the drop divisibility-aware: the
+degenerate rows still leave the logprob batch (the fla CP-8 Kcp conv
+shapes stay consistent), and the count is padded back up to the next
+DP-shard multiple with masked dummy rows.
+
+The dummy construction satisfies both constraints at once:
+- the padded count is a multiple of the DP shards (30 -> 32; the pad
+  brings the count back up to the next multiple);
+- the dummies are well-formed rows -- replicas of a well-formed row from
+  the same batch (real token sequences, shape-compatible with the CP
+  conv, NOT the degenerate single-pad form that breaks
+  _prepare_initial_state_for_cp);
+- the dummies are masked (token_mask all-zero, sample_mask zero): no
+  loss, no gradient, no advantage -- only the count they add matters.
+
+The dummy rows are written to the data plane under fresh ids (the
+template's payload replicated, the loss-gating fields zeroed), the
+dispatch meta is padded with them, and the dummy ids are registered on
+the chunk's original meta (which drives the post-train cleanup), so
+they are cleared from the data plane with the rest of the chunk's rows
+once the step closes. The level-1 chunk guard (the all-invalid skip)
+is untouched, and the level-2 predicate (the drop) is unchanged --
+only the pad is new.
+
+Test: tests/unit/algorithms/test_degenerate_row_filter.py (10 tests,
+offline HF_HUB_OFFLINE=1; the copilot draw 30 % 4 now pads to 32, the
+mixed fixture drops + pads, the all-invalid level-1 case unchanged,
+and the dummies' properties -- well-formed, masked, no gradient).
+---
+ nemo_rl/algorithms/grpo.py                    | 153 ++++++++++-
+ nemo_rl/algorithms/single_controller.py       | 207 +++++++++++++-
+ .../algorithms/test_degenerate_row_filter.py  | 256 ++++++++++++++++++
+ 3 files changed, 600 insertions(+), 16 deletions(-)
+ create mode 100644 tests/unit/algorithms/test_degenerate_row_filter.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index b21f7d9cd..f2ac2aea0 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -20,7 +20,7 @@ from collections.abc import Mapping
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from contextlib import nullcontext
+ from dataclasses import dataclass, fields
+-from typing import Any, Callable, Optional, TypeVar, cast
++from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, cast
+ 
+ import numpy as np
+ import ray
+@@ -77,7 +77,7 @@ from nemo_rl.data.llm_message_utils import (
+     get_keys_from_message_log,
+ )
+ from nemo_rl.data.utils import extract_necessary_env_names, load_dataloader_state
+-from nemo_rl.data_plane.interfaces import DataPlaneConfig
++from nemo_rl.data_plane.interfaces import DataPlaneConfig, KVBatchMeta
+ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+ from nemo_rl.distributed.virtual_cluster import (
+     TOPO_RANK_UNKNOWN,
+@@ -2553,6 +2553,155 @@ def _num_valid_train_rows(
+     return int(valid.sum().item())
+ 
+ 
++def _well_formed_row_indices(token_mask: torch.Tensor) -> list[int]:
++    """Row indices that carry at least one loss-aligned token.
++
++    This is the row-level marker that distinguishes a degenerate
++    ``no_records`` row from a normally-masked one: the reassembler's
++    ``finalize_group`` publishes a placeholder row for every rejected
++    rollout (``RolloutReassembler.finalize_rollout`` returns an empty
++    ``token_ids``, so the row is padded to a single pad token and its
++    ``token_mask`` stays all-zero), while a normally-masked row carries its
++    full token sequence and is only masked at the sample level
++    (``mask_sample`` / overlong). The placeholder rows therefore have an
++    empty loss-aligned span: training predicts token ``t`` from position
++    ``t - 1``, so the ``[:, 1:]`` slice is the predictable span, and a row
++    with no token there is the degenerate one.
++
++    A chunk can carry both (run 1121110, the soupsieve draw: ~15 valid rows
++    mixed with 8 degenerate empty-instruction crash rows): the mixed batch
++    passes the zero-valid-row count of the level-1 guard, the dispatch
++    proceeds, and the fla CP-8 Kcp convolution still crashes in
++    ``get_logprobs_presharded`` (``[10752, 3] vs [10752, 2]``, phase
++    ``lp_prep_exit``) because the degenerate rows have a different sequence
++    shape. The count alone is not enough: the degenerate rows must be
++    excluded from the batch the logprob path sees, so this returns the
++    indices to keep (the complement of the degenerate rows).
++    """
++    if token_mask.dim() != 2:
++        raise ValueError(
++            "token_mask must be a [batch, seqlen] tensor, got "
++            f"{tuple(token_mask.shape)}"
++        )
++    well_formed = token_mask[:, 1:].sum(dim=-1) > 0
++    return torch.nonzero(well_formed).flatten().tolist()
++
++
++def _filter_meta_rows(meta: KVBatchMeta, keep_rows: list[int]) -> KVBatchMeta:
++    """Subset a ``KVBatchMeta`` to the well-formed rows.
++
++    The exclusion happens before the DP sharding and the micro-batch
++    packing (both re-run on the filtered meta), so the CP-8/Kcp
++    partitioning sees a consistent batch with no gaps: every per-row list
++    (``sample_ids``, ``sequence_lengths``, ``tags``) is sliced in parallel,
++    and the per-batch payload (``fields``, ``extra_info``) is copied as is.
++    The original meta keeps driving the post-train cleanup, so the dropped
++    rows are still cleared from the data plane.
++    """
++    n = len(meta.sample_ids)
++    if not keep_rows:
++        raise ValueError("keep_rows must name at least one row")
++    if min(keep_rows) < 0 or max(keep_rows) >= n:
++        raise ValueError(f"keep_rows {keep_rows} out of range for {n} sample_ids")
++    return KVBatchMeta(
++        partition_id=meta.partition_id,
++        task_name=meta.task_name,
++        sample_ids=[meta.sample_ids[i] for i in keep_rows],
++        fields=meta.fields,
++        sequence_lengths=(
++            [meta.sequence_lengths[i] for i in keep_rows]
++            if meta.sequence_lengths is not None
++            else None
++        ),
++        extra_info=dict(meta.extra_info),
++        tags=(
++            [meta.tags[i] for i in keep_rows]
++            if meta.tags is not None
++            else None
++        ),
++    )
++
++
++def _pad_meta_rows(
++    meta: KVBatchMeta,
++    dummy_ids: list[str],
++    dummy_lengths: list[int],
++    dummy_tags: list[dict[str, Any]],
++) -> KVBatchMeta:
++    """Pad a filtered dispatch meta back to a multiple of the DP shard count.
++
++    The divisibility half of the fix-B level-2 revision (run 1121283, the
++    copilot cross-check): the row-level drop above can leave a count that
++    is not a multiple of the DP shard count, and ``shard_meta_for_dp`` ->
++    ``BatchedDataDict.shard_by_batch_size`` hard-asserts the multiple (the
++    NCCL collective symmetry across DP ranks; uneven shards desynchronize
++    the collectives), so the SC actor died with ``AssertionError: Batch
++    size (30) is not a multiple of shards (4)`` before a single step
++    trained. The pad brings the count back up to the next multiple with
++    masked dummy rows, so the two constraints hold simultaneously: the
++    degenerate rows still leave the logprob batch (the conv shapes stay
++    consistent) and the padded count still divides across the DP shards.
++
++    The dummies are replicas of a well-formed row from the same batch with
++    their loss mask zeroed (``token_mask`` all-zero, ``sample_mask`` zero):
++    real token sequences, shape-compatible with the CP conv -- NOT the
++    degenerate single-pad placeholder that breaks
++    ``_prepare_initial_state_for_cp`` -- and no training signal (no loss,
++    no gradient, no advantage), so only the count they add matters. The
++    original meta keeps driving the post-train cleanup, so the caller
++    registers the dummy ids there to have them cleared with the rest of
++    the chunk.
++    """
++    n = len(meta.sample_ids)
++    if len(dummy_ids) != len(dummy_lengths) or len(dummy_ids) != len(dummy_tags):
++        raise ValueError(
++            "the dummy id, length and tag lists must stay parallel "
++            f"({len(dummy_ids)} / {len(dummy_lengths)} / {len(dummy_tags)})"
++        )
++    if meta.sequence_lengths is None or meta.tags is None:
++        raise ValueError(
++            "the pad requires a meta with sequence_lengths and tags (the "
++            "SingleController dispatch path always carries both)"
++        )
++    return KVBatchMeta(
++        partition_id=meta.partition_id,
++        task_name=meta.task_name,
++        sample_ids=meta.sample_ids + list(dummy_ids),
++        fields=meta.fields,
++        sequence_lengths=list(meta.sequence_lengths) + list(dummy_lengths),
++        extra_info=dict(meta.extra_info),
++        tags=list(meta.tags) + list(dummy_tags),
++    )
++
++
++def _masked_dummy_payload(
++    data: Mapping[str, Any], num_dummies: int, mask_fields: Sequence[str]
++) -> dict[str, torch.Tensor]:
++    """Replicate a fetched row into ``num_dummies`` masked dummy rows.
++
++    The training half of the dummy construction: each tensor leaf of the
++    template row's payload (``data``, a single-row fetch) is replicated
++    ``num_dummies`` times along the batch axis (dense and jagged nested
++    leaves alike -- ``torch.cat`` handles both), then every loss-gating
++    field named in ``mask_fields`` is zeroed in the copy. The token data
++    stays the template's own, so the dummy keeps the well-formed sequence
++    shape the CP conv needs; the zeroed mask makes it contribute nothing
++    to the loss, the gradient or the advantage. Non-tensor leaves are
++    skipped: the logprob, advantage and training fetches on this path all
++    name tensor fields, and the non-tensor bulk (the message-log payload)
++    stays in TQ unfetched.
++    """
++    payload: dict[str, torch.Tensor] = {}
++    for key, value in data.items():
++        if not isinstance(value, torch.Tensor):
++            continue
++        payload[key] = torch.cat([value] * num_dummies, dim=0)
++    for mask_field in mask_fields:
++        if mask_field in payload:
++            payload[mask_field] = torch.zeros_like(payload[mask_field])
++    return payload
++
++
+ def _apply_mask_sample_filter(repeated_batch: BatchedDataDict[DatumSpec]) -> int:
+     """Zero loss_multiplier where mask_sample is True and return the count."""
+     if "mask_sample" not in repeated_batch:
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index 8f8db2a9e..d2b6c9fce 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -71,6 +71,7 @@ from typing import (
+ import ray
+ import torch
+ from ray.exceptions import RayActorError
++from tensordict import TensorDict
+ 
+ from nemo_rl.algorithms import opd as opd_module
+ from nemo_rl.algorithms.async_utils.replay_buffer import (
+@@ -93,7 +94,11 @@ from nemo_rl.algorithms.grpo import (
+     GRPOConfig,
+     GRPOSaveState,
+     _clip_grpo_advantages,
++    _filter_meta_rows,
++    _masked_dummy_payload,
+     _num_valid_train_rows,
++    _pad_meta_rows,
++    _well_formed_row_indices,
+     _write_latest_checkpoint_status,
+     aggregate_rollout_metrics,
+     compute_and_apply_seq_logprob_error_masking,
+@@ -2786,12 +2791,13 @@ class SingleControllerActor:
+                     # add the prev_logprobs column in the dispatch this
+                     # replaces.
+                     chunk_valid_rows = None
++                    chunk_keep_rows: Optional[list[int]] = None
+                     if (
+                         self._policy_logprobs_required
+                         or self._reference_logprobs_required
+                     ):
+-                        chunk_valid_rows = await self._chunk_valid_row_count(
+-                            train_meta
++                        chunk_valid_rows, chunk_keep_rows = (
++                            await self._chunk_row_validity(train_meta)
+                         )
+                     if chunk_valid_rows == 0:
+                         log.warning(
+@@ -2803,6 +2809,78 @@ class SingleControllerActor:
+                             chunks_dispatched,
+                         )
+                     else:
++                        # Fix B level 2 (the mixed-batch crash, run
++                        # 1121110): a chunk can carry a MIX of valid rows
++                        # and degenerate no_records rows (rollouts where
++                        # the agent never made a model call -- the
++                        # soupsieve empty-instruction crashes). The
++                        # degenerate rows are the placeholder rows of
++                        # rejected rollouts: their token_mask is
++                        # all-zero, a different sequence shape, and the fla
++                        # CP conv in get_logprobs_presharded crashes on
++                        # the mixed batch ([10752, 3] vs [10752, 2], phase
++                        # lp_prep_exit) even though the count above is
++                        # > 0. Exclude them from the batch that enters
++                        # the logprob path: the filtered meta feeds the
++                        # dispatch, the advantage fetch and the training
++                        # passes below, while the original meta stays in
++                        # consumed_metas so the post-train cleanup still
++                        # clears the dropped rows. The exclusion happens
++                        # before the DP sharding and the micro-batch
++                        # packing (both re-run on the filtered meta), so
++                        # the CP-8/Kcp partitioning sees a consistent
++                        # batch with no gaps.
++                        if chunk_keep_rows is not None and len(
++                            chunk_keep_rows
++                        ) < len(train_meta.sample_ids):
++                            log.warning(
++                                "fix B level 2: step %d chunk %d drops %d "
++                                "degenerate no_records row(s) of %d from "
++                                "the logprob batch (the placeholder rows "
++                                "of rejected rollouts carry no training "
++                                "signal; the well-formed rows proceed)",
++                                version_during_step,
++                                chunks_dispatched,
++                                len(train_meta.sample_ids)
++                                - len(chunk_keep_rows),
++                                len(train_meta.sample_ids),
++                            )
++                            train_meta = _filter_meta_rows(
++                                train_meta, chunk_keep_rows
++                            )
++
++                        # Fix B level 2, the divisibility revision (run
++                        # 1121283, the copilot cross-check): the drop
++                        # above can leave a row count that is not a
++                        # multiple of the DP shard count, and the DP
++                        # sharding (shard_meta_for_dp ->
++                        # BatchedDataDict.shard_by_batch_size,
++                        # batched_data_dict.py:571) hard-asserts the
++                        # multiple (the NCCL collective symmetry across
++                        # DP ranks; uneven shards desynchronize the
++                        # collectives), so the SC actor died with
++                        # "AssertionError: Batch size (30) is not a
++                        # multiple of shards (4)" before a single step
++                        # trained. Pad the count back up to the next
++                        # multiple with masked dummy rows: replicas of a
++                        # well-formed row from the same batch, their loss
++                        # mask zeroed. The dummies are shape-compatible
++                        # with the CP conv (real token sequences, NOT the
++                        # degenerate single-pad placeholder that breaks
++                        # _prepare_initial_state_for_cp) and carry no
++                        # training signal (token_mask all-zero: no loss,
++                        # no gradient, no advantage), so only the count
++                        # they add matters. The dummy ids are registered
++                        # on the chunk's original meta, which drives the
++                        # post-train cleanup, so they are cleared from
++                        # the data plane with the rest of the chunk's
++                        # rows once the step closes.
++                        train_meta = await self._pad_meta_to_dp_shards(
++                            train_meta,
++                            consumed_metas[-1],
++                            step=version_during_step,
++                            chunk=chunks_dispatched,
++                        )
+ 
+                         if (
+                             self._policy_logprobs_required
+@@ -4981,17 +5059,29 @@ class SingleControllerActor:
+         assert result is not None
+         return result
+ 
+-    async def _chunk_valid_row_count(self, meta: KVBatchMeta) -> int:
+-        """Rows of this chunk that carry at least one valid training token.
+-
+-        The pre-logprob half of the row counter that feeds
+-        ``global_valid_seqs``: a row counts when its loss-aligned
+-        ``token_mask`` has at least one token whose ``sample_mask`` survived
+-        the ``mask_sample`` and overlong filters. Zero means the chunk is the
+-        all-placeholder batch of the fix-B limitation (runs 1116444, 1116390,
+-        1077484): every rollout in the chunk was masked or rejected, so it
+-        carries no training signal and must be consumed without the logprob
+-        and optimizer passes rather than crash the CP-8 Kcp logprob path.
++    async def _chunk_row_validity(self, meta: KVBatchMeta) -> tuple[int, list[int]]:
++        """Row-level validity of this chunk: the count and the well-formed rows.
++
++        Two views of the same fetch:
++
++        - The count (the level-1 guard, patch 0058): rows with at least one
++          valid training token -- the pre-logprob half of the row counter
++          that feeds ``global_valid_seqs``. Zero means the chunk is the
++          all-placeholder batch of the fix-B limitation (runs 1116444,
++          1116390, 1077484): every rollout in the chunk was masked or
++          rejected, so it carries no training signal and must be consumed
++          without the logprob and optimizer passes rather than crash the
++          CP-8 Kcp logprob path.
++        - The well-formed row indices (the level-2 filter, patch 0059): the
++          rows whose loss-aligned ``token_mask`` is non-empty. The
++          degenerate ``no_records`` rows (the placeholder rows of rejected
++          rollouts) carry no token at all, so they are excluded from the
++          batch the logprob path sees; a normally-masked row keeps its full
++          token sequence and stays. A mixed chunk (run 1121110, the
++          soupsieve draw: ~15 valid rows + 8 degenerate rows) passes the
++          count and still crashes the fla CP conv, so the count alone is
++          not enough -- the dispatch batch must be filtered to the
++          well-formed rows.
+ 
+         The seq-level logprob error filter is deliberately not applied here:
+         it needs the policy logprobs this count gates, and the all-invalid
+@@ -5025,7 +5115,96 @@ class SingleControllerActor:
+             final_sample_mask = final_sample_mask * (~truncated).to(
+                 final_sample_mask.dtype
+             )
+-        return _num_valid_train_rows(token_mask, final_sample_mask)
++        keep_rows = _well_formed_row_indices(token_mask)
++        num_valid_rows = _num_valid_train_rows(token_mask, final_sample_mask)
++        return num_valid_rows, keep_rows
++
++    async def _pad_meta_to_dp_shards(
++        self,
++        meta: KVBatchMeta,
++        cleanup_meta: KVBatchMeta,
++        *,
++        step: int,
++        chunk: int,
++    ) -> KVBatchMeta:
++        """Pad a filtered dispatch meta to a multiple of the DP shard count.
++
++        The divisibility half of the fix-B level-2 revision (run 1121283,
++        the copilot cross-check): the level-2 drop can leave a row count
++        that is not a multiple of the DP shard count, and the DP sharding
++        (``shard_meta_for_dp`` -> ``BatchedDataDict.shard_by_batch_size``,
++        batched_data_dict.py:571) hard-asserts the multiple (the NCCL
++        collective symmetry across DP ranks; uneven shards desynchronize
++        the collectives), so the SC actor dies with ``AssertionError:
++        Batch size (30) is not a multiple of shards (4)`` before a single
++        step trained. The pad brings the count back up to the next
++        multiple with masked dummy rows, so the two constraints hold
++        simultaneously: the degenerate rows still leave the logprob batch
++        (the CP-8/Kcp conv shapes stay consistent) and the padded count
++        still divides across the DP shards.
++
++        The dummies are replicas of a well-formed row from the same batch
++        with their loss mask zeroed (``token_mask`` all-zero,
++        ``sample_mask`` zero): real token sequences, shape-compatible with
++        the CP conv -- NOT the degenerate single-pad placeholder that
++        breaks ``_prepare_initial_state_for_cp`` -- and no training signal
++        (no loss, no gradient, no advantage), so only the count they add
++        matters. The dummy rows are written to the data plane under fresh
++        ids (the template's payload replicated, the loss-gating fields
++        zeroed), the dispatch meta is padded with them, and the dummy ids
++        are appended to ``cleanup_meta`` (the chunk's original meta, which
++        drives the post-train cleanup), so they are cleared from the data
++        plane with the rest of the chunk's rows once the step closes.
++        """
++        dp_shards = self._trainer.data_parallel_size
++        num_dummies = (-len(meta.sample_ids)) % dp_shards
++        if num_dummies == 0:
++            return meta
++        if meta.sequence_lengths is None or meta.tags is None:
++            raise ValueError(
++                "the fix-B level-2 pad requires a dispatch meta with "
++                "sequence_lengths and tags (the SingleController path "
++                "always carries both; the buffer's commit populates them)"
++            )
++        template_id = meta.sample_ids[0]
++        data = await call_data_plane(
++            self._dp_client,
++            "get_samples",
++            sample_ids=[template_id],
++            partition_id=meta.partition_id,
++            select_fields=list(meta.fields or []),
++        )
++        payload = _masked_dummy_payload(
++            data, num_dummies, mask_fields=("token_mask", "sample_mask")
++        )
++        dummy_ids = [f"{template_id}::fixb2pad::{i}" for i in range(num_dummies)]
++        dummy_lengths = [int(meta.sequence_lengths[0])] * num_dummies
++        dummy_tags = [dict(meta.tags[0])] * num_dummies
++        await call_data_plane(
++            self._dp_client,
++            "put_samples",
++            sample_ids=dummy_ids,
++            partition_id=meta.partition_id,
++            fields=TensorDict(payload, batch_size=[num_dummies]),
++            tags=dummy_tags,
++        )
++        log.warning(
++            "fix B level 2: step %d chunk %d pads %d masked dummy row(s) "
++            "onto %d (the DP sharding requires a multiple of the %d "
++            "shards; the dummies are masked replicas of a well-formed "
++            "row and carry no training signal)",
++            step,
++            chunk,
++            num_dummies,
++            len(meta.sample_ids),
++            dp_shards,
++        )
++        cleanup_meta.sample_ids.extend(dummy_ids)
++        if cleanup_meta.sequence_lengths is not None:
++            cleanup_meta.sequence_lengths.extend(dummy_lengths)
++        if cleanup_meta.tags is not None:
++            cleanup_meta.tags.extend(dummy_tags)
++        return _pad_meta_rows(meta, dummy_ids, dummy_lengths, dummy_tags)
+ 
+     async def _advantage_stage(self, meta: KVBatchMeta) -> tuple[KVBatchMeta, bool]:
+         """Fetch advantage inputs, compute advantages, and write them back.
+diff --git a/tests/unit/algorithms/test_degenerate_row_filter.py b/tests/unit/algorithms/test_degenerate_row_filter.py
+new file mode 100644
+index 000000000..e48755e99
+--- /dev/null
++++ b/tests/unit/algorithms/test_degenerate_row_filter.py
+@@ -0,0 +1,256 @@
++# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""S6: the degenerate no_records rows leave the logprob batch, and the
++count is padded back to a DP-shard multiple with masked dummy rows.
++
++The fix-B level-2 limitation (run 1121110, the soupsieve draw): a chunk can
++carry a MIX of valid rows and degenerate ``no_records`` rows (the
++placeholder rows of rejected rollouts -- the agent never made a model
++call). The mixed batch passes the zero-valid-row count of the level-1
++guard, the dispatch proceeds, and the fla CP-8 Kcp convolution still
++crashes in ``get_logprobs_presharded`` (``[10752, 3] vs [10752, 2]``,
++phase ``lp_prep_exit``) because the degenerate rows have a different
++sequence shape. The durable fix is row-level: the batch that enters the
++logprob path must contain only well-formed rows (valid + normally-masked),
++with the degenerate rows dropped entirely.
++
++The divisibility revision (run 1121283, the copilot cross-check): the drop
++can leave a row count that is not a multiple of the DP shard count (the
++copilot draw: 32 rows, 2 rejected, 30 % 4 = 2), and ``shard_meta_for_dp``
++-> ``BatchedDataDict.shard_by_batch_size`` hard-asserts the multiple (the
++NCCL collective symmetry across DP ranks), so the SC actor died with
++``AssertionError: Batch size (30) is not a multiple of shards (4)`` before
++a single step trained. The pad brings the count back up to the next
++multiple with masked dummy rows -- replicas of a well-formed row from the
++same batch with their loss mask zeroed -- so the two constraints hold
++simultaneously: the degenerate rows still leave the batch (the conv shapes
++stay consistent) and the padded count still divides across the shards.
++"""
++
++import pytest
++import torch
++from tensordict import TensorDict
++
++from nemo_rl.algorithms.grpo import (
++    _filter_meta_rows,
++    _masked_dummy_payload,
++    _num_valid_train_rows,
++    _pad_meta_rows,
++    _well_formed_row_indices,
++)
++from nemo_rl.data_plane.interfaces import KVBatchMeta
++
++
++def _batch(token_spec: list[int], sample_mask: torch.Tensor) -> tuple:
++    """Build a (token_mask, sample_mask) pair from per-row token counts.
++
++    ``token_spec`` gives the number of loss-carrying tokens per row; each row
++    is padded to the batch maximum plus the shifted-prediction alignment
++    position, so the first position of every row is the alignment one the
++    ``[:, 1:]`` slice drops. A count of 0 models the placeholder row of a
++    rejected rollout: the single pad token sits at the alignment position,
++    exactly as ``RolloutReassembler.finalize_group`` publishes it.
++    """
++    width = max(token_spec) + 1
++    rows = []
++    for count in token_spec:
++        row = torch.zeros(width)
++        row[: count + 1] = 1
++        rows.append(row)
++    return torch.stack(rows), sample_mask
++
++
++def _meta(sample_ids: list[str], sequence_lengths: list[int]) -> KVBatchMeta:
++    """Build a chunk meta with one row per sample id."""
++    return KVBatchMeta(
++        partition_id="train",
++        task_name="train",
++        sample_ids=sample_ids,
++        fields=["token_mask"],
++        sequence_lengths=sequence_lengths,
++        extra_info={},
++        tags=[{"i": i} for i in range(len(sample_ids))],
++    )
++
++
++def _template_payload(token_count: int) -> dict[str, torch.Tensor]:
++    """A single-row fetch of a well-formed row (the pad's template).
++
++    The real fetch returns a ``TensorDict`` batched along the sample axis;
++    this mirror keeps that shape (the payload helper iterates ``.items()``
++    exactly the way the pad does).
++    """
++    return TensorDict(
++        {
++            "input_ids": torch.arange(token_count + 1).unsqueeze(0),
++            "token_mask": torch.ones(1, token_count + 1),
++            "sample_mask": torch.ones(1),
++        },
++        batch_size=[1],
++    )
++
++
++def test_mixed_chunk_keeps_only_well_formed_rows():
++    # The soupsieve regression case of run 1121110: ~15 valid rows mixed
++    # with 8 degenerate empty-instruction crash rows. The degenerate rows
++    # (count 0 -- the placeholder's single pad token at the alignment
++    # position) must be excluded from the keep set; the valid rows stay.
++    token_mask, _ = _batch([6, 0, 4, 0], torch.zeros(4))
++    assert _well_formed_row_indices(token_mask) == [0, 2]
++
++
++def test_all_degenerate_chunk_has_no_keep_rows():
++    # The all-invalid fixture of run 1116444: every rollout masked or
++    # rejected, so every row is the placeholder. The keep set is empty and
++    # the level-1 count is zero -- the chunk-skip guard still fires.
++    token_mask, sample_mask = _batch([0, 0, 0, 0], torch.zeros(4))
++    assert _well_formed_row_indices(token_mask) == []
++    assert _num_valid_train_rows(token_mask, sample_mask) == 0
++
++
++def test_normally_masked_row_stays_in_the_keep_set():
++    # A normally-masked row (real tokens, masked at the sample level by
++    # mask_sample/overlong) is NOT counted by the level-1 counter, but it
++    # IS well-formed: the level-2 filter must keep it, because the CP
++    # boundary arithmetic only breaks on the degenerate shape.
++    token_mask, sample_mask = _batch([5, 3], torch.tensor([1.0, 0.0]))
++    assert _num_valid_train_rows(token_mask, sample_mask) == 1
++    assert _well_formed_row_indices(token_mask) == [0, 1]
++
++
++def test_filter_meta_rows_slices_per_row_lists():
++    # The mixed chunk of run 1121110 as a dispatch meta: the degenerate
++    # rows (g1, g3 -- the placeholder rows) are dropped, the well-formed
++    # rows proceed, and every per-row list stays parallel. The per-batch
++    # payload (fields, extra_info) passes through unchanged, and the
++    # original meta keeps its full sample_ids for the post-train cleanup.
++    meta = _meta(["g0", "g1", "g2", "g3"], [7, 1, 5, 1])
++    filtered = _filter_meta_rows(meta, [0, 2])
++    assert filtered.sample_ids == ["g0", "g2"]
++    assert filtered.sequence_lengths == [7, 5]
++    assert filtered.tags == [{"i": 0}, {"i": 2}]
++    assert filtered.fields == ["token_mask"]
++    assert filtered.extra_info == {}
++    assert meta.sample_ids == ["g0", "g1", "g2", "g3"]
++
++
++def test_filter_meta_rows_rejects_empty_and_out_of_range():
++    # The filter refuses an empty keep set (the level-1 skip owns that
++    # case) and indices outside the meta's rows.
++    meta = _meta(["g0", "g1"], [3, 4])
++    with pytest.raises(ValueError, match="at least one row"):
++        _filter_meta_rows(meta, [])
++    with pytest.raises(ValueError, match="out of range"):
++        _filter_meta_rows(meta, [0, 2])
++
++
++def test_indivisible_drop_pads_to_the_next_dp_shard_multiple():
++    # The copilot draw of run 1121283: 32 rows, 2 rejected (the
++    # unresolved_parent placeholders), the drop leaves 30 keep rows --
++    # 30 % 4 = 2, so the DP sharding (shard_meta_for_dp ->
++    # BatchedDataDict.shard_by_batch_size, batched_data_dict.py:571)
++    # would assert. The pad brings the count back up to the NEXT multiple
++    # (32), restoring exactly the count the drop removed, and the padded
++    # meta divides cleanly across the 4 shards.
++    keep = _meta([f"g{i}" for i in range(30)], [7] * 30)
++    dp_shards = 4
++    num_dummies = (-len(keep.sample_ids)) % dp_shards
++    assert num_dummies == 2  # the copilot draw: 2 rejected of 32
++    dummy_ids = [f"g0::fixb2pad::{i}" for i in range(num_dummies)]
++    padded = _pad_meta_rows(
++        keep, dummy_ids, [7] * num_dummies, [{"i": 0}] * num_dummies
++    )
++    assert len(padded.sample_ids) == 32
++    assert len(padded.sample_ids) % dp_shards == 0
++    assert padded.sample_ids[-2:] == dummy_ids
++    assert padded.sequence_lengths == [7] * 32
++    assert len(padded.tags) == 32
++
++
++def test_mixed_fixture_drops_then_pads_back_to_a_multiple():
++    # The end-to-end composition on the copilot draw: the full 32-row
++    # chunk carries 2 degenerate rows; the level-2 drop removes them (30
++    # well-formed rows remain) and the pad adds 2 masked dummies -- the
++    # final count is the original 32, divisible by the 4 DP shards. The
++    # drop and the pad compose: neither re-manifests the other's crash
++    # (the fla CP conv needs the drop, the DP sharding needs the pad).
++    meta = _meta([f"g{i}" for i in range(32)], [7] * 32)
++    keep_rows = [i for i in range(32) if i not in (5, 17)]  # the 2 rejections
++    filtered = _filter_meta_rows(meta, keep_rows)
++    assert len(filtered.sample_ids) == 30
++    num_dummies = (-len(filtered.sample_ids)) % 4
++    padded = _pad_meta_rows(
++        filtered,
++        [f"g0::fixb2pad::{i}" for i in range(num_dummies)],
++        [7] * num_dummies,
++        [{"i": 0}] * num_dummies,
++    )
++    assert len(padded.sample_ids) == 32
++    assert len(padded.sample_ids) % 4 == 0
++
++
++def test_dummy_payload_replicates_the_template_and_zeroes_the_loss_mask():
++    # The dummy construction: a well-formed row replicated from the same
++    # batch, its loss mask zeroed. The token data stays the template's own
++    # (well-formed, shape-compatible with the CP conv -- NOT the
++    # degenerate single-pad placeholder that breaks
++    # _prepare_initial_state_for_cp), while the loss-gating fields
++    # (token_mask, sample_mask) are all-zero, so the dummy carries no
++    # training signal.
++    payload = _masked_dummy_payload(
++        _template_payload(6), 2, mask_fields=("token_mask", "sample_mask")
++    )
++    assert payload["input_ids"].shape[0] == 2  # replicated twice
++    assert torch.equal(payload["input_ids"][0], payload["input_ids"][1])
++    assert payload["token_mask"].sum().item() == 0  # the loss mask zeroed
++    assert payload["sample_mask"].sum().item() == 0
++
++
++def test_dummy_rows_contribute_no_gradient():
++    # The training half of the design: the dummies are masked, so they
++    # contribute nothing to the loss and no gradient. The dummy's
++    # token_mask is all-zero, so the level-1 counter counts 0 for the
++    # padded rows -- a padded batch trains exactly its well-formed rows.
++    template = _template_payload(6)
++    payload = _masked_dummy_payload(
++        template, 2, mask_fields=("token_mask", "sample_mask")
++    )
++    token_mask = torch.cat(
++        [template["token_mask"], payload["token_mask"]], dim=0
++    )
++    sample_mask = torch.cat(
++        [template["sample_mask"], payload["sample_mask"]], dim=0
++    )
++    assert _num_valid_train_rows(token_mask, sample_mask) == 1  # only the template
++
++
++def test_pad_meta_rows_rejects_misaligned_dummy_descriptors():
++    # The pad refuses dummy id / length / tag lists that are not parallel
++    # (the dispatch meta's per-row lists must stay 1:1) and metas without
++    # the per-row metadata the pad replicates (sequence_lengths, tags).
++    meta = _meta(["g0", "g1"], [3, 4])
++    with pytest.raises(ValueError, match="parallel"):
++        _pad_meta_rows(meta, ["d0"], [3, 4], [{}])
++    bare = KVBatchMeta(
++        partition_id="train",
++        task_name="train",
++        sample_ids=["g0"],
++        fields=["token_mask"],
++        sequence_lengths=None,
++        extra_info={},
++        tags=None,
++    )
++    with pytest.raises(ValueError, match="sequence_lengths and tags"):
++        _pad_meta_rows(bare, ["d0"], [3], [{}])
+-- 
+2.56.0
+

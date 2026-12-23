@@ -1,0 +1,105 @@
+From 44a7e0fedcdc4ec6b4b20bfc2300b8bbe7065a61 Mon Sep 17 00:00:00 2001
+From: Philip Mueller <claude@philipmueller.ch>
+Date: Wed, 2 Dec 2026 12:04:18 +0000
+Subject: [PATCH 54/54] fix(vllm_model): drop a client's own reasoning fields
+ when reasoning is not interleaved
+
+With uses_reasoning_parser and uses_interleaved_reasoning false, the model
+server strips <think> from echoed assistant content and sends no reasoning
+of its own, but a client's `reasoning` / `reasoning_content` fields went
+through to the engine. Hermes Agent echoes every reply's reasoning there
+(HermesNemoGym, patch 0052), so the chat template would render past
+reasoning or, with apertus-common's from_openai, refuse the history (the
+reason the SC overlays run with uses_interleaved_reasoning false, job
+5316800). The fields are now dropped from assistant messages in that mode,
+also from messages without content (tool-call turns). With interleaved
+reasoning they are kept as before.
+
+Signed-off-by: Philip Mueller <claude@philipmueller.ch>
+---
+ responses_api_models/vllm_model/app.py        | 10 +++++-
+ .../vllm_model/tests/test_app.py              | 33 +++++++++++++++++--
+ 2 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/responses_api_models/vllm_model/app.py b/responses_api_models/vllm_model/app.py
+index 3416bde30..4307514e7 100644
+--- a/responses_api_models/vllm_model/app.py
++++ b/responses_api_models/vllm_model/app.py
+@@ -621,7 +621,15 @@ class VLLMModel(SimpleResponsesAPIModel):
+ 
+         if self.config.uses_reasoning_parser and not self.config.preserve_reasoning_in_assistant_content:
+             for message_dict in body_dict["messages"]:
+-                if message_dict.get("role") != "assistant" or "content" not in message_dict:
++                if message_dict.get("role") != "assistant":
++                    continue
++                if not self.config.uses_interleaved_reasoning:
++                    # Past reasoning is dropped from the history, also when the client sends it in fields of its own.
++                    # Some agents echo it there (Hermes: `reasoning` and `reasoning_content`), and the chat template
++                    # would render it or reject it.
++                    message_dict.pop("reasoning", None)
++                    message_dict.pop("reasoning_content", None)
++                if "content" not in message_dict:
+                     continue
+ 
+                 content = message_dict["content"]
+diff --git a/responses_api_models/vllm_model/tests/test_app.py b/responses_api_models/vllm_model/tests/test_app.py
+index a7032eda6..74d9f5cf8 100644
+--- a/responses_api_models/vllm_model/tests/test_app.py
++++ b/responses_api_models/vllm_model/tests/test_app.py
+@@ -3464,7 +3464,7 @@ class TestVLLMConverter:
+ # ──────────────────────────────────────────────────────────────────────────────
+ 
+ 
+-def _make_reasoning_history_model(*, preserve_content: bool) -> VLLMModel:
++def _make_reasoning_history_model(*, preserve_content: bool, interleaved: bool = True) -> VLLMModel:
+     config = VLLMModelConfig(
+         host="0.0.0.0",
+         port=8080,
+@@ -3475,7 +3475,7 @@ def _make_reasoning_history_model(*, preserve_content: bool) -> VLLMModel:
+         model="dummy-model",
+         return_token_id_information=False,
+         uses_reasoning_parser=True,
+-        uses_interleaved_reasoning=True,
++        uses_interleaved_reasoning=interleaved,
+         preserve_reasoning_in_assistant_content=preserve_content,
+     )
+     return VLLMModel(config=config, server_client=MagicMock(spec=ServerClient))
+@@ -3504,6 +3504,35 @@ class TestAssistantReasoningHistoryPreprocess:
+         assert assistant["reasoning_content"] == "reason"
+         assert assistant["reasoning"] == "reason"
+ 
++    @staticmethod
++    def _client_reasoning_body() -> dict[str, Any]:
++        """An assistant echo as Hermes sends it: <think> moved out of content into fields of its own."""
++        tool_call = {"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
++        return {
++            "model": "caller-model",
++            "messages": [
++                {"role": "user", "content": "go"},
++                {"role": "assistant", "content": "I'll list.", "reasoning": "r1", "reasoning_content": "r1"},
++                {"role": "assistant", "content": None, "tool_calls": [tool_call], "reasoning_content": "r2"},
++                {"role": "user", "content": "next"},
++            ],
++        }
++
++    def test_non_interleaved_drops_the_clients_own_reasoning_fields(self) -> None:
++        model = _make_reasoning_history_model(preserve_content=False, interleaved=False)
++        result = model._preprocess_chat_completion_create_params(MagicMock(), self._client_reasoning_body())
++
++        first, second = result["messages"][1], result["messages"][2]
++        assert first == {"role": "assistant", "content": "I'll list."}
++        assert set(second) == {"role", "content", "tool_calls"}
++
++    def test_interleaved_keeps_the_clients_own_reasoning_fields(self) -> None:
++        model = _make_reasoning_history_model(preserve_content=False, interleaved=True)
++        result = model._preprocess_chat_completion_create_params(MagicMock(), self._client_reasoning_body())
++
++        assert result["messages"][1]["reasoning"] == "r1"
++        assert result["messages"][2]["reasoning_content"] == "r2"
++
+     def test_preserve_mode_keeps_string_history_byte_for_byte(self) -> None:
+         model = _make_reasoning_history_model(preserve_content=True)
+         original = "<think>reason</think>\n## Action:\nact"
+-- 
+2.56.0
+
