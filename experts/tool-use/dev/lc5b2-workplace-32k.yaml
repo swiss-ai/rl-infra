@@ -1,11 +1,13 @@
 # Goal 2 Tool-Use RL climb on KDA 5B LC (lc5b2-i / lc5b2-b EMA checkpoints), 32K context, 1 trainer + 2 vLLM nodes.
 # Saves full per-step rollouts + advantages (env.train_dump_text_only: false) for D_on.
+# workplace_assistant has 1,255 train prompts (19 steps/epoch at 64 prompts/step), so max_num_epochs: 4 reaches 60 steps.
 defaults: minichonk-workplace-traces.yaml
 size: "1+2"
 context: 32768
-job_time: "10:00:00"
+job_time: "08:00:00"
 
 grpo:
+  max_num_epochs: 4
   max_num_steps: 60
   val_period: 20
 
