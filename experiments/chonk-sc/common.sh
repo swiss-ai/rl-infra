@@ -823,7 +823,13 @@ check_gym_agents() {
             # without it a tool call written with 4.0, which Claude Code echoes as 4, matches no parent (job 1154429)
             grep -qE "^FINGERPRINT_VERSION = (9|[1-9][0-9]+)$" "${g}/nemo_gym/token_id_capture/fingerprint.py" 2>/dev/null \
                 && ok "Gym patch 0079: whole-number floats in tool calls compare as integers" \
-                || bad "Gym patch 0079 missing (FINGERPRINT_VERSION 9 in nemo_gym/token_id_capture/fingerprint.py)" ;;
+                || bad "Gym patch 0079 missing (FINGERPRINT_VERSION 9 in nemo_gym/token_id_capture/fingerprint.py)"
+            # without it Claude Code (a Bun executable) sizes its JSC heap and thread pools for the gVisor host, as
+            # OpenCode did before 0065 (~2.5-3.0 GiB RSS, ~400 threads per pod, nodes OOM at >400 concurrent pods)
+            grep -q "JSC_forceRAMSize" "${ca}/claude_code_nemo_gym.py" 2>/dev/null \
+                && grep -q "CPU_AFFINITY_PREFIX" "${ca}/claude_code_nemo_gym.py" 2>/dev/null \
+                && ok "Gym patch 0080: Claude Code's Bun/JSC heap and CPU caps under gVisor (CPU_AFFINITY_PREFIX, JSC_ env)" \
+                || bad "Gym patch 0080 missing (CPU_AFFINITY_PREFIX, JSC_forceRAMSize in custom_agents/claude_code_nemo_gym.py)" ;;
         *) bad "check_gym_agents: no checks for agent '$1'" ;;
     esac
     return "${fails}"

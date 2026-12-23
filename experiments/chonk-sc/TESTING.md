@@ -149,7 +149,7 @@ label) before starting the next run.
 - **Claude Code**: mounted like the others (`/opt/rl-tools/claude-code/<version>/claude`, Gym 0072). Run CC trained
   at 64K with the gzipped release binary still uploaded per sandbox: a 10-step run (job 1064832) and a 20-step A/B
   against OpenCode (jobs 5476097, 5476106); the mount replaces that upload (see `README.md` "Run CC").
-- Gym runs at a pinned commit plus 79 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
+- Gym runs at a pinned commit plus 80 patches (`backends/nemo-rl/apertus2/patches/gym/`); the ones of ours are on
   their way upstream into swiss-ai/nemo-gym.
 - **pi and token capture**: pi keeps only the parsed tool arguments and echoes a call whose arguments failed to parse
   as `{}` (or as the repaired JSON), so the strict capture fingerprint no longer matches the recorded reply and the

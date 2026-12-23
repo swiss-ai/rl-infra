@@ -17,7 +17,7 @@
 #                   image mounted into each pod at /opt/rl-tools/antigravity/<version>/agy, or with ANTIGRAVITY_INSTALL=upload
 #                   the pinned release archive fetched here (fetch-antigravity.sh) and uploaded into each pod; it speaks
 #                   only the Gemini API, which Gym's model server serves (Gym 0070); local tools only, no subagents
-#   AGENT=claude-code  run CC: Claude Code 2.1.326 (Gym 0072-0079; probed with experiments/claude-code-probe), the
+#   AGENT=claude-code  run CC: Claude Code 2.1.326 (Gym 0072-0080; probed with experiments/claude-code-probe), the
 #                   agent-image-volumes OCI image mounted into each pod at /opt/rl-tools/claude-code/<version>/claude;
 #                   at 64K a 10-step run (job 1064832) and a 20-step A/B against OpenCode trained, both still with the
 #                   uploaded binary (README.md, run CC)

@@ -6,7 +6,7 @@
 #   AGENT                  terminus (default), mini (mini-swe-agent in the sandbox, implies TUNNEL=1; Gym
 #                          patch 0018, mini-sc.yaml), opencode (OpenCode in the sandbox, implies TUNNEL=1;
 #                          Gym patches 0023+0030, opencode-sc.yaml) or claude-code (Claude Code in the sandbox,
-#                          implies TUNNEL=1; Gym patches 0072-0079, claude-code-sc.yaml; the binary mounted at
+#                          implies TUNNEL=1; Gym patches 0072-0080, claude-code-sc.yaml; the binary mounted at
 #                          /opt/rl-tools/claude-code/<version>/claude)
 #   MSWEA_VERSION          mini only: li-boxuan/mini-swe-agent git ref (default: the commit pinned in mini-sc.yaml)
 #   OPENCODE_VERSION       opencode only: default 1.17.11 (the version whose keys 0027 was checked against)

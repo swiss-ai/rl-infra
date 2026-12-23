@@ -50,6 +50,7 @@ Without our launchers, the Gym tree is: `git checkout <GYM_COMMIT>`, then `git a
 | An empty reply (no visible text, no tool call) is not a terminal call; terminal selection prefers the non-empty continuation | 0077 | `CallRecord.empty_reply` |
 | Consecutive empty replies: when every terminal candidate is empty, pick the latest instead of masking the rollout | 0078 | |
 | A whole-number float in a tool call (`4.0`) compares equal to the integer a JavaScript harness echoes (`4`) | 0079 | |
+| Claude Code's Bun/JSC heap and runtime thread pools capped under gVisor (`--smol`, JSC heap 128/256 MiB, libuv and Rayon 2, CPU affinity 0-1), as OpenCode's in 0065 | 0080 | `claude_env` to override |
 
 Several are open PRs against swiss-ai/nemo-gym; rl-infra drops a patch once its PR is merged.
 

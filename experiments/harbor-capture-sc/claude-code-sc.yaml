@@ -22,6 +22,7 @@
 # Gym patch 0074 (needed with Apertus 2): Claude Code sends its environment section as a system message after the
 # first user message, which Apertus 2's format rejects; vllm_model's late_system_messages_as_user sends it as a user
 # message in <system-reminder> tags (check B: the first request is then 4678 Apertus 2 tokens, 964 with --bare).
+# Gym patch 0080: Bun/JSC heap and thread-pool caps and CPU affinity under gVisor, as OpenCode's (0065).
 #
 # Env (run-agent-v.sh exports them when set; CC_*, not CLAUDE_CODE_*, which is Claude Code's own namespace):
 #   CC_VERSION      default 2.1.326; another version needs a new image in rl-tools/claude-code and the probe again

@@ -21,7 +21,7 @@ i.e. vLLM DP4 per node through NVIDIA-NeMo/RL#2517) trained through
 | `run-pv.yaml` | run PV (`run-agent-v.sh AGENT=pi`): the pi coding agent instead of OpenCode; not run on the cluster yet |
 | `run-hv.yaml` | run HV (`run-agent-v.sh AGENT=hermes`): Hermes Agent instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox |
 | `run-ag.yaml` | run AG (`run-agent-v.sh AGENT=antigravity`): Google's Antigravity CLI instead of OpenCode, on Gym's Gemini API routes; not run on the cluster yet |
-| `run-cc.yaml` | run CC (`run-agent-v.sh AGENT=claude-code`, Gym 0072-0079): Claude Code instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox; trained at 64K and 128K, then with the binary uploaded (section Run CC) |
+| `run-cc.yaml` | run CC (`run-agent-v.sh AGENT=claude-code`, Gym 0072-0080): Claude Code instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox; trained at 64K and 128K, then with the binary uploaded (section Run CC) |
 | `common.sh` | config composition, the long-context profile of runs V and OV, and the clone / Gym checks, shared by the scripts |
 
 Runs A and B: 3 steps, `async_rl` sampler `in_order` with lookahead 0 (synchronous), one chunk per
@@ -419,6 +419,8 @@ Gym patches it needs:
 - 0076-0078: a reply that Claude Code drops and re-sends (an empty or reasoning-only `max_tokens` reply) keeps the
   rollout's lineage and is not taken as its last call.
 - 0079: a whole-number float in a tool call (`"limit": 4.0`) matches Claude Code's echo of it (`4`).
+- 0080: Claude Code's native build is a Bun executable: under gVisor it gets OpenCode's Bun/JSC heap and thread-pool
+  caps and the CPU affinity of 0065 (`claude_env` overrides each). The runs below predate it.
 
 | Run | Jobs | Result |
 |---|---|---|
