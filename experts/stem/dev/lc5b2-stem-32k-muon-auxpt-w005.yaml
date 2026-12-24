@@ -1,0 +1,46 @@
+# Parallel D_pt NLL auxiliary loss (lambda_pt=0.05) with Muon (md_decoupling) during 32K STEM RL on KDA 5B LC.
+defaults: lc5b2-stem-32k.yaml
+
+policy:
+  megatron_cfg:
+    optimizer:
+      optimizer: md_decoupling
+      lr: 1.0e-6
+      gains_lr: 1.0e-6
+      matrix_lr: 4.0e-5
+      min_lr: 0.0
+      min_lr_mode: absolute
+      weight_decay: 0.0
+      adam_beta1: 0.9
+      adam_beta2: 0.95
+      adam_eps: 1.0e-8
+      use_distributed_optimizer: false
+      use_layer_wise_distributed_optimizer: true
+      use_precision_aware_optimizer: false
+      optimizer_cpu_offload: false
+      optimizer_offload_fraction: 0.0
+      hypersphere_preserve_init: true
+      hypersphere_mode: row
+      hypersphere_embedding_mode: row
+      hypersphere_router_mode: row
+      hypersphere_radius_mode: fan_in
+      hypersphere_gains_mode: rowcol
+      hypersphere_gains_mode_router: rowcol
+      hypersphere_gains_mode_embedding: none
+      gain_parametrization: softplus
+      use_orthogonal_updates: true
+      muon_coefficient_type: polar_express
+      muon_scale_mode: shape_up
+      muon_router_scale_mode: none
+      muon_momentum: 0.95
+      muon_use_nesterov: true
+    scheduler:
+      lr_warmup_iters: 0
+      lr_warmup_init: 0.0
+    aux_pt_loss:
+      enabled: true
+      dataset_prefix: /iopsstor/scratch/cscs/dmelikidze/megatron-sft/ntp/documents/tranche01-1b/train/tokens
+      loss_weight: 0.05
+      num_seqs_per_step: 32
+      seq_length: 32768
+      seed: 42

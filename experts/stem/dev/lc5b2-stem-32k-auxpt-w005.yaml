@@ -1,0 +1,15 @@
+# Parallel D_pt NLL auxiliary loss during 32K STEM RL on KDA 5B LC (lc5b2-i-ema0.15-iter18263).
+# Accumulates lambda_pt * grad(L_PT) into main_grad alongside grad(L_RL) before a single AdamW step (wd=0.0).
+defaults: lc5b2-stem-32k.yaml
+
+policy:
+  megatron_cfg:
+    optimizer:
+      weight_decay: 0.0
+    aux_pt_loss:
+      enabled: true
+      dataset_prefix: /iopsstor/scratch/cscs/dmelikidze/megatron-sft/ntp/documents/tranche01-1b/train/tokens
+      loss_weight: 0.05
+      num_seqs_per_step: 32
+      seq_length: 32768
+      seed: 42

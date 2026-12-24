@@ -1,0 +1,795 @@
+From 52ec94b90c9755f36b7d346af8469f8546041b28 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Thu, 24 Dec 2026 04:03:12 +0100
+Subject: [PATCH] Megatron worker: auxiliary parallel PT NLL loss
+ (policy.megatron_cfg.aux_pt_loss)
+
+---
+ nemo_rl/algorithms/grpo.py                    |  14 +
+ nemo_rl/models/policy/__init__.py             |  13 +
+ nemo_rl/models/policy/lm_policy.py            |   2 +
+ nemo_rl/models/policy/workers/aux_pt_loss.py  | 645 ++++++++++++++++++
+ .../policy/workers/megatron_policy_worker.py  |  11 +
+ 5 files changed, 685 insertions(+)
+ create mode 100644 nemo_rl/models/policy/workers/aux_pt_loss.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index fadc119e1..1ff42e55b 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -4006,6 +4006,13 @@ def _grpo_train_impl(
+                     metrics["draft_grad_norm"] = train_results[
+                         "draft_grad_norm"
+                     ].numpy()
++                if "aux_pt_metrics" in train_results:
++                    metrics.update(
++                        {
++                            f"aux_pt/{k}": v
++                            for k, v in train_results["aux_pt_metrics"].items()
++                        }
++                    )
+                 if master_config.grpo.use_dynamic_sampling:
+                     metrics["filtered_reward"] = rewards.numpy()
+                     metrics["reward"] = repeated_batch["total_reward"].numpy()
+@@ -6085,6 +6092,13 @@ def async_grpo_train(
+                     metrics["draft_grad_norm"] = train_results[
+                         "draft_grad_norm"
+                     ].numpy()
++                if "aux_pt_metrics" in train_results:
++                    metrics.update(
++                        {
++                            f"aux_pt/{k}": v
++                            for k, v in train_results["aux_pt_metrics"].items()
++                        }
++                    )
+                 metrics.update(train_results["all_mb_metrics"])
+                 metrics.update(penalty_metrics)
+                 for k, v in metrics.items():
+diff --git a/nemo_rl/models/policy/__init__.py b/nemo_rl/models/policy/__init__.py
+index c11f9c643..b90bbf637 100644
+--- a/nemo_rl/models/policy/__init__.py
++++ b/nemo_rl/models/policy/__init__.py
+@@ -387,6 +387,17 @@ class MegatronConfigDisabled(TypedDict):
+     enabled: Literal[False]
+ 
+ 
++class AuxPtLossConfig(TypedDict, total=False):
++    """Auxiliary parallel pretraining-document NLL loss settings."""
++
++    enabled: bool
++    dataset_prefix: str
++    loss_weight: float
++    num_seqs_per_step: int
++    seq_length: int
++    seed: int
++
++
+ class MegatronCheckpointConfig(TypedDict, total=False):
+     """Checkpoint knobs passed through to Megatron Bridge CheckpointConfig."""
+ 
+@@ -597,6 +608,8 @@ class MegatronConfig(TypedDict):
+     # Supported keys are model-specific, such as freeze_vision_model,
+     # freeze_vision_projection, and freeze_language_model.
+     freeze_config: NotRequired[dict[str, Any]]
++    # Optional parallel pretraining-document NLL auxiliary loss during RL training.
++    aux_pt_loss: NotRequired[AuxPtLossConfig]
+ 
+ 
+ class TokenizerConfig(TypedDict):
+diff --git a/nemo_rl/models/policy/lm_policy.py b/nemo_rl/models/policy/lm_policy.py
+index f1fcc150b..8101094de 100644
+--- a/nemo_rl/models/policy/lm_policy.py
++++ b/nemo_rl/models/policy/lm_policy.py
+@@ -943,6 +943,8 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
+             aggregated_results["mtp_metrics"] = results[0]["mtp_metrics"]
+         if "draft_grad_norm" in results[0]:
+             aggregated_results["draft_grad_norm"] = results[0]["draft_grad_norm"]
++        if "aux_pt_metrics" in results[0]:
++            aggregated_results["aux_pt_metrics"] = results[0]["aux_pt_metrics"]
+ 
+         if self.flops_tracker is not None:
+             aggregated_results["total_flops"] = self.flops_tracker.total_flops
+diff --git a/nemo_rl/models/policy/workers/aux_pt_loss.py b/nemo_rl/models/policy/workers/aux_pt_loss.py
+new file mode 100644
+index 000000000..5e42fda0e
+--- /dev/null
++++ b/nemo_rl/models/policy/workers/aux_pt_loss.py
+@@ -0,0 +1,645 @@
++# Copyright (c) 2026, Swiss AI / Apertus 2.
++# Auxiliary parallel pretraining-document (D_pt) NLL loss inside MegatronPolicyWorker.
++
++from __future__ import annotations
++
++import logging
++import math
++import os
++import struct
++import time
++from typing import Any, Optional
++
++import numpy as np
++import torch
++from megatron.core import parallel_state
++from megatron.core.distributed.param_and_grad_buffer import shard_buffer
++
++from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
++from nemo_rl.distributed.batched_data_dict import BatchedDataDict
++from nemo_rl.models.megatron.data import get_microbatch_iterator
++from nemo_rl.models.megatron.train import (
++    LossPostProcessor,
++    megatron_forward_backward,
++)
++
++logger = logging.getLogger(__name__)
++
++_MMIDIDX_HEADER = b"MMIDIDX\x00\x00"
++_MMIDIDX_DTYPES: dict[int, Any] = {
++    1: np.uint8,
++    2: np.int8,
++    3: np.int16,
++    4: np.int32,
++    5: np.int64,
++    6: np.float64,
++    7: np.float32,
++    8: np.uint16,
++}
++
++
++def _read_mmididx(prefix: str) -> tuple[np.memmap, np.ndarray, np.ndarray, int]:
++    """Memory-map a Megatron MMIDIDX v1 dataset (<prefix>.idx and <prefix>.bin)."""
++    idx_path = f"{prefix}.idx"
++    bin_path = f"{prefix}.bin"
++    if not os.path.exists(idx_path):
++        raise FileNotFoundError(f"Missing MMIDIDX index file: {idx_path}")
++    if not os.path.exists(bin_path):
++        raise FileNotFoundError(f"Missing MMIDIDX binary file: {bin_path}")
++
++    with open(idx_path, "rb") as f:
++        magic = f.read(9)
++        if magic != _MMIDIDX_HEADER:
++            raise ValueError(f"Unexpected MMIDIDX magic in {idx_path}: {magic!r}")
++        (version,) = struct.unpack("<Q", f.read(8))
++        if version != 1:
++            raise ValueError(f"Unsupported MMIDIDX version {version} in {idx_path}")
++        (dtype_code,) = struct.unpack("<B", f.read(1))
++        seq_cnt, _doc_cnt = struct.unpack("<QQ", f.read(16))
++        offset = f.tell()
++
++    if dtype_code not in _MMIDIDX_DTYPES:
++        raise ValueError(f"Unsupported MMIDIDX dtype_code={dtype_code} in {idx_path}")
++
++    dtype = np.dtype(_MMIDIDX_DTYPES[dtype_code])
++    sizes = np.memmap(idx_path, dtype=np.int32, mode="r", offset=offset, shape=(seq_cnt,))
++    ptrs = np.memmap(
++        idx_path,
++        dtype=np.int64,
++        mode="r",
++        offset=offset + 4 * seq_cnt,
++        shape=(seq_cnt,),
++    )
++    data = np.memmap(bin_path, dtype=dtype, mode="r")
++    return data, sizes, ptrs, dtype.itemsize
++
++
++class ScaledNLLLossFn(NLLLossFn):
++    """NLLLossFn scaled by loss_weight while preserving unscaled PT NLL in metrics."""
++
++    def __init__(self, loss_weight: float, use_fused_linear_logprobs: bool = False):
++        super().__init__(use_fused_linear_logprobs=use_fused_linear_logprobs)
++        self.loss_weight = float(loss_weight)
++
++    def __call__(
++        self,
++        next_token_logprobs: torch.Tensor,
++        data: BatchedDataDict[Any],
++        global_valid_seqs: torch.Tensor | None,
++        global_valid_toks: torch.Tensor,
++        dpo_loss: bool = False,
++        dpo_average_log_probs: bool = False,
++    ) -> tuple[torch.Tensor, dict[str, Any]]:
++        unscaled_loss, metrics = super().__call__(
++            next_token_logprobs=next_token_logprobs,
++            data=data,
++            global_valid_seqs=global_valid_seqs,
++            global_valid_toks=global_valid_toks,
++            dpo_loss=dpo_loss,
++            dpo_average_log_probs=dpo_average_log_probs,
++        )
++        scaled_loss = unscaled_loss * self.loss_weight
++        metrics["pt_unscaled_loss"] = (
++            unscaled_loss.item() if unscaled_loss.ndim == 0 else unscaled_loss
++        )
++        metrics["loss"] = (
++            scaled_loss.item() if scaled_loss.ndim == 0 else scaled_loss
++        )
++        return scaled_loss, metrics
++
++
++class IndexedDocumentPacker:
++    """Deterministic per-DP-rank packer over a Megatron MMIDIDX document dataset."""
++
++    def __init__(
++        self,
++        dataset_prefix: str,
++        seq_length: int,
++        seed: int = 42,
++        dp_rank: int = 0,
++        dp_size: int = 1,
++    ):
++        self.dataset_prefix = dataset_prefix
++        self.seq_length = int(seq_length)
++        self.seed = int(seed)
++        self.dp_rank = int(dp_rank)
++        self.dp_size = max(1, int(dp_size))
++
++        self.tok_data, self.tok_sizes, self.tok_ptrs, self.tok_itemsize = _read_mmididx(
++            dataset_prefix
++        )
++        self.num_docs = int(len(self.tok_sizes))
++        if self.num_docs == 0:
++            raise ValueError(f"Dataset {dataset_prefix} has 0 documents")
++
++        lw_prefix = f"{dataset_prefix}.loss_weights"
++        if os.path.exists(f"{lw_prefix}.idx") and os.path.exists(f"{lw_prefix}.bin"):
++            (
++                self.lw_data,
++                self.lw_sizes,
++                self.lw_ptrs,
++                self.lw_itemsize,
++            ) = _read_mmididx(lw_prefix)
++            if len(self.lw_sizes) != self.num_docs:
++                raise ValueError(
++                    f"loss_weights count ({len(self.lw_sizes)}) != tokens count ({self.num_docs})"
++                )
++        else:
++            self.lw_data = None
++            self.lw_sizes = None
++            self.lw_ptrs = None
++            self.lw_itemsize = 0
++
++        self._epoch = 0
++        self._cursor = 0
++        self._stream: np.ndarray = np.empty(0, dtype=np.int64)
++        self._build_epoch_stream(0)
++
++    def _build_epoch_stream(self, epoch: int) -> None:
++        rng = np.random.default_rng(self.seed + epoch * 1000003)
++        perm = rng.permutation(self.num_docs)
++        # Partition disjointly across DP ranks; identical across CP/TP/PP ranks with same dp_rank.
++        stream = perm[self.dp_rank :: self.dp_size]
++        if len(stream) == 0:
++            stream = perm
++        self._epoch = epoch
++        self._stream = stream
++        self._cursor = 0
++
++    def _next_doc(self) -> tuple[np.ndarray, np.ndarray]:
++        if self._cursor >= len(self._stream):
++            self._build_epoch_stream(self._epoch + 1)
++        doc_idx = int(self._stream[self._cursor])
++        self._cursor += 1
++
++        length = int(self.tok_sizes[doc_idx])
++        start = int(self.tok_ptrs[doc_idx]) // self.tok_itemsize
++        toks = np.array(self.tok_data[start : start + length], dtype=np.int64, copy=True)
++
++        if self.lw_data is not None:
++            lw_len = int(self.lw_sizes[doc_idx])
++            assert lw_len == length, (
++                f"Doc {doc_idx} length mismatch: tokens={length} vs loss_weights={lw_len}"
++            )
++            lw_start = int(self.lw_ptrs[doc_idx]) // self.lw_itemsize
++            weights = np.array(
++                self.lw_data[lw_start : lw_start + length], dtype=np.float32, copy=True
++            )
++        else:
++            weights = np.ones(length, dtype=np.float32)
++            if length > 0:
++                weights[0] = 0.0
++
++        return toks, weights
++
++    def _peek_doc_len(self) -> int:
++        if self._cursor >= len(self._stream):
++            self._build_epoch_stream(self._epoch + 1)
++        doc_idx = int(self._stream[self._cursor])
++        return int(self.tok_sizes[doc_idx])
++
++    def next_batch(
++        self,
++        local_num_seqs: int,
++        sequence_packing_enabled: bool,
++        pad_factor: int = 1,
++    ) -> BatchedDataDict[Any]:
++        """Build a BatchedDataDict of local_num_seqs packed sequences of capacity seq_length."""
++        pad_factor = max(1, int(pad_factor))
++        max_cap = (self.seq_length // pad_factor) * pad_factor
++
++        if sequence_packing_enabled:
++            all_toks: list[np.ndarray] = []
++            all_weights: list[np.ndarray] = []
++            all_lengths: list[int] = []
++            mb_indices: list[tuple[int, int]] = []
++            mb_lengths: list[int] = []
++
++            for _ in range(local_num_seqs):
++                bin_start = len(all_toks)
++                bin_padded = 0
++                while True:
++                    next_len = min(self._peek_doc_len(), max_cap)
++                    next_padded = ((next_len + pad_factor - 1) // pad_factor) * pad_factor
++                    if bin_padded > 0 and bin_padded + next_padded > max_cap:
++                        break
++                    toks, weights = self._next_doc()
++                    if len(toks) > max_cap:
++                        toks = toks[:max_cap]
++                        weights = weights[:max_cap]
++                    if len(toks) < 2:
++                        continue
++                    padded_len = (
++                        (len(toks) + pad_factor - 1) // pad_factor
++                    ) * pad_factor
++                    all_toks.append(toks)
++                    all_weights.append(weights)
++                    all_lengths.append(len(toks))
++                    bin_padded += padded_len
++                    if bin_padded >= max_cap:
++                        break
++                bin_end = len(all_toks)
++                assert bin_end > bin_start, "Empty auxiliary PT bin"
++                mb_indices.append((bin_start, bin_end))
++                mb_lengths.append(bin_padded)
++
++            n_docs = len(all_toks)
++            max_doc_len = max(all_lengths)
++            max_doc_len = ((max_doc_len + pad_factor - 1) // pad_factor) * pad_factor
++
++            input_ids = torch.zeros((n_docs, max_doc_len), dtype=torch.long)
++            token_mask = torch.zeros((n_docs, max_doc_len), dtype=torch.float32)
++            for i, (toks, weights) in enumerate(zip(all_toks, all_weights)):
++                L = len(toks)
++                input_ids[i, :L] = torch.from_numpy(toks)
++                token_mask[i, :L] = torch.from_numpy(weights)
++
++            batch: BatchedDataDict[Any] = BatchedDataDict(
++                {
++                    "input_ids": input_ids,
++                    "input_lengths": torch.tensor(all_lengths, dtype=torch.long),
++                    "token_mask": token_mask,
++                    "sample_mask": torch.ones(n_docs, dtype=torch.float32),
++                }
++            )
++            batch.micro_batch_indices = [mb_indices]
++            batch.micro_batch_lengths = [mb_lengths]
++            return batch
++
++        # Fallback when sequence_packing is disabled: flat concatenation into local_num_seqs rows.
++        input_ids = torch.zeros((local_num_seqs, max_cap), dtype=torch.long)
++        token_mask = torch.zeros((local_num_seqs, max_cap), dtype=torch.float32)
++        lengths = torch.full((local_num_seqs,), max_cap, dtype=torch.long)
++        for row in range(local_num_seqs):
++            pos = 0
++            while pos < max_cap:
++                toks, weights = self._next_doc()
++                take = min(len(toks), max_cap - pos)
++                input_ids[row, pos : pos + take] = torch.from_numpy(toks[:take])
++                w = weights[:take].copy()
++                if take > 0:
++                    w[0] = 0.0
++                token_mask[row, pos : pos + take] = torch.from_numpy(w)
++                pos += take
++        return BatchedDataDict(
++            {
++                "input_ids": input_ids,
++                "input_lengths": lengths,
++                "token_mask": token_mask,
++                "sample_mask": torch.ones(local_num_seqs, dtype=torch.float32),
++            }
++        )
++
++
++def _iter_model_chunks(model: Any) -> list[Any]:
++    return list(model) if isinstance(model, (list, tuple)) else [model]
++
++
++def save_ddp_grads(model: Any) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
++    """Save all finalized DDP bucket gradients (and any non-DDP param grads) to CPU."""
++    saved_buckets: dict[int, torch.Tensor] = {}
++    saved_param_grads: dict[int, torch.Tensor] = {}
++    for m in _iter_model_chunks(model):
++        bgs = list(getattr(m, "bucket_groups", []) or []) + list(
++            getattr(m, "expert_parallel_bucket_groups", []) or []
++        )
++        if bgs:
++            for bg in bgs:
++                for bucket in bg.buckets:
++                    saved_buckets[id(bucket)] = (
++                        bucket.grad_data.detach().cpu().clone()
++                    )
++        else:
++            for p in m.parameters():
++                if not p.requires_grad:
++                    continue
++                g = getattr(p, "main_grad", None)
++                if g is None:
++                    g = p.grad
++                if g is not None:
++                    saved_param_grads[id(p)] = g.detach().cpu().clone()
++    return saved_buckets, saved_param_grads
++
++
++@torch.no_grad()
++def compute_grad_stats_and_combine(
++    model: Any,
++    saved_rl: tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]],
++    loss_weight: float,
++) -> dict[str, float]:
++    """Compute global RL/PT grad norms & cosine similarity, and add RL grads into current PT grads."""
++    saved_buckets, saved_param_grads = saved_rl
++    rl_sq = 0.0
++    pt_sq = 0.0
++    dot_rl_pt = 0.0
++
++    for m in _iter_model_chunks(model):
++        bgs = list(getattr(m, "bucket_groups", []) or []) + list(
++            getattr(m, "expert_parallel_bucket_groups", []) or []
++        )
++        if bgs:
++            for bg in bgs:
++                use_dist_opt = bool(bg.ddp_config.use_distributed_optimizer)
++                if use_dist_opt:
++                    intra_size = int(bg.intra_distributed_optimizer_instance_size)
++                    intra_rank = int(bg.intra_distributed_optimizer_instance_rank)
++                    num_instances = max(
++                        1,
++                        int(
++                            getattr(
++                                bg.ddp_config, "num_distributed_optimizer_instances", 1
++                            )
++                        ),
++                    )
++                    weight = 1.0 / float(num_instances)
++                else:
++                    intra_size = 1
++                    intra_rank = 0
++                    dp_world = torch.distributed.get_world_size(bg.data_parallel_group)
++                    weight = 1.0 / float(max(1, dp_world))
++
++                for bucket in bg.buckets:
++                    rl_cpu = saved_buckets.pop(id(bucket), None)
++                    if rl_cpu is None:
++                        continue
++                    pt_grad = bucket.grad_data
++                    rl_gpu = rl_cpu.to(device=pt_grad.device, non_blocking=False)
++
++                    if use_dist_opt:
++                        rl_view = shard_buffer(rl_gpu, intra_size)[intra_rank]
++                        pt_view = shard_buffer(pt_grad, intra_size)[intra_rank]
++                    else:
++                        rl_view = rl_gpu
++                        pt_view = pt_grad
++
++                    rl_f = rl_view.float().view(-1)
++                    pt_f = pt_view.float().view(-1)
++                    rl_sq += weight * float(torch.dot(rl_f, rl_f).item())
++                    pt_sq += weight * float(torch.dot(pt_f, pt_f).item())
++                    dot_rl_pt += weight * float(torch.dot(rl_f, pt_f).item())
++
++                    pt_grad.add_(rl_gpu)
++                    del rl_gpu
++        else:
++            dp_world = parallel_state.get_data_parallel_world_size(
++                with_context_parallel=True
++            )
++            weight = 1.0 / float(max(1, dp_world))
++            for p in m.parameters():
++                if not p.requires_grad:
++                    continue
++                rl_cpu = saved_param_grads.pop(id(p), None)
++                if rl_cpu is None:
++                    continue
++                pt_grad = getattr(p, "main_grad", None)
++                if pt_grad is None:
++                    pt_grad = p.grad
++                if pt_grad is None:
++                    continue
++                rl_gpu = rl_cpu.to(device=pt_grad.device, non_blocking=False)
++                rl_f = rl_gpu.float().view(-1)
++                pt_f = pt_grad.float().view(-1)
++                rl_sq += weight * float(torch.dot(rl_f, rl_f).item())
++                pt_sq += weight * float(torch.dot(pt_f, pt_f).item())
++                dot_rl_pt += weight * float(torch.dot(rl_f, pt_f).item())
++                pt_grad.add_(rl_gpu)
++                del rl_gpu
++
++    stats = torch.tensor(
++        [rl_sq, pt_sq, dot_rl_pt], dtype=torch.float64, device=torch.cuda.current_device()
++    )
++    torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.SUM)
++    total_rl_sq = max(0.0, float(stats[0].item()))
++    total_pt_sq = max(0.0, float(stats[1].item()))
++    total_dot = float(stats[2].item())
++
++    rl_norm = math.sqrt(total_rl_sq)
++    pt_norm = math.sqrt(total_pt_sq)
++    pt_norm_unscaled = pt_norm / loss_weight if loss_weight > 0.0 else 0.0
++    denom = rl_norm * pt_norm
++    cos_sim = (total_dot / denom) if denom > 1e-12 else 0.0
++
++    return {
++        "rl_grad_norm": rl_norm,
++        "grad_norm": pt_norm,
++        "grad_norm_unscaled": pt_norm_unscaled,
++        "grad_cos_sim": cos_sim,
++    }
++
++
++class AuxPtLossRunner:
++    """Runs one auxiliary PT NLL forward-backward pass and merges gradients with RL."""
++
++    def __init__(self, policy_cfg: dict[str, Any], aux_cfg: dict[str, Any]):
++        self.policy_cfg = policy_cfg
++        self.loss_weight = float(aux_cfg.get("loss_weight", 0.05))
++        self.num_seqs_per_step = int(aux_cfg.get("num_seqs_per_step", 32))
++        self.seq_length = int(
++            aux_cfg.get("seq_length", policy_cfg.get("max_total_sequence_length", 32768))
++        )
++        self.seed = int(aux_cfg.get("seed", 42))
++        self.dataset_prefix = str(aux_cfg["dataset_prefix"])
++
++        dp_rank = parallel_state.get_data_parallel_rank(with_context_parallel=False)
++        dp_size = parallel_state.get_data_parallel_world_size(
++            with_context_parallel=False
++        )
++        if self.num_seqs_per_step < dp_size or self.num_seqs_per_step % dp_size != 0:
++            raise ValueError(
++                f"aux_pt_loss.num_seqs_per_step ({self.num_seqs_per_step}) must be a "
++                f"positive multiple of dp_size ({dp_size})"
++            )
++        self.local_num_seqs = self.num_seqs_per_step // dp_size
++        self.dp_rank = dp_rank
++        self.dp_size = dp_size
++
++        self.packer = IndexedDocumentPacker(
++            dataset_prefix=self.dataset_prefix,
++            seq_length=self.seq_length,
++            seed=self.seed,
++            dp_rank=dp_rank,
++            dp_size=dp_size,
++        )
++        use_fused = bool(
++            policy_cfg["megatron_cfg"].get("use_fused_linear_logprobs", False)
++        )
++        self.loss_fn = ScaledNLLLossFn(
++            loss_weight=self.loss_weight,
++            use_fused_linear_logprobs=use_fused,
++        )
++        self.step_idx = 0
++
++        if torch.distributed.get_rank() == 0:
++            logger.info(
++                "[aux_pt] initialized: prefix=%s docs=%d loss_weight=%.4g "
++                "num_seqs_per_step=%d (local=%d, dp_size=%d) seq_length=%d seed=%d",
++                self.dataset_prefix,
++                self.packer.num_docs,
++                self.loss_weight,
++                self.num_seqs_per_step,
++                self.local_num_seqs,
++                self.dp_size,
++                self.seq_length,
++                self.seed,
++            )
++
++    def run_step(self, worker: Any) -> tuple[dict[str, float], int]:
++        """Run auxiliary PT pass after RL forward-backward and before optimizer.step()."""
++        t0 = time.perf_counter()
++
++        # Step A: Save finalized RL gradients to CPU (zero extra GPU HBM).
++        saved_rl = save_ddp_grads(worker.model)
++
++        # Step B: Zero gradient buffers for the PT forward-backward pass.
++        worker.model.zero_grad_buffer()
++        worker.optimizer.zero_grad()
++        worker._copy_main_params_to_param_buffer()
++
++        # Step C: Pack this step's PT documents and run megatron_forward_backward.
++        seq_packing_enabled = bool(
++            worker.cfg.get("sequence_packing", {}).get("enabled", False)
++        )
++        pad_factor = int(worker.cfg.get("make_sequence_length_divisible_by", 1))
++        pt_batch = self.packer.next_batch(
++            local_num_seqs=self.local_num_seqs,
++            sequence_packing_enabled=seq_packing_enabled,
++            pad_factor=pad_factor,
++        )
++
++        dp_group = parallel_state.get_data_parallel_group(with_context_parallel=False)
++        local_valid_seqs = torch.sum(pt_batch["sample_mask"])
++        local_valid_toks = torch.sum(
++            pt_batch["token_mask"][:, 1:] * pt_batch["sample_mask"].unsqueeze(-1)
++        )
++        to_reduce = torch.tensor(
++            [local_valid_seqs.item(), local_valid_toks.item()],
++            dtype=torch.float32,
++            device=torch.cuda.current_device(),
++        )
++        torch.distributed.all_reduce(to_reduce, group=dp_group)
++        global_valid_seqs, global_valid_toks = to_reduce[0], to_reduce[1]
++
++        # Ensure dynamic_batching doesn't intercept our packed PT batch.
++        pt_cfg = dict(worker.cfg)
++        pt_cfg["dynamic_batching"] = {"enabled": False}
++
++        (
++            data_iterator,
++            num_microbatches,
++            micro_batch_size,
++            _seq_length,
++            padded_seq_length,
++        ) = get_microbatch_iterator(
++            pt_batch,
++            pt_cfg,
++            1,
++            straggler_timer=worker.mcore_state.straggler_timer,
++            delegate_pack_to_model=worker.delegate_pack_to_model,
++            delegate_mtp_loss_mask_to_model=False,
++            model_slices_context_parallel_inputs=worker.model_slices_context_parallel_inputs,
++            mtp_enabled=False,
++        )
++
++        # sampling_params=None guarantees standard temperature=1.0 cross-entropy.
++        loss_post_processor = LossPostProcessor(
++            loss_fn=self.loss_fn,
++            cfg=pt_cfg,
++            num_microbatches=num_microbatches,
++            sampling_params=None,
++            draft_model=None,
++            teacher_output_layer_weight_by_index=None,
++        )
++
++        # Scale any MoE aux loss consistently with loss_weight and valid PT tokens.
++        base_moe_scale_fn = worker._compute_moe_grad_scale(global_valid_toks)
++        lw = self.loss_weight
++        worker._set_moe_grad_scale_func(lambda: base_moe_scale_fn() * lw)
++        worker._set_mtp_grad_scale_func(None)
++
++        losses_reduced = megatron_forward_backward(
++            model=worker.model,
++            data_iterator=data_iterator,
++            num_microbatches=num_microbatches,
++            seq_length=padded_seq_length,
++            mbs=micro_batch_size,
++            post_processing_fn=loss_post_processor,
++            forward_only=False,
++            defer_fp32_logits=worker.defer_fp32_logits,
++            global_valid_seqs=global_valid_seqs,
++            global_valid_toks=global_valid_toks,
++            sampling_params=None,
++            straggler_timer=worker.mcore_state.straggler_timer,
++            model_slices_context_parallel_inputs=worker.model_slices_context_parallel_inputs,
++            draft_model=None,
++            enable_hidden_capture=False,
++            use_fused_linear_logprobs=worker.cfg["megatron_cfg"].get(
++                "use_fused_linear_logprobs", False
++            ),
++            use_router_replay=False,
++            router_replay_train=False,
++        )
++
++        worker._set_moe_grad_scale_func(None)
++        worker._set_mtp_grad_scale_func(None)
++
++        # Aggregate exact global unscaled PT NLL across microbatches, DP, and PP.
++        pt_loss_tensor = torch.zeros(
++            1, dtype=torch.float64, device=torch.cuda.current_device()
++        )
++        if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
++            local_pt_loss = sum(
++                float(x.get("pt_unscaled_loss", 0.0)) for x in losses_reduced
++            )
++            pt_loss_tensor[0] = local_pt_loss
++            torch.distributed.all_reduce(
++                pt_loss_tensor, op=torch.distributed.ReduceOp.SUM, group=dp_group
++            )
++        if parallel_state.get_pipeline_model_parallel_world_size() > 1:
++            torch.distributed.broadcast(
++                pt_loss_tensor,
++                src=parallel_state.get_pipeline_model_parallel_last_rank(),
++                group=parallel_state.get_pipeline_model_parallel_group(),
++            )
++        pt_unscaled_loss = float(pt_loss_tensor[0].item())
++
++        # Step D: Compute gradient stats & combine RL + lambda_pt * PT grads in-place.
++        grad_stats = compute_grad_stats_and_combine(
++            worker.model, saved_rl, self.loss_weight
++        )
++        elapsed_s = time.perf_counter() - t0
++
++        metrics = {
++            "loss": pt_unscaled_loss,
++            "grad_norm": grad_stats["grad_norm"],
++            "grad_norm_unscaled": grad_stats["grad_norm_unscaled"],
++            "rl_grad_norm": grad_stats["rl_grad_norm"],
++            "grad_cos_sim": grad_stats["grad_cos_sim"],
++            "valid_toks": float(global_valid_toks.item()),
++            "time_s": float(elapsed_s),
++        }
++
++        if torch.distributed.get_rank() == 0:
++            print(
++                f"[aux_pt] step={self.step_idx} pt_loss={pt_unscaled_loss:.4f} "
++                f"rl_grad_norm={grad_stats['rl_grad_norm']:.5f} "
++                f"pt_grad_norm={grad_stats['grad_norm']:.5f} "
++                f"(unscaled={grad_stats['grad_norm_unscaled']:.5f}) "
++                f"cos_sim={grad_stats['grad_cos_sim']:+.4f} "
++                f"valid_toks={int(global_valid_toks.item())} "
++                f"mbs={num_microbatches} time={elapsed_s:.2f}s",
++                flush=True,
++            )
++
++        self.step_idx += 1
++        return metrics, int(num_microbatches)
++
++
++def build_aux_pt_runner(policy_cfg: dict[str, Any]) -> Optional[AuxPtLossRunner]:
++    """Instantiate AuxPtLossRunner if megatron_cfg.aux_pt_loss is enabled with loss_weight > 0."""
++    megatron_cfg = policy_cfg.get("megatron_cfg") or {}
++    aux_cfg = megatron_cfg.get("aux_pt_loss") or {}
++    if not aux_cfg or not aux_cfg.get("enabled", False):
++        return None
++    if float(aux_cfg.get("loss_weight", 0.0)) <= 0.0:
++        return None
++    return AuxPtLossRunner(policy_cfg=policy_cfg, aux_cfg=aux_cfg)
+diff --git a/nemo_rl/models/policy/workers/megatron_policy_worker.py b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+index 7628b7420..bba5387a7 100644
+--- a/nemo_rl/models/policy/workers/megatron_policy_worker.py
++++ b/nemo_rl/models/policy/workers/megatron_policy_worker.py
+@@ -141,6 +141,7 @@ from nemo_rl.models.policy.workers.checkpoint_engine import (
+ from nemo_rl.models.policy.workers.patches import apply_transformer_engine_patch
+ from nemo_rl.telemetry.setup import init_telemetry_worker
+ from nemo_rl.utils import failure_forensics, hbm_spill, nccl_warmup
++from nemo_rl.models.policy.workers.aux_pt_loss import build_aux_pt_runner
+ from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
+ from nemo_rl.utils.nsys import wrap_with_nvtx_name
+ from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
+@@ -905,6 +906,8 @@ class MegatronPolicyWorkerImpl(
+         # that dict is empty there whether or not an eviction happened.
+         self._opd_full_lm_head_evicted = False
+ 
++        self._aux_pt_runner = build_aux_pt_runner(self.cfg)
++
+         self._init_inference_engine_state()
+         self._init_generation_refit_state()
+         self._setup_colocated_cuda_graph_managers()
+@@ -1086,6 +1089,7 @@ class MegatronPolicyWorkerImpl(
+             all_mb_metrics = []
+             losses = []
+             total_num_microbatches = 0
++            aux_pt_metrics = None
+             for gb_idx in range(num_global_batches):
+                 gb_result = process_global_batch(
+                     data,
+@@ -1211,6 +1215,11 @@ class MegatronPolicyWorkerImpl(
+                 if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+                     torch.cuda.empty_cache()
+ 
++                # Optional auxiliary parallel PT NLL loss (accumulated before unified optimizer.step).
++                if not eval_mode and self._aux_pt_runner is not None:
++                    aux_pt_metrics, aux_pt_num_mb = self._aux_pt_runner.run_step(self)
++                    total_num_microbatches += int(aux_pt_num_mb)
++
+                 # Update parameters.
+                 if not eval_mode:
+                     update_successful, grad_norm, num_zeros_in_grad = (
+@@ -1362,6 +1371,8 @@ class MegatronPolicyWorkerImpl(
+         self._collect_mtp_metrics(metrics, total_num_microbatches, mtp_grad_norm)
+         if draft_grad_norm is not None:
+             metrics["draft_grad_norm"] = torch.tensor([draft_grad_norm])
++        if aux_pt_metrics is not None:
++            metrics["aux_pt_metrics"] = aux_pt_metrics
+ 
+         # Skip FLOPs estimation when sequence packing is enabled: gbs counts original
+         # samples but each packed sequence spans max_total_sequence_length tokens,
+-- 
+2.43.0
+
