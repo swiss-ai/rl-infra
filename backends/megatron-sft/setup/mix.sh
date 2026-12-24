@@ -8,6 +8,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$(cd "${HERE}/.." && pwd)"
 ROOT="$(cd "${BACKEND_DIR}/../.." && pwd)"
 SPEC="$(realpath "$1")"
+# shellcheck source=/dev/null
 source "${ROOT}/sites/load.sh" && rl_infra_load
 NAME="$(yq r "${SPEC}" name)"
 OUT="${SFT_OUT}/data"; mkdir -p "${OUT}" "${SFT_OUT}/logs"

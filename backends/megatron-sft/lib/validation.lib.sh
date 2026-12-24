@@ -1,26 +1,20 @@
 # shellcheck shell=bash
-# Sourced by sft-chonk.sh, sft-kda-9.3b.sh and sft-kda-1.5b-smoke.sh: validation settings (README.md, "Validation").
-[[ "${BASH_SOURCE[0]}" != "$0" ]] || { echo "ERROR: ${BASH_SOURCE[0]##*/} is sourced by the SFT launchers, not run" >&2; exit 1; }
-#
-# configure_validation   reads VALIDATION_MODE, VALID_PCT, VALID_DATA_PREFIXES, VALID_DATA_NAMES,
-#                        VALID_DATA_WEIGHTS, EVAL_ITERS and EVAL_INTERVAL. Sets VALIDATION_MODE,
-#                        VALID_PCT, EVAL_ITERS, EVAL_INTERVAL, SPLIT and the arrays VALID_PREFIXES,
-#                        VALID_NAMES and VALID_WEIGHTS.
-# build_data_args        sets DATA_ARGS from DATA_PATH_LIST and the settings above.
-# describe_validation    prints the settings for the launch summary and, in separate mode, the data
-#                        behind each reported loss.
+# Validation helpers sourced by backends/megatron-sft/job/train.sbatch.
+#   configure_validation  parses VALIDATION_MODE, VALID_PCT, VALID_DATA_PREFIXES/NAMES/WEIGHTS,
+#                         EVAL_ITERS and EVAL_INTERVAL into validated settings and SPLIT.
+#   build_data_args       populates DATA_ARGS from DATA_PATH_LIST and the validation settings.
+#   describe_validation   formats the validation summary and per-set loss mapping for logs.
+[[ "${BASH_SOURCE[0]}" != "$0" ]] || { echo "ERROR: ${BASH_SOURCE[0]##*/} is sourced by train.sbatch, not run" >&2; exit 1; }
 
-# $1 = 1 for a run that must not evaluate (kernel warm-up).
+# $1 = 1 disables validation regardless of env vars (e.g. kernel warm-up).
 configure_validation() {
     local never=${1:-0} name
     VALID_PREFIXES=() VALID_NAMES=() VALID_WEIGHTS=()
     VALID_PCT=${VALID_PCT:-0}
     [[ "$VALID_PCT" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: VALID_PCT must be a number (got '$VALID_PCT')"; exit 1; }
-    VALID_PCT=$(awk -v v="$VALID_PCT" 'BEGIN { printf "%g", v }')   # 0.0 and 00 mean 0
-    # Blank lines in the list are not prefixes.
+    VALID_PCT=$(awk -v v="$VALID_PCT" 'BEGIN { printf "%g", v }')
     mapfile -t VALID_PREFIXES < <(grep -v '^[[:space:]]*$' <<< "${VALID_DATA_PREFIXES:-}" || true)
 
-    # Separate full validation is the default wherever validation data exists.
     if [ "$never" = 1 ]; then
         VALIDATION_MODE=off
     elif (( ${#VALID_PREFIXES[@]} )) || [ "$VALID_PCT" != 0 ]; then
@@ -30,7 +24,6 @@ configure_validation() {
     fi
     case "$VALIDATION_MODE" in
         off)
-            # Ignore validation data and its options, so one exported recipe serves warm-ups too.
             VALID_PCT=0 VALID_PREFIXES=() ;;
         separate|pooled|sampled)
             (( ${#VALID_PREFIXES[@]} )) || [ "$VALID_PCT" != 0 ] \
@@ -43,8 +36,9 @@ configure_validation() {
     esac
 
     if (( ${#VALID_WEIGHTS[@]} )); then
-        [ "$VALIDATION_MODE" = sampled ] && (( ${#VALID_PREFIXES[@]} )) \
-            || { echo "ERROR: VALID_DATA_WEIGHTS needs VALIDATION_MODE=sampled and VALID_DATA_PREFIXES"; exit 1; }
+        if [ "$VALIDATION_MODE" != sampled ] || (( ! ${#VALID_PREFIXES[@]} )); then
+            echo "ERROR: VALID_DATA_WEIGHTS needs VALIDATION_MODE=sampled and VALID_DATA_PREFIXES"; exit 1
+        fi
         (( ${#VALID_WEIGHTS[@]} == ${#VALID_PREFIXES[@]} )) \
             || { echo "ERROR: VALID_DATA_WEIGHTS needs one weight per prefix (got ${#VALID_WEIGHTS[@]} for ${#VALID_PREFIXES[@]})"; exit 1; }
     fi
@@ -60,15 +54,15 @@ configure_validation() {
 
     if [ "$VALIDATION_MODE" = off ]; then
         EVAL_ITERS=0
-        EVAL_INTERVAL=${EVAL_INTERVAL:-100000}   # larger than any run: evaluation never fires, but it must be a number
+        EVAL_INTERVAL=${EVAL_INTERVAL:-100000}   # Megatron requires a number even when evaluation is disabled
     else
-        EVAL_ITERS=${EVAL_ITERS:-8}              # batches of GBS per sampled evaluation; full modes read whole sets
+        EVAL_ITERS=${EVAL_ITERS:-8}
         EVAL_INTERVAL=${EVAL_INTERVAL:-500}
     fi
     SPLIT=$(awk -v v="$VALID_PCT" 'BEGIN { printf "%g,%g,0", 100 - v, v }')
 }
 
-# Needs DATA_PATH_LIST. Above 256 training prefixes an argument file replaces the command line.
+# Above 256 training prefixes, pass paths via --data-args-path to avoid argv limits.
 build_data_args() {
     local i p set_count=0
     if (( ${#VALID_PREFIXES[@]} )); then

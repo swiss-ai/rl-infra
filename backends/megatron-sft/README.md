@@ -25,7 +25,7 @@ The folders by when they run, as in `backends/nemo-rl/`:
 | `launch.sh` | every launch, last | Maps recipe and task keys to the job's environment, freezes configs/manifests/validation sets, runs `setup.sh`, submits `job/train.sbatch` |
 | `env/` | read by every script | `stack.env` (pinned Megatron-LM-MoE `12e9a39d6` with per-SHA checkout path, `Apertus_2_instruct` `b801ff1`, PyTorch 25.12 EDF, FLA 0.5.2 + KDA gate kernel, `SFT_OUT`), `edf.toml` (`pytorch2512-uccl-fdfd78fc`) |
 | `setup/` | every launch, login node; `mix.sh` by hand | `setup.sh` (atomic blobless clones of trainer and tokenizer at pinned commits); `mix.sh` with `mix.py` (legacy local mix builder; for new mixes use `swiss-ai/sft-data-apertus2` `scripts/mix/` with configs and v0.4-mirrored templates in [`shared/sft/mixes/README.md`](../../shared/sft/mixes/README.md), `data.depth: 2`, and `data.manifest`) |
-| `lib/` | sourced / spawned by `train.sbatch` | `validation.lib.sh` (shared validation configuration and `DATA_ARGS` builder), `hang-catcher.sh` (opt-in UCCL/DeepEP hang sampler and backtrace collector) |
+| `lib/` | sourced / spawned by `train.sbatch` | `validation.lib.sh` (shared validation configuration and `DATA_ARGS` builder), `runtime.lib.sh` (libfabric `strtok` shim, node-local Triton/DeepGEMM cache seeding, run lineage, Slurm time parsing, unified run summary), `hang-catcher.sh` (opt-in UCCL/DeepEP hang sampler and backtrace collector) |
 | `config/` | by hand | `preflight.py` (iteration total of a data folder without a job, for `AUTO_REQUEUE=1 TOTAL_ITERS=<N>`) |
 | `job/` | inside the job | `train.sbatch` (layout/manifest/checkpoint checks, Megatron arguments, lineage, FLA + `strtok` shim, local JIT caches, hang catcher, resume, auto-requeue) |
 

@@ -1,24 +1,16 @@
 #!/bin/bash
-# Records where a UCCL-EP / DeepEP hang is stuck, before the job is killed (investigation of the CXI barrier hangs).
-#   bash hang-catcher.sh watch <job log> <out dir>        started in the background by sft-chonk.sh (HANG_CATCHER=1)
-#   bash hang-catcher.sh dump <out dir> <round> <ranks>    one task per node, launched by watch through srun --overlap
-# watch polls the job log for "wait_until_cmd_consumed" (UCCL prints it ~50 s into a stall) and "DeepEP timeout
-# check failed" (~100 s). Round 1 starts 20 s after the first such line, round 2 at the first DeepEP line after round 1
-# (else 180 s later). Each round samples every thread of the training processes on all nodes twice, 5 s apart
-# (state, CPU ticks used, last CPU, involuntary switches, wchan, syscall), and takes gdb backtraces and py-spy stacks
-# of the training processes on nodes hosting a rank named in those lines or MISSING from a stuck expert group (the
-# ranks of an EP group are CATCHER_EP_GROUP consecutive ranks; a member that never prints wait_until_cmd_consumed is
-# the one the others wait for). CATCHER_STALL_S > 0 adds a trigger for hangs without DeepEP lines: no new
-# "iteration" line for that many seconds after training started; that round takes py-spy stacks of every rank.
-# CATCHER_SLOW_S > 0 also takes py-spy stacks of every rank during a step slower than that (at most CATCHER_SLOW_MAX).
-# py-spy stacks need CATCHER_PYSPY (default: py-spy on PATH); without it only gdb runs. Never touches training;
-# every failure is ignored.
+# Non-intrusive hang diagnostics spawned by backends/megatron-sft/job/train.sbatch (HANG_CATCHER=1).
+#   watch <job log> <out dir>        polls the job log for UCCL/DeepEP timeout lines, stalls
+#                                    (CATCHER_STALL_S), or slow steps (CATCHER_SLOW_S).
+#   dump <out dir> <round> <ranks>   runs per node via srun --overlap, sampling thread stats
+#                                    and collecting py-spy / gdb backtraces for affected ranks.
+# Every failure is ignored so training is never disturbed.
 set -u
 PAT='wait_until_cmd_consumed|DeepEP timeout check failed'
 MATCH=${CATCHER_MATCH:-pretrain_gpt.py}
 GROUP=${CATCHER_EP_GROUP:-16}
 STALL_S=${CATCHER_STALL_S:-0}
-SLOW_S=${CATCHER_SLOW_S:-0}       # > 0: also dump py-spy stacks of every rank (and its dataloader workers) during a step slower than this
+SLOW_S=${CATCHER_SLOW_S:-0}
 SLOW_MAX=${CATCHER_SLOW_MAX:-3}
 PYSPY=${CATCHER_PYSPY:-$(command -v py-spy 2>/dev/null)}
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
@@ -125,8 +117,8 @@ training_pids() {   # main processes only (dataloader workers have a training pr
     done
 }
 
-dump() {   # $1 out, $2 round, $3 ranks
-    local out=$1 round=$2 want=" $3 " host pids p r rank tmp gdbit=0 spyit=0
+dump() {
+    local out=$1 round=$2 want=" $3 " host pids p rank tmp gdbit=0 spyit=0
     host=$(hostname -s); tmp=$(mktemp -d -p /tmp) || exit 0
     exec >"$out/round$round-$host.txt" 2>&1
     echo "# $(date '+%F %T.%N') $host round $round, ranks named: [${3}] | loadavg $(cat /proc/loadavg)"
@@ -148,8 +140,8 @@ dump() {   # $1 out, $2 round, $3 ranks
              print $1, x[2] "/" $2, ($3 - x[3]) + ($4 - x[4]), $5, $6 - x[6], $7, $8, $9 }' \
             "$tmp/a.$p" "$tmp/b.$p" | sort -k3,3nr
     done
-    # The training processes' Triton cache, seen through the first one's root (it may live in the container's /tmp).
-    p=$(printf '%s\n' $pids | head -1); tc=
+    # Inspect the container-side Triton cache via the first training process's /proc root.
+    p=$(printf '%s\n' "$pids" | head -1); tc=
     [ -n "$p" ] && tc=/proc/$p/root$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | sed -n 's/^TRITON_CACHE_DIR=//p')
     if [ -n "$p" ] && [ -f "$tc/.triton_warm_done" ]; then
         echo

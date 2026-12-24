@@ -1,15 +1,8 @@
 #!/bin/bash
-# Submit a Megatron SFT run: called by run.sh when the task's recipe says `backend: megatron-sft`.
-#   bash run.sh <task.yaml>              full run (W&B required)
-#   DEBUG=1 bash run.sh <task.yaml>      the site's debug partition (Clariden: at most 4 nodes, 22 minutes), 10 steps, no checkpoints
-#   DRY_RUN=1 bash run.sh <task.yaml>    prints the job settings and the Megatron arguments; no setup, no job
-# The task names the recipe (`recipe:`) and the data (`data.root`, a folder of rendered Apertus 2 conversations,
-# <glob>.bin/.idx as sft-data-apertus2 writes them, or a relative name: a mix built by mix.sh under ${SFT_OUT}/data;
-# `data.glob`, default tokens). The recipe holds the model (base
-# checkpoint and its architecture flags) and the training settings; a key in the task replaces the recipe's.
-# Every setting can be replaced for one launch by its variable in the environment (table at the end), e.g.
-# GBS=32 LR=3e-4 bash run.sh <task>. RUN names the run; the same RUN again resumes it from its checkpoint.
-# W&B: WANDB_PROJECT (launch environment, else the task's wandb_project, else site.env), WANDB_ENTITY.
+# Submit a Megatron SFT job; invoked by run.sh for recipes with `backend: megatron-sft`.
+# Merges task and recipe YAML keys with launch-time environment overrides, freezes
+# configs/manifests/validation sets under SFT_OUT/configs/<run>, runs setup/setup.sh,
+# and submits job/train.sbatch (supports DEBUG=1 and DRY_RUN=1).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
@@ -18,6 +11,7 @@ TASK="$(realpath "$1")"; shift
 LAUNCH_WANDB_PROJECT="${WANDB_PROJECT-}"
 LAUNCH_MEGATRON_SFT_COMMIT="${MEGATRON_SFT_COMMIT-}"
 BACKEND_DIR="${HERE}"
+# shellcheck source=/dev/null
 source "${ROOT}/sites/load.sh" && rl_infra_load
 
 RECIPE_FILE="${RECIPE:-$(yq r "${TASK}" recipe)}"
@@ -56,7 +50,7 @@ time_mins() {  # Slurm time (MM, MM:SS, HH:MM:SS, D-HH, D-HH:MM, D-HH:MM:SS) -> 
         || { echo "ERROR: invalid Slurm time '${1}'" >&2; return 1; }
     echo $(( 10#${d} * 1440 + 10#${h} * 60 + 10#${m} + 10#${s} / 60 ))
 }
-# variable <- key (the environment at launch wins, including explicit empty overrides)
+# Environment overrides win over task/recipe keys (including explicit empty values).
 while read -r var k; do
     [[ -n "${!var+x}" ]] || printf -v "${var}" '%s' "$(key "${k}")"
     export "${var?}"
@@ -100,7 +94,7 @@ VALID_PCT validation.pct
 HANG_CATCHER hang_catcher
 EOF
 [[ -n "${SFT_DATA_ROOT}" && "${SFT_DATA_ROOT}" != "???" ]] || { echo "ERROR: the task gives no data.root (a folder of <glob>.bin/.idx)" >&2; exit 1; }
-[[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"   # a relative data.root is a mix under SFT_OUT/data (setup/mix.sh)
+[[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"
 export SFT_DATA_ROOT
 SITE_WANDB_PROJECT="${WANDB_PROJECT-}"
 WANDB_PROJECT="${LAUNCH_WANDB_PROJECT:-$(key wandb_project)}"; WANDB_PROJECT="${WANDB_PROJECT:-${SITE_WANDB_PROJECT}}"
@@ -122,7 +116,6 @@ if [[ "${DEBUG}" == 1 ]]; then
     [[ "${RUN}" == *-DEBUG ]] || RUN="${RUN}-DEBUG"
     PARTITION="${DEBUG_PARTITION:-debug}"; JOB_TIME="${DEBUG_JOB_TIME:-00:22:00}"
     (( NODES <= ${DEBUG_MAX_NODES:-4} )) || NODES="${DEBUG_MAX_NODES:-4}"
-    # Stop training 7 minutes before the limit.
     if [[ -z "${EXIT_DURATION_MINS:-}" ]]; then
         job_mins="$(time_mins "${JOB_TIME}")"
         EXIT_DURATION_MINS=$(( job_mins - 7 ))
@@ -132,7 +125,6 @@ if [[ "${DEBUG}" == 1 ]]; then
 else
     [[ -n "${WANDB_PROJECT}" ]] || { echo "ERROR: a full run must log to W&B: set wandb_project in the task or WANDB_PROJECT (or DEBUG=1)" >&2; exit 1; }
     [[ -r "${WANDB_KEY_FILE}" ]] || { echo "ERROR: W&B key file ${WANDB_KEY_FILE} not readable (set WANDB_KEY_FILE)" >&2; exit 1; }
-    # Exit cleanly 15 minutes before the time limit.
     if [[ -z "${EXIT_DURATION_MINS:-}" ]]; then
         job_mins="$(time_mins "${JOB_TIME}")"
         EXIT_DURATION_MINS=$(( job_mins - 15 ))
@@ -141,10 +133,9 @@ else
     export EXIT_DURATION_MINS
 fi
 
-# Run layout: configs (frozen copies), logs, checkpoints and caches under SFT_OUT.
 export RUN EXP_NAME="sft/${RUN}" WORK_DIR="${SFT_OUT}" CACHE_DIR="${SFT_OUT}/cache"
 export CKPT_DIR="${CKPT_DIR:-${SFT_OUT}/ckpts/${RUN}}"
-# A recipe may pin its own trainer commit (megatron_commit), unless overridden at launch.
+# Allow a recipe to pin megatron_commit unless overridden at launch.
 RECIPE_MEGATRON_COMMIT="$(key megatron_commit || true)"
 if [[ -z "${LAUNCH_MEGATRON_SFT_COMMIT}" && -n "${RECIPE_MEGATRON_COMMIT}" && "${RECIPE_MEGATRON_COMMIT}" != "${MEGATRON_SFT_COMMIT}" ]]; then
     MEGATRON_SFT_COMMIT="${RECIPE_MEGATRON_COMMIT}"

@@ -1,10 +1,12 @@
 #!/bin/bash
-# Bring the Megatron SFT sources up to date: the trainer (Megatron-LM-MoE at MEGATRON_SFT_COMMIT) and the tokenizer
-# (apertus-omni-tokenizer at TOKENIZER_COMMIT), each a blobless clone at one commit. Run by launch.sh; safe to rerun.
+# Fetch pinned Megatron-LM-MoE (MEGATRON_SFT_COMMIT) and apertus-omni-tokenizer
+# (TOKENIZER_COMMIT) checkouts as atomic blobless clones. Invoked by launch.sh;
+# safe to rerun.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$(cd "${HERE}/.." && pwd)"
 ROOT="$(cd "${BACKEND_DIR}/../.." && pwd)"
+# shellcheck source=/dev/null
 source "${ROOT}/sites/load.sh" && rl_infra_load
 
 _CLONE_TMP=""
