@@ -20,8 +20,8 @@ i.e. vLLM DP4 per node through NVIDIA-NeMo/RL#2517) trained through
 | `run-agent-v.sh`, `run-agent-v.yaml`, `run-ov.yaml` | run OV: OpenCode in the pod on run V's verified tasks, SC + token capture, 24k on 20 nodes; `CTX=65536`: long context |
 | `run-pv.yaml` | run PV (`run-agent-v.sh AGENT=pi`): the pi coding agent instead of OpenCode; not run on the cluster yet |
 | `run-hv.yaml` | run HV (`run-agent-v.sh AGENT=hermes`): Hermes Agent instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox |
-| `run-ag.yaml` | run AG (`run-agent-v.sh AGENT=antigravity`): Google's Antigravity CLI instead of OpenCode, on Gym's Gemini API routes; not run on the cluster yet |
-| `run-cc.yaml` | run CC (`run-agent-v.sh AGENT=claude-code`, Gym 0072-0080): Claude Code instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox; trained at 64K and 128K, then with the binary uploaded (section Run CC) |
+| `run-ag.yaml` | run AG (`run-agent-v.sh AGENT=antigravity`): Google's Antigravity CLI instead of OpenCode, on Gym's Gemini API routes; a 64K smoke trained (job 1163503, section Run AG) |
+| `run-cc.yaml` | run CC (`run-agent-v.sh AGENT=claude-code`, Gym 0072-0080): Claude Code instead of OpenCode, the agent-image-volumes OCI image mounted into every sandbox; a 20-step A/B against OpenCode at 64K, smokes at 64K and 128K (section Run CC) |
 | `common.sh` | config composition, the long-context profile of runs V and OV, and the clone / Gym checks, shared by the scripts |
 
 Runs A and B: 3 steps, `async_rl` sampler `in_order` with lookahead 0 (synchronous), one chunk per
@@ -351,101 +351,61 @@ the assistant echoes no `reasoning` after the model server, and that the GET pro
 
 ## Run AG: the Antigravity CLI on the verified tasks (`run-agent-v.sh AGENT=antigravity`)
 
-Run OV with Google's [Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy` 1.5.30, the binary
-`https://antigravity.google/cli/install.sh` installs; **proprietary**, the Google Antigravity Additional Terms of
-Service) instead of OpenCode: same tasks, layout, tunnel, token capture and long-context profile; config
-`../harbor-capture-sc/antigravity-sc.yaml` and `run-ag.yaml`. Without a Google sign-in the CLI talks to a model only
-through the Gemini API (`modelProvider: "gemini"`, `GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL`), so Gym patch 0070 gives
-every model server `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent`, mapped onto its own
-`responses()` (token capture unchanged; the capture middleware observes them as the `gemini` dialect), and Gym patch
-0071 adds `AntigravityNemoGym` (Harbor's `AntigravityCli`) and the failure classes from the CLI's stream-json events
-(`agent/antigravity.txt`). The agent-image-volumes OCI image (rl-registry `rl-tools/antigravity`, the release's static
-`linux-x64-musl` build; `images/agent-bin/build.sh antigravity` on the agent-image-volumes branch) is mounted into
-every sandbox at `/opt/rl-tools/antigravity/<version>/agy`; nothing is uploaded. Until that image is pushed,
-`ANTIGRAVITY_INSTALL=upload` makes `run-agent-v.sh` fetch the pinned release archive into `ANTIGRAVITY_DIR`
-(`$SCRATCH/antigravity`, `fetch-antigravity.sh`) and the adapter upload it into every sandbox (~113 MB per
-sandbox, extracted to `/installed-agent/antigravity/agy`, ~310 MB of the pod's memory; the image needs tar and gzip).
-
-The CLI runs a custom agent with only the local tools (read/write/edit file, run_command, manage_task: no
-subagents, swarm, web search, schedules or questions to the user), auto-compaction at 100% of its model's window,
-no self-update, `--print-timeout 24h` (print mode stops after 5 minutes otherwise), its home at
-`/installed-agent/antigravity-home`. Two model-server switches in `antigravity-sc.yaml` are required: the CLI
-discards a `MAX_TOKENS` reply and samples it again (4 times) and answers a reply with neither text nor a tool call
-with a "try again" turn without bound, so `gemini_end_turn_on_cut_or_empty` ends the episode on either, and
-`propagate_context_overflow_errors` turns a prompt over the limit into an HTTP 400 the CLI exits on (status 3). The
-CLI is ended at `ANTIGRAVITY_TIMEOUT_SEC` (1740 s; at long context `AGENT_CAP - 60`). **Untested on the cluster**:
-tested offline with the real CLI (arm64 build of the same release) against Gym's ingress through the rollout
-prefix, every follow-up request resolving to the call that served it; a smoke run first, after the image is pushed.
+Run OV with Google's [Antigravity CLI](https://antigravity.google/docs/cli/reference) (`agy` 1.5.30, **proprietary**,
+the Google Antigravity Additional Terms of Service) instead of OpenCode: same tasks, layout, tunnel, token capture and
+long-context profile; config `../harbor-capture-sc/antigravity-sc.yaml` and `run-ag.yaml`. Without a Google sign-in
+the CLI reaches a model only through the Gemini API, so Gym patch 0070 gives every model server `generateContent` /
+`streamGenerateContent`, mapped onto its own `responses()` (token capture unchanged). Gym patch 0071 adds
+`AntigravityNemoGym` (Harbor's `AntigravityCli`): local tools only (no subagents, web search or questions),
+auto-compaction only at 100% of the window, no self-update, failure classes from `agent/antigravity.txt`. The
+agent-image-volumes OCI image (rl-registry `rl-tools/antigravity`, the release's static musl build) is mounted into
+every sandbox at `/opt/rl-tools/antigravity/<version>/agy`; `ANTIGRAVITY_INSTALL=upload` uploads the pinned release
+archive instead (`fetch-antigravity.sh`, ~113 MB per sandbox). The CLI samples a reply cut at `MAX_TOKENS` again
+and answers an empty one with "try again" without bound. Two switches in `antigravity-sc.yaml` are therefore
+required: `gemini_end_turn_on_cut_or_empty` ends the episode on either reply, and with
+`propagate_context_overflow_errors` a prompt over the limit gets an HTTP 400 on which the CLI exits. The CLI is ended
+at `ANTIGRAVITY_TIMEOUT_SEC` (1740 s; at long context `AGENT_CAP - 60`). A 64K smoke with the mounted image trained
+(job 1163503, 1 step 4 x 8): 25 of 32 rollouts valid, none masked by capture, grad norm 0.095.
 
 ```bash
-bash backends/nemo-rl/apertus2/setup-gym.sh          # Gym patches 0070/0071
 CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=antigravity DRY_RUN=1 bash experiments/chonk-sc/run-agent-v.sh
 SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh      # 1 step, 4 x 8
-# before the image is pushed: upload the release archive instead (the same for check.sh)
-ANTIGRAVITY_INSTALL=upload CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
-ANTIGRAVITY_INSTALL=upload SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh
 ```
 
-What to look at in the smoke: `agent/setup/` ("using the mounted antigravity at ... --version: 1.5.30", or with
-upload "installed the uploaded Antigravity CLI 1.5.30 at /installed-agent/antigravity/agy"; a missing image lists
-`/opt/rl-tools`), `agent/command-0/` (return code: 0, 3 after a model-server error, 124 at the timeout),
-`agent/antigravity.txt` (stream-json events; the last `result`), `agent/antigravity-stderr.txt` (the `AGY_ERROR`
-line of a failed run), `agent/antigravity/` (the CLI's log and transcripts), the capture's rejected rows, and in
-`model-calls/` that every call is `/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent` with the five
-tools, and that no call follows a cut or empty reply.
+What to look at in the smoke: `agent/setup/` ("using the mounted antigravity at ... --version: 1.5.30"),
+`agent/command-0/` (return code: 3 after a model-server error, 124 at the timeout), `agent/antigravity.txt`
+(stream-json events; the last `result`), `agent/antigravity-stderr.txt` (the `AGY_ERROR` line of a failed run), the
+capture's rejected rows, and in `model-calls/` that every call is `:streamGenerateContent` with the five tools and
+that no call follows a cut or empty reply.
 
 ## Run CC: Claude Code on the verified tasks (`run-agent-v.sh AGENT=claude-code`)
 
 Run OV with Claude Code 2.1.326 instead of OpenCode: same tasks, layout, tunnel, token capture and long-context
-profile, with `../harbor-capture-sc/claude-code-sc.yaml` and `run-cc.yaml` in place of `opencode-sc.yaml` and
-`run-ov.yaml`. Claude Code speaks Anthropic Messages to the Gym model server's `/v1/messages`. The agent-image-volumes OCI
-image (rl-registry `rl-tools/claude-code`, the native linux-x64 release binary; `images/agent-bin/build.sh claude-code`
-on the agent-image-volumes branch) is mounted into every sandbox at `/opt/rl-tools/claude-code/<version>/claude`;
-nothing is uploaded. The runs in the table below predate the mount: each sandbox got an uploaded copy of the gzipped
-binary (about 170 MB). `CC_TIMEOUT_SEC` (1740 s; `AGENT_CAP - 60` at long context) ends it before
-Harbor's agent cap; `CC_PROFILE=bare` uses `--bare`'s minimal system prompt. Claude Code is closed source, so its
-settings were checked by their effect with `../claude-code-probe/` (details in its README).
+profile; config `../harbor-capture-sc/claude-code-sc.yaml` and `run-cc.yaml`. Claude Code speaks Anthropic Messages
+to the Gym model server's `/v1/messages`. The agent-image-volumes OCI image (rl-registry `rl-tools/claude-code`, the
+native linux-x64 release binary) is mounted into every sandbox at `/opt/rl-tools/claude-code/<version>/claude`;
+nothing is uploaded. Gym patch 0072 (`ClaudeCodeNemoGym`): no compaction, retries, sub-agents, web tools or MCP,
+`--max-turns`, failure classes from `agent/claude-code.txt`. 0073 and 0075-0079 keep its rollouts under capture:
+tool calls are compared against the request's schemas and echoed as sent, a dropped and re-sent `max_tokens` reply
+is handled, whole-number floats match, and a context overflow is answered with a 400 "prompt is too long". 0074
+sends its late environment system message to Apertus 2 as a user message. 0080 caps its Bun/JSC heap and CPUs under
+gVisor, as 0065 does for OpenCode (each listed in `PORTING.md`). Claude Code is ended at `CC_TIMEOUT_SEC` (1740 s;
+at long context `AGENT_CAP - 60`); `CC_PROFILE=bare` uses `--bare`'s minimal system prompt. It is closed source,
+so its settings were checked by their effect with `../claude-code-probe/`.
 
-Gym patches it needs:
-- 0072: the adapter (`ClaudeCodeNemoGym`): the mounted binary, capture-safe settings (no compaction, retries,
-  sub-agents, web tools, MCP or task-repository settings), `--max-turns`, failure classes from `agent/claude-code.txt`.
-- 0073: tool calls compared against the request's tool schemas, unparseable tool arguments served, and the
-  context-overflow placeholder answered with a 400 "prompt is too long", which ends the episode.
-- 0074: Claude Code's environment section, a system message after the first user message, reaches Apertus 2 as a
-  user message (`late_system_messages_as_user`); Apertus 2 takes system messages only first.
-- 0075: Claude Code echoes tool calls as the model sent them (`CLAUDE_CODE_HUMBLE_HAMMOCK=1`). By default it rewrites
-  some, e.g. drops a leading `cd /workspace && `, and the rollout is masked.
-- 0076-0078: a reply that Claude Code drops and re-sends (an empty or reasoning-only `max_tokens` reply) keeps the
-  rollout's lineage and is not taken as its last call.
-- 0079: a whole-number float in a tool call (`"limit": 4.0`) matches Claude Code's echo of it (`4`).
-- 0080: Claude Code's native build is a Bun executable: under gVisor it gets OpenCode's Bun/JSC heap and thread-pool
-  caps and the CPU affinity of 0065 (`claude_env` overrides each). The runs below predate it.
-
-| Run | Jobs | Result |
-|---|---|---|
-| One node: Qwen3-4B, micro tasks, 2x2x1 and 8x4x3 | 1060870, 1061238 | Trains; 5 of 96 rollouts masked by echo rewrites (fixed by 0075) |
-| Smokes at 16K (v0.1), 32K (v0.2, CP 4), 64K (CP 8, KCP) | 1061266, 1061268, 1061276 | No non-zero gradient: the blocking limit (below) ended 8 of 16 trials at 16K and 28 of 32 at 32K; echo rewrites masked 19 of 32 at 64K |
-| 64K smoke with 0075 | 1061395 | Grad norm 0.114, 21 of 32 valid; 2 masked after a dropped reasoning-only reply (fixed by 0076) |
-| 64K smoke with 0076 | 1061605 | 19 of 32 valid; 3 `ambiguous_terminal` (fixed by 0077); 3 uploads hit the 300 s write timeout |
-| 64K smoke with 0077 | 1064831 | 24 of 32 valid, mean reward 0.25; only FACET timeouts masked |
-| 10 steps, 64K, 8x8 | 1064832 | All steps trained (2h52m); 491 of 640 rollouts ok; 3 `ambiguous_terminal` (fixed by 0078), 2 `unresolved_parent` not yet explained |
-| 20-step A/B against OpenCode, 64K, 8x8 | 5476097, 5476106 | Reward 0.172 vs 0.168; valid 48.9 vs 56.0 of 64; context overflows 158 vs 23; capture failures 1 vs 38 |
-| SFT v0.3, 64K, 8x8, 10 steps | 1154428 | 3h53m; 10.7 of 64 valid per step; 393 of 640 rollouts overflowed; step 9 trained nothing (51 sandbox setup timeouts) |
-| SFT v0.3, 128K (32 nodes), 8x8, 10 steps | 1154429 | 7h57m; 22.2 of 64 valid per step; 259 of 640 overflowed; step 5 trained nothing (all 64 infra); 1 `unresolved_parent` (fixed by 0079) |
+Results: a 20-step A/B against OpenCode at 64K on SFT v0.2 (jobs 5476097, 5476106, the binary still uploaded) gave
+reward 0.172 vs 0.168, 48.9 vs 56.0 of 64 rollouts valid per step, 158 vs 23 context overflows and 1 vs 38 capture
+failures. The smokes on this branch (mounted binary, 0080) trained with nothing masked by capture: 64K (job
+1163501) 26 of 32 valid, grad norm 0.100; 128K on SFT v0.3 with 32 nodes (job 1163502) 19 of 32 valid, grad norm
+0.107.
 
 Known limits:
 - Claude Code sends no prompt of context - max output - 3000 tokens or more (`terminal_reason: blocking_limit`,
   counted as a context overflow; `CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE` moves the limit). Its first prompt is 4678
   Apertus 2 tokens, so below 64K most episodes end there; `run-agent-v.sh` warns below `CTX=65536`.
-- About 3% of calls at 64K end as `length` with neither text nor a usable tool call (NeMo-RL's Apertus 2 output
-  parser). Claude Code drops such a reply and re-sends the request with "Output token limit hit. Resume directly
-  ..." appended; 0076-0078 keep these rollouts.
-- SFT v0.3 writes about 3x more output tokens per call than v0.2 and seldom ends an episode on its own: 61% of its
-  rollouts overflow at 64K (v0.2: 12%) and 40% at 128K.
-- The v0.1 model often writes Claude Code's tool names in lowercase (`bash`, `write`), which Claude Code rejects;
-  v0.2 does not.
-- FACET (`timeout_sec = 120` in its `task.toml`) times out in every trial.
+- SFT v0.3 seldom ends an episode on its own: over 10 steps 61% of its rollouts overflow at 64K (v0.2: 12%) and
+  40% at 128K (jobs 1154428, 1154429).
 
 ```bash
 CTX=65536 RUNS=cc bash experiments/chonk-sc/check.sh
@@ -453,11 +413,11 @@ SMOKE=1 CTX=65536 AGENT=claude-code DRY_RUN=1 bash experiments/chonk-sc/run-agen
 SMOKE=1 CTX=65536 AGENT=claude-code bash experiments/chonk-sc/run-agent-v.sh      # 1 step, 4 x 8
 ```
 
-What to look at in the smoke: `agent/setup/` ("using the mounted claude-code at /opt/rl-tools/claude-code/2.1.326/claude, --version: 2.1.326";
-a missing image lists `/opt/rl-tools`), `agent/command-0/` (return
-code; 1 after an API error), `agent/claude-code.txt` (the `result` event's `terminal_reason`), the capture's
-rejected rows (each extra or rewritten call masks the rollout; roots 1, chains 1 per rollout), and in
-`model-calls/` that every request is `POST /v1/messages` with one system prompt per rollout.
+What to look at in the smoke: `agent/setup/` ("using the mounted claude-code at
+/opt/rl-tools/claude-code/2.1.326/claude, --version: 2.1.326"; a missing image lists `/opt/rl-tools`),
+`agent/command-0/` (return code; 1 after an API error), `agent/claude-code.txt` (the `result` event's
+`terminal_reason`), the capture's rejected rows (each extra or rewritten call masks the rollout; roots 1, chains 1
+per rollout), and in `model-calls/` that every request is `POST /v1/messages` with one system prompt per rollout.
 
 ## Long context: runs V and OV at 64K (`CTX=65536`)
 

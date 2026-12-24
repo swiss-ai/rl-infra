@@ -96,7 +96,7 @@ SMOKE=1 CTX=65536 AGENT=pi bash experiments/chonk-sc/run-agent-v.sh
 CTX=65536 RUNS=hv bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=hermes bash experiments/chonk-sc/run-agent-v.sh
 
-# run AG (the Antigravity CLI on Gym's Gemini API routes; not run on the cluster yet, README.md "Run AG")
+# run AG (the Antigravity CLI on Gym's Gemini API routes; a 64K smoke trained, job 1163503, README.md "Run AG")
 CTX=65536 RUNS=ag bash experiments/chonk-sc/check.sh
 SMOKE=1 CTX=65536 AGENT=antigravity bash experiments/chonk-sc/run-agent-v.sh
 # (before the image is pushed: ANTIGRAVITY_INSTALL=upload on both lines; the release archive is uploaded into each pod)
