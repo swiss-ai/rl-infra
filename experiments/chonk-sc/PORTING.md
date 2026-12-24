@@ -6,9 +6,9 @@ pieces of this branch you need and which settings are specific to Apertus 2 Chon
 only the combination in `TESTING.md`; everything else here is untested.
 
 The Gym side of in-sandbox agents (adapter options, the per-sandbox model tunnel, token capture) is documented in
-Gym's `harbor_agent` README, sections "Agents inside the sandbox (OpenCode, pi, Hermes, mini-swe-agent)" and "Failure
-classes". After `setup-gym.sh` it is at `$NEMO_RL_DIR/3rdparty/Gym-workspace/Gym/responses_api_agents/harbor_agent/README.md`;
-it comes from Gym patches 0039, 0043-0045, 0048, 0049, 0051-0054.
+Gym's `harbor_agent` README, sections "Agents inside the sandbox (OpenCode, pi, Hermes, Antigravity CLI, Claude Code,
+mini-swe-agent)" and "Failure classes". After `setup-gym.sh` it is at `$NEMO_RL_DIR/3rdparty/Gym-workspace/Gym/responses_api_agents/harbor_agent/README.md`;
+it comes from Gym patches 0039, 0043-0045, 0048, 0049, 0051-0054, 0071, 0072, 0075.
 
 ## The stack
 
@@ -40,16 +40,31 @@ Without our launchers, the Gym tree is: `git checkout <GYM_COMMIT>`, then `git a
 | Hermes adapter (the agent-image-volumes mount at `/opt/rl-tools/hermes/<version>/`, capture-safe config, failure classes from `agent/hermes/agent.log`) | 0053 | `harbor_agent_kwargs.hermes_*` |
 | Model server drops a client's own `reasoning` / `reasoning_content` when reasoning is not interleaved (Hermes echoes them) | 0054 | `vllm_model.uses_interleaved_reasoning: false` |
 | Binaries the sandbox platform mounts (chisel, OpenCode, pi; nothing uploaded, `--version` logged) | 0049, 0052 | `model_tunnel.pod_install` / `pod_binary`, `opencode_install: mounted` / `opencode_bin`, `pi_install: mounted` / `pi_bin` |
+| Gemini API on every model server (`generateContent` / `streamGenerateContent` mapped onto `responses()`, observed by capture as `gemini`; a cut or empty reply can end a client's turn) | 0070 | `vllm_model.gemini_end_turn_on_cut_or_empty` |
+| Antigravity CLI adapter (Harbor's `AntigravityCli` on the Gemini routes, the agent-image-volumes mount at `/opt/rl-tools/antigravity/<version>/agy`, local tools only, failure classes from `agent/antigravity.txt`) | 0071 | `harbor_agent_kwargs.antigravity_*` |
+| Claude Code adapter (the agent-image-volumes mount at `/opt/rl-tools/claude-code/<version>/claude`, capture-safe settings, failure classes from `agent/claude-code.txt`) | 0072 | `harbor_agent_kwargs.claude_*` |
+| Anthropic Messages under capture: tool calls compared against the request's tool schemas, unparseable tool arguments served, context overflow answered with a 400 | 0073 | |
+| Late system messages sent as user messages, for chat formats that take instructions only first (Apertus 2) | 0074 | `vllm_model.late_system_messages_as_user` |
+| Claude Code echoes tool calls as the model sent them (`CLAUDE_CODE_HUMBLE_HAMMOCK=1`, undocumented) | 0075 | `claude_env` to override |
+| A reply of reasoning alone hashes the empty-turn marker, so a harness that drops it and re-sends the request keeps one parent | 0076 | |
+| An empty reply (no visible text, no tool call) is not a terminal call; terminal selection prefers the non-empty continuation | 0077 | `CallRecord.empty_reply` |
+| Consecutive empty replies: when every terminal candidate is empty, pick the latest instead of masking the rollout | 0078 | |
+| A whole-number float in a tool call (`4.0`) compares equal to the integer a JavaScript harness echoes (`4`) | 0079 | |
+| Claude Code's Bun/JSC heap and runtime thread pools capped under gVisor (`--smol`, JSC heap 128/256 MiB, libuv and Rayon 2, CPU affinity 0-1), as OpenCode's in 0065 | 0080 | `claude_env` to override |
 
 Several are open PRs against swiss-ai/nemo-gym; rl-infra drops a patch once its PR is merged.
 
 ### NeMo-RL patches
 
 Most of `patches/nemo-rl/` is Apertus 2 and Chonk support (output format, tool calls, thinking budget, Megatron
-and vLLM fixes, memory and NCCL knobs, debugging dumps). Two matter for agent RL with any model:
+and vLLM fixes, memory and NCCL knobs, debugging dumps). Three matter for agent RL with any model:
 
 - **0057**: masked rows stay out of the GRPO group baseline (Gym entrypoint, sync and async). The Single Controller
   path already leaves them out.
+- **0058**: a training chunk with zero valid rows (every rollout masked or rejected) is skipped instead of crashing
+  the logprob pass (the fla CP-8 KCP conv shape error, phase `lp_prep_exit`).
+- **0059**: the level-2 filter that drops degenerate `no_records` rows pads the count back up to a DP-shard multiple
+  with masked dummy rows, so the DP sharding keeps the shard sizes equal.
 - `env.should_mask_flagged_samples: true` (a config key, not a patch): NeMo-RL drops the rows Gym flags with
   `mask_sample` only with it. Without it, masked rollouts train as reward 0.
 
@@ -89,9 +104,9 @@ Chonk, to change for another model:
 |---|---|---|
 | `policy.generation.output_format: apertus2`, `stop_token_ids: [12]`, `system_prompt_file` | `envs/harbor-verified-sft.yaml` | Apertus 2 chat format and stop token |
 | `uses_interleaved_reasoning: false` | `run-agent-v.yaml` | workaround: Apertus 2's encoder refuses OpenCode's echoed thinking |
-| `THINKING` (high/medium), `SFT_CKPT` (v0.1/v0.2) | `common.sh long_ctx_defaults` | Apertus 2 system prompts and Chonk checkpoints |
-| `CP`, `KCP`, `CAP`, `NCCL_MIN` | `common.sh long_ctx_defaults` | Chonk's memory at 64K; `KCP` is needed for CP above 4 (Chonk's KDA layers) |
-| Megatron conversion at CP 4 | `README.md` "Long context" | Chonk-specific failure at CP 8 |
+| `THINKING` (high/medium), `SFT_CKPT` (v0.1/v0.2/v0.3) | `common.sh long_ctx_defaults` | Apertus 2 system prompts and Chonk checkpoints |
+| `CP`, `KCP`, `CAP`, `NCCL_MIN` | `common.sh long_ctx_defaults` | Chonk's memory at 64K and 128K; `KCP` is needed for CP above 4 (Chonk's KDA layers) |
+| Megatron conversion at CP 4 | `README.md` "Long context" | Chonk-specific failure at CP 8 and above (128K runs CP 16) |
 
 What follows the recipe on its own: `model_info.max_input_tokens` / `max_output_tokens` come from
 `policy.max_total_sequence_length` and `policy.generation.max_new_tokens`, and so do the context-limit failure
@@ -129,7 +144,7 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
 - **Network:** Breithorn's pods cannot connect to Daint's nodes, hence the tunnel. Where sandboxes can reach the
   model server directly, leave out `tunnel-sc.yaml` and set `harbor_model_base_url` to the address the sandbox
   can reach (untested).
-- **Binaries:** on Breithorn the sandbox platform mounts chisel, OpenCode, pi, hermes, copilot, codex and openhands
+- **Binaries:** on Breithorn the sandbox platform mounts chisel, OpenCode, pi, hermes, copilot, codex, openhands and antigravity
   read-only into every sandbox (image volumes built from `images/agent-bin/` on branch `agent-image-volumes`, at
   `/opt/rl-tools/<name>/<version>/`); `tunnel-sc.yaml` and the agent overlays use them (Gym 0049, `pod_install` /
   `opencode_install`: `mounted`), nothing is uploaded. The chisel client runs on the training node, so `CHISEL_DIR`
@@ -148,6 +163,13 @@ are not supported. Our tasks also set `[verifier] environment_mode = "separate"`
    0053/0054, `hermes-sc.yaml`, `run-hv.yaml`) adds an agent from the mounted image volume
    (`hermes_install: mounted`, `hermes_bin` at the mount path); for a new agent,
   check its source for every model call besides the main loop (titles, summaries, retries) and every rewrite of
-  earlier messages, since each one masks the rollout under capture.
+  earlier messages, since each one masks the rollout under capture. `AGENT=antigravity` (run AG, Gym 0070/0071)
+  adds an agent that speaks neither OpenAI dialect: the model server's Gemini routes; a closed-source agent's extra
+  calls and retries can be found by pointing it at a logging fake of its API (how the switches of
+  `antigravity-sc.yaml` were found). `AGENT=claude-code` (run CC, Gym 0072-0079) was checked with
+  `../claude-code-probe/`, which runs the adapter's command against a stub of the model server and resolves every
+  request with Gym's own lineage functions. It found what reading would have missed: tool calls echoed as the agent
+  parsed them, and a resume loop after an empty reply; check B on the recorded request then found a system message
+  Apertus 2 cannot encode.
 - **In the Harbor process** (like Terminus-2): the adapter returns token IDs and logprobs itself (Harbor's
   `rollout_details`), no tunnel or capture needed, and the Gym entrypoint works (run V).

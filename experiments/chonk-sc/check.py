@@ -297,9 +297,9 @@ def expect(name, got, want):
 
 
 print("  --- plan")
-# runs OV / PV / HV / CV / CX (run-agent-v.sh): the expected values are the launcher's knobs, which check.sh exports
-# (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
-AV = EXPECT in ("ov", "pv", "hv", "cv", "cx", "oh")
+# runs OV / PV / HV / CV / CX / OH / AG / CC (run-agent-v.sh): the expected values are the launcher's knobs, which
+# check.sh exports (common.sh agent_v_defaults) and passes as the same overrides (agent_v_args)
+AV = EXPECT in ("ov", "pv", "hv", "cv", "cx", "oh", "ag", "cc")
 ENV = os.environ
 if AV:
     av_ctx, av_steps, av_prompts = int(ENV["CTX"]), int(ENV["STEPS"]), int(ENV["PROMPTS"])
@@ -313,8 +313,11 @@ if AV:
     av_cp, av_kcp = knob("CP", 1), knob("KCP", 0)
     av_max_new, av_turns = knob("MAX_NEW", 6144), knob("MAX_TURNS", 30)
     av_cap, av_ttl = knob("AGENT_CAP", 1800), knob("TTL", 3600)
-expect("cluster.num_nodes", cl["num_nodes"], (20 if av_ctx > 16384 else 12) if AV else 12)
-expect("vLLM nodes", gen_nodes, 4)
+# 128K (CTX=131072) runs the 32-node recipe (16 trainer + 16 vLLM) of
+# recipes/apertus2-chonk-sft17903-alps-vllm-adamw-tools-32n.yaml; 64K/24K keep 20/12 nodes and 4 vLLM nodes.
+av_nodes = (32 if av_ctx > 65536 else 20 if av_ctx > 16384 else 12) if AV else 12
+expect("cluster.num_nodes", cl["num_nodes"], av_nodes)
+expect("vLLM nodes", gen_nodes, 16 if AV and av_ctx > 65536 else 4)
 expect("vLLM TP/EP", (vl["tensor_parallel_size"], vl["expert_parallel_size"]), (1, 4))
 expect("vllm_cfg.async_engine", vl["async_engine"], True)
 expect("grpo.max_num_steps", g.max_num_steps, av_steps if AV else 3)
@@ -505,6 +508,47 @@ else:
                 f"OpenHands timeout {kw.get('openhands_timeout_sec')} < agent cap {av_cap}")
             expect("no OpenCode / pi / hermes / copilot / codex kwargs",
                    sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_", "copilot_", "codex_"))), [])
+        if EXPECT == "ag":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "AntigravityNemoGym")
+            expect("Antigravity CLI version (Gym 0071: flags and requests checked against 1.5.30)", kw.get("version"), "1.5.30")
+            if ENV.get("ANTIGRAVITY_INSTALL", "mounted") == "upload":
+                # until the image is mounted: the release archive fetch-antigravity.sh stages, uploaded into each pod
+                expect("Antigravity CLI install / archive dir (Gym 0071: upload, fetch-antigravity.sh)",
+                       (kw.get("antigravity_install"), kw.get("antigravity_archive_dir")),
+                       ("upload", ENV.get("ANTIGRAVITY_DIR") or f"{ENV.get('SCRATCH')}/antigravity"))
+            else:
+                expect("Antigravity CLI install / binary (Gym 0071: the agent-image-volumes mount)",
+                       (kw.get("antigravity_install"), kw.get("antigravity_bin")),
+                       ("mounted", "/opt/rl-tools/antigravity/1.5.30/agy"))
+            expect("antigravity_workdir unset (the task's WORKDIR, run-ag.yaml)", kw.get("antigravity_workdir"), None)
+            expect("Antigravity CLI timeout (ANTIGRAVITY_TIMEOUT_SEC, default agent cap - 60)", kw.get("antigravity_timeout_sec"),
+                   int(ENV.get("ANTIGRAVITY_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("antigravity_timeout_sec") < av_cap else fail)(
+                f"Antigravity CLI timeout {kw.get('antigravity_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi / hermes / copilot / codex / openhands kwargs",
+                   sorted(k for k in kw if k.startswith(("opencode_", "pi_", "hermes_", "copilot_", "codex_", "openhands_"))), [])
+            # Gym 0070: the CLI re-samples a MAX_TOKENS reply and answers an empty one with "try again" without bound;
+            # a context-length 400 makes it exit instead of the empty placeholder
+            expect("vllm_model gemini_end_turn_on_cut_or_empty (Gym 0070, a cut or empty reply ends the episode)",
+                   vm.get("gemini_end_turn_on_cut_or_empty"), True)
+            expect("vllm_model propagate_context_overflow_errors (a context-length 400 ends the CLI's run)",
+                   vm.get("propagate_context_overflow_errors"), True)
+        if EXPECT == "cc":
+            expect("agent", hcfg.get("harbor_agent_import_path", "").rsplit(":", 1)[-1], "ClaudeCodeNemoGym")
+            expect("Claude Code version (Gym 0072: probed against 2.1.326)", kw.get("version"), "2.1.326")
+            expect("Claude Code binary (Gym 0072: the agent-image-volumes mount)", kw.get("claude_bin"),
+                   "/opt/rl-tools/claude-code/2.1.326/claude")
+            expect("Claude Code profile (CC_PROFILE)", kw.get("claude_profile"), ENV.get("CC_PROFILE") or "default")
+            expect("claude_workdir unset (the task's WORKDIR, run-cc.yaml)", kw.get("claude_workdir"), None)
+            expect("Claude Code timeout (CC_TIMEOUT_SEC, default agent cap - 60)", kw.get("claude_timeout_sec"),
+                   int(ENV.get("CC_TIMEOUT_SEC") or av_cap - 60))
+            (ok if kw.get("claude_timeout_sec") < av_cap else fail)(
+                f"Claude Code timeout {kw.get('claude_timeout_sec')} < agent cap {av_cap}")
+            expect("no OpenCode / pi / hermes / copilot / codex / openhands / antigravity kwargs",
+                   sorted(k for k in kw if k.startswith(
+                       ("opencode_", "pi_", "hermes_", "copilot_", "codex_", "openhands_", "antigravity_"))), [])
+            expect("late_system_messages_as_user (Gym 0074, Apertus 2 takes system messages only first)",
+                   vm.get("late_system_messages_as_user"), True)
         expect("sampling_overrides = train profile",
                dict(vm.get("sampling_overrides") or {}),
                {"temperature": gen["temperature"], "top_p": gen["top_p"], "max_tokens": gen["max_new_tokens"]})
