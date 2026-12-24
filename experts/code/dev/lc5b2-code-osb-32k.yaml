@@ -1,0 +1,33 @@
+# Goal 2 Competitive Coding RL climb on KDA 5B LC (lc5b2-i / lc5b2-b EMA checkpoints), 32K context, 1 trainer + 2 vLLM nodes.
+# Uses CSCS Breithorn OpenSandbox Kubernetes cluster service (https://opensandbox-gvisor.breithorn.svc.cscs.ch) — no extra sandbox node.
+# Saves full per-step rollouts + advantages (env.train_dump_text_only: false) for D_on.
+defaults: minichonk-code-traces.yaml
+size: "1+2"
+context: 32768
+job_time: "10:00:00"
+
+grpo:
+  max_num_steps: 80
+  val_period: 20
+
+checkpointing:
+  save_period: 20
+
+policy:
+  generation:
+    max_new_tokens: 32768
+
+env:
+  nemo_gym:
+    place_on_generation_node: true
+    code_gen:
+      resources_servers:
+        code_gen:
+          num_processes: 128
+          sandbox_endpoint_file: null
+          opensandbox:
+            domain: https://opensandbox-gvisor.breithorn.svc.cscs.ch
+            api_key_file: /users/dmelikidze/.opensandbox_token
+            harness_dir: ${oc.env:SCRATCH}/code-sandbox/env/harness
+            num_pods: 64
+          reward_mode: all_tests
