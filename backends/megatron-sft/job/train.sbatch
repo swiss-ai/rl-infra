@@ -6,12 +6,12 @@
 #SBATCH --dependency=singleton   # serialize jobs with this name
 #SBATCH --no-requeue             # successors are separate jobs
 
-# The SFT job of the megatron-sft backend, submitted by launch.sh (nodes, time, account, partition, name and logs come
-# from there, every setting below from its environment). It is Raphael Kreft's Apertus 2 SFT launcher
-# (swiss-ai/pretrain, apertus-2/sft/sft-kda-*.sh on branch ap2-sft, 042eb97) with the model taken out: the
-# architecture flags come from the recipe (MODEL_ARGS_FILE, one flag and its value per line), the training,
-# optimizer, learning-rate schedule and SFT arguments are his. First launch starts from the base checkpoint;
-# the same run name again resumes its SFT checkpoint. AUTO_REQUEUE=1 with TOTAL_ITERS chains successor jobs.
+# Slurm training job for the megatron-sft backend, submitted by launch.sh.
+# Assembles Megatron-LM-MoE (--ap-sft) arguments from recipe model_args and job
+# env vars, prepares container deps (FLA, strtok shim, node-local JIT caches),
+# records run lineage, optionally launches hang diagnostics, and handles
+# checkpoint resume plus AUTO_REQUEUE job chaining.
+# shellcheck source-path=SCRIPTDIR
 
 set -euo pipefail
 
@@ -31,15 +31,23 @@ if [ -n "${SLURM_JOB_ID:-}" ]; then
     [ -f "$SELF" ] || echo "WARNING: could not read this job's script path from scontrol; falling back to ${BASH_SOURCE[0]}"
 fi
 [ -f "$SELF" ] || SELF=$(readlink -f "${BASH_SOURCE[0]}")
+BACKEND_DIR=${BACKEND_DIR:-$(cd "$(dirname "$SELF")/.." && pwd)}
+# shellcheck source=../lib/validation.lib.sh
+source "$BACKEND_DIR/lib/validation.lib.sh"
+# shellcheck source=../lib/runtime.lib.sh
+source "$BACKEND_DIR/lib/runtime.lib.sh"
 
 need() { local v; for v in "$@"; do [ -n "${!v:-}" ] || { echo "ERROR: $v is not set (launch through run.sh / backends/megatron-sft/launch.sh)"; exit 1; }; done; }
 need MEGATRON_LM_DIR CONTAINER_ENV TOKENIZER_MODEL WORK_DIR CACHE_DIR EXP_NAME CKPT_DIR BASE_CKPT_DIR SFT_DATA_ROOT \
      MODEL_ARGS_FILE SEQ_LEN MBS GBS TP PP EP CP EPOCHS LR MLR GAINS_LR MIN_LR FLA_VERSION FLA_GATE_URL
 DATASET_CACHE_DIR=${DATASET_CACHE_DIR:-$CACHE_DIR/dataset}
 BASE_CKPT_ITER=${BASE_CKPT_ITER:-}
-SFT_DATA_GLOB=${SFT_DATA_GLOB:-tokens}                      # prefix glob under SFT_DATA_ROOT, without .bin/.idx
-LOSS_MASK=${LOSS_MASK:-auto}                                # auto | on | off
-CP_IMPL=${CP_IMPL:-kcp}                                     # KDA context parallelism: kcp or a2a
+SFT_DATA_GLOB=${SFT_DATA_GLOB:-tokens}
+SFT_DATA_DEPTH=${SFT_DATA_DEPTH:-1}
+[[ "$SFT_DATA_DEPTH" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: SFT_DATA_DEPTH must be a positive integer (got '$SFT_DATA_DEPTH')"; exit 1; }
+LOSS_MASK=${LOSS_MASK:-auto}
+CP_IMPL=${CP_IMPL:-kcp}
+PP_LAYOUT=${PP_LAYOUT:-}
 KDA_LEVERS=${KDA_LEVERS:-}
 
 [ -f "$MEGATRON_LM_DIR/megatron/training/datasets/apertus_sft_dataset.py" ] \
@@ -59,53 +67,44 @@ if [ "$REQUIRE_RESUME" = 1 ] && [ ! -f "$CKPT_DIR/latest_checkpointed_iteration.
 fi
 TENSORBOARD_DIR=$WORK_DIR/runs/tb-${SLURM_JOB_ID:-interactive}
 WANDB_SAVE_DIR=$WORK_DIR/runs
-PACKAGE_DIR=$CACHE_DIR/packages                             # wandb, omegaconf (+ emerging_optimizers if the image lacks it)
-FLA_DIR=$CACHE_DIR/packages-fla-$FLA_VERSION-$(printf '%s' "$FLA_GATE_URL" | md5sum | cut -c1-8)   # FLA ahead of the container's
-JITCACHE_ROOT=$CACHE_DIR/jitcache                           # per-node Triton/inductor caches
+PACKAGE_DIR=$CACHE_DIR/packages
+FLA_DIR=$CACHE_DIR/packages-fla-$FLA_VERSION-$(printf '%s' "$FLA_GATE_URL" | md5sum | cut -c1-8)
+JITCACHE_ROOT=$CACHE_DIR/jitcache
 
-# Model: the recipe's architecture flags, one flag and its values per line (values without spaces).
 MODEL_ARGS=()
 while read -r -a parts; do
     [ ${#parts[@]} -gt 0 ] && MODEL_ARGS+=("${parts[@]}")
 done < "$MODEL_ARGS_FILE"
 
-# EPOCHS counts full dataset passes; Megatron derives train_iters after packing.
-SEED=${SEED:-42}                                 # shuffles conversations before packing and the packs every epoch
-PACK=${PACK:-1}                                  # pack whole conversations into THD samples
+SEED=${SEED:-42}
+PACK=${PACK:-1}
 PACKING_STRATEGY=${PACKING_STRATEGY:-bfd}
 MAX_DOCS_PER_BIN=${MAX_DOCS_PER_BIN:-64}
 SAVE_INTERVAL=${SAVE_INTERVAL:-250}
-NO_SAVE=${NO_SAVE:-0}                            # 1: write no checkpoints (benchmark and test runs); not with AUTO_REQUEUE=1
+NO_SAVE=${NO_SAVE:-0}
 case "$NO_SAVE" in 0|1) ;; *) echo "ERROR: NO_SAVE must be 0 or 1 (got '$NO_SAVE')"; exit 1 ;; esac
 [ "$NO_SAVE" = 0 ] || [ "${AUTO_REQUEUE:-0}" = 0 ] || { echo "ERROR: NO_SAVE=1 leaves nothing to resume; do not combine it with AUTO_REQUEUE=1"; exit 1; }
-EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-705}    # exit cleanly before the job's time limit
-DIST_TIMEOUT_MIN=${DIST_TIMEOUT_MIN:-60}         # survives the first-run dataset index build
-# Validation: hold out VALID_PCT % of every data source (e.g. 1); 0 = none, the data stays as before.
-VALID_PCT=${VALID_PCT:-0}
-[[ "$VALID_PCT" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: VALID_PCT must be a number (got '$VALID_PCT')"; exit 1; }
-if [ "$VALID_PCT" = 0 ]; then
-    EVAL_ITERS=0
-    EVAL_INTERVAL=${EVAL_INTERVAL:-100000}       # larger than any run: evaluation never fires, but it must be a number
-else
-    EVAL_ITERS=${EVAL_ITERS:-8}                  # batches of GBS per evaluation
-    EVAL_INTERVAL=${EVAL_INTERVAL:-500}
-fi
-SPLIT=$(awk -v v="$VALID_PCT" 'BEGIN { printf "%g,%g,0", 100 - v, v }')
-# Screening budget: stop and save at iteration EXIT_ITERS; the LR schedule still spans EPOCHS.
+EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-705}
+DIST_TIMEOUT_MIN=${DIST_TIMEOUT_MIN:-60}         # survives first-run dataset index build
+configure_validation 0
 EXIT_ITERS=${EXIT_ITERS:-}
 [[ -z "$EXIT_ITERS" || "$EXIT_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: EXIT_ITERS must be a positive integer (got '$EXIT_ITERS')"; exit 1; }
 
-# TOTAL_ITERS is the logged SFT iteration total; it only controls chaining.
 AUTO_REQUEUE=${AUTO_REQUEUE:-0}
 TOTAL_ITERS=${TOTAL_ITERS:-}
 MAX_REQUEUES=${MAX_REQUEUES:-20}
-REQUEUE_COUNT=${REQUEUE_COUNT:-0}                # set by the chain itself, not by hand
+REQUEUE_COUNT=${REQUEUE_COUNT:-0}
+CKPT_STAGING=${CKPT_STAGING:-streamed}
+HANG_CATCHER=${HANG_CATCHER:-0}
+JITCACHE_LOCAL=${JITCACHE_LOCAL:-1}
+DG_CACHE_LOCAL=${DG_CACHE_LOCAL:-1}
+TRITON_TAR=${TRITON_TAR:-}
+DG_CACHE_STORE=${DG_CACHE_STORE:-}
 
-ROUTER_LR=${ROUTER_LR:-}                         # MoE router weights; unset = MLR, 0 freezes them (gains still train)
-QB_EMA=${QB_EMA:-0.9}                            # quantile-balancing threshold EMA; 0.9 as chonk (QB-EMA ablation, 2026-11-10)
-LR_DECAY_ITERS=${LR_DECAY_ITERS:-}               # LR schedule length (warm-up = LR_WARMUP_FRACTION of it); unset = the whole run
+ROUTER_LR=${ROUTER_LR:-}
+QB_EMA=${QB_EMA:-0.9}
+LR_DECAY_ITERS=${LR_DECAY_ITERS:-}
 [[ -z "$LR_DECAY_ITERS" || "$LR_DECAY_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: LR_DECAY_ITERS must be a positive integer (got '$LR_DECAY_ITERS')"; exit 1; }
-# Fractional warm-up adapts to the derived training length.
 LR_WARMUP_FRACTION=${LR_WARMUP_FRACTION:-0.03}
 
 HYPERSPHERE_PRESERVE_INIT=${HYPERSPHERE_PRESERVE_INIT:-1}
@@ -114,7 +113,6 @@ MUON_LOG_INTERVAL=${MUON_LOG_INTERVAL:-5}
 
 echo "START TIME: $(date)"
 
-# Validate requeue and batch/parallelism settings.
 if [ "$AUTO_REQUEUE" = 1 ] && [[ ! "$TOTAL_ITERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: AUTO_REQUEUE=1 needs TOTAL_ITERS=<N> from config/preflight.py or the 'Apertus SFT: ... ; <N> iterations' log line"
     exit 1
@@ -124,14 +122,23 @@ DP=$(( GPUS / (TP * PP * CP) ))
 case "$MUON_LOG" in 0|1) ;; *) echo "ERROR: MUON_LOG must be 0 or 1 (got '$MUON_LOG')"; exit 1 ;; esac
 case "$HYPERSPHERE_PRESERVE_INIT" in 0|1) ;; *) echo "ERROR: HYPERSPHERE_PRESERVE_INIT must be 0 or 1"; exit 1 ;; esac
 case "$CP_IMPL" in kcp|a2a) ;; *) echo "ERROR: CP_IMPL must be kcp or a2a (got '$CP_IMPL')"; exit 1 ;; esac
+case "$CKPT_STAGING" in pinned|streamed) ;; *) echo "ERROR: CKPT_STAGING must be pinned or streamed (got '$CKPT_STAGING')"; exit 1 ;; esac
+case "$HANG_CATCHER" in 0|1) ;; *) echo "ERROR: HANG_CATCHER must be 0 or 1 (got '$HANG_CATCHER')"; exit 1 ;; esac
+case "$JITCACHE_LOCAL" in 0|1) ;; *) echo "ERROR: JITCACHE_LOCAL must be 0 or 1 (got '$JITCACHE_LOCAL')"; exit 1 ;; esac
+case "$DG_CACHE_LOCAL" in 0|1) ;; *) echo "ERROR: DG_CACHE_LOCAL must be 0 or 1 (got '$DG_CACHE_LOCAL')"; exit 1 ;; esac
+[ "$DP" -gt 0 ] && [ $(( GPUS % (TP * PP * CP) )) -eq 0 ] || { echo "ERROR: $GPUS GPUs not divisible by TP($TP) x PP($PP) x CP($CP)"; exit 1; }
 [ "$CP" -eq 1 ] || [ $(( SEQ_LEN % (2 * CP) )) -eq 0 ] || { echo "ERROR: SEQ_LEN ($SEQ_LEN) must be a multiple of 2*CP ($(( 2 * CP )))"; exit 1; }
-# Megatron draws the expert-parallel groups from the TP x CP x DP ranks of a pipeline stage (expert TP 1).
+# Megatron draws expert-parallel groups from TP x CP x DP ranks per pipeline stage (expert TP 1).
 [ $(( TP * CP * DP % EP )) -eq 0 ]    || { echo "ERROR: EP=$EP does not divide TP x CP x DP = $(( TP * CP * DP )); change EP or the node count"; exit 1; }
 [ $(( GBS % (MBS * DP) )) -eq 0 ]     || { echo "ERROR: --ap-sft-epochs needs GBS ($GBS) divisible by MBS ($MBS) x DP ($DP) = $(( MBS * DP ))"; exit 1; }
+if [ -n "$PP_LAYOUT" ] && [ "$PP" -gt 1 ]; then
+    # Interleaved pipeline schedules (PP_LAYOUT) need at least PP micro-batches per rank.
+    [ $(( GBS / (MBS * DP) )) -ge "$PP" ] \
+        || { echo "ERROR: $(( GBS / (MBS * DP) )) micro-batches/rank < PP=$PP; use fewer nodes or a larger GBS"; exit 1; }
+fi
 
-# Environment shared by all tasks.
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.8
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export TORCH_CPP_LOG_LEVEL=WARNING
 export OMP_NUM_THREADS=18
@@ -139,7 +146,12 @@ export NUMEXPR_NUM_THREADS=18
 export NUMEXPR_MAX_THREADS=512
 export TOKENIZERS_PARALLELISM=false
 export TMPDIR=/tmp/$USER-${SLURM_JOB_ID:-$$}
-export UCCL_EP_TRANSPORT=cxi
+export NCCL_GRAPH_REGISTER=${NCCL_GRAPH_REGISTER:-0}
+export UCCL_EP_TRANSPORT=${UCCL_EP_TRANSPORT:-cxi}
+export UCCL_EP_DISPATCH_CONFIG=${UCCL_EP_DISPATCH_CONFIG:-24,40,512,32,512}
+export UCCL_EP_COMBINE_CONFIG=${UCCL_EP_COMBINE_CONFIG:-24,7,512,32,512}
+export UCCL_EP_CPU_TIMEOUT_SECS=${UCCL_EP_CPU_TIMEOUT_SECS:-6000}
+configure_strtok_shim
 # Remove a host venv that would leak invalid paths into the container.
 if [ -n "${VIRTUAL_ENV:-}" ]; then
     echo "env  dropping leaked VIRTUAL_ENV=$VIRTUAL_ENV from the job environment"
@@ -147,7 +159,7 @@ if [ -n "${VIRTUAL_ENV:-}" ]; then
     export PATH
     unset VIRTUAL_ENV
 fi
-# Prevent core dumps (a crashed rank writes ~60 GB). Slurm need not propagate the core limit to the tasks
+# Prevent core dumps (~60 GB per crashed rank). Slurm may skip propagating this limit
 # (PropagateResourceLimitsExcept), so IN_CONTAINER sets it again.
 ulimit -c 0
 
@@ -160,54 +172,52 @@ fi
 export MASTER_ADDR
 export MASTER_PORT=${MASTER_PORT:-25678}
 
-# Megatron arguments.
 TRANSFORMER_ENGINE_ARGS=(
     --transformer-impl transformer_engine
     --main-grads-dtype fp32
 )
 
 SEQUENCE_ARGS=(
-    --seq-length $SEQ_LEN
-    --max-position-embeddings $SEQ_LEN
+    --seq-length "$SEQ_LEN"
+    --max-position-embeddings "$SEQ_LEN"
 )
 
 SFT_ARGS=(
     --ap-sft
-    --calculate-per-token-loss          # required by --ap-sft: loss = sum(w * CE) / count(w > 0)
-    --ap-sft-epochs $EPOCHS
-    --ap-sft-report-assistant-loss      # unweighted CE over Apertus output targets, reported next to lm loss
+    --calculate-per-token-loss          # required by --ap-sft
+    --ap-sft-epochs "$EPOCHS"
+    --ap-sft-report-assistant-loss
 )
 if [ "$PACK" = 1 ]; then
     SFT_ARGS+=(
         --ap-sft-pack-samples
         --ap-sft-packing-strategy "$PACKING_STRATEGY"
-        --max-docs-per-bin-sft $MAX_DOCS_PER_BIN
+        --max-docs-per-bin-sft "$MAX_DOCS_PER_BIN"
     )
 fi
 
 TRAINING_ARGS=(
-    --micro-batch-size $MBS
-    --global-batch-size $GBS
-    --exit-duration-in-mins $EXIT_DURATION_MINS
+    --micro-batch-size "$MBS"
+    --global-batch-size "$GBS"
+    --exit-duration-in-mins "$EXIT_DURATION_MINS"
     --log-interval 1
-    --eval-iters $EVAL_ITERS
-    --eval-interval $EVAL_INTERVAL
+    --eval-iters "$EVAL_ITERS"
+    --eval-interval "$EVAL_INTERVAL"
     --optimizer md_decoupling
     --dataloader-type single            # required by --ap-sft-epochs
     --manual-gc
-    --manual-gc-interval 25
-    --log-memory-interval 100
+    --manual-gc-interval 100
+    --log-memory-interval 20
     --log-device-memory-used
     --cross-entropy-loss-fusion
     --disable-bias-linear
     --no-create-attention-mask-in-dataloader
-    --distributed-timeout-minutes $DIST_TIMEOUT_MIN
-    # Rerun steps whose gradient norm exceeds the threshold.
+    --distributed-timeout-minutes "$DIST_TIMEOUT_MIN"
     --no-check-for-nan-in-loss-and-grad
     --check-grad-norm
     --check-grad-norm-threshold 5.0
     --recompute-granularity selective
-    --recompute-modules qkv_fine        # selective recompute of the KDA preparation after in_proj
+    --recompute-modules qkv_fine
 )
 
 REGULARIZATION_ARGS=(
@@ -218,11 +228,11 @@ REGULARIZATION_ARGS=(
     --adam-beta2 0.95
 )
 
-# MD/Muon requires the layer-wise optimizer; keep overlap-param-gather off.
+# MD/Muon requires the layer-wise optimizer; keep --overlap-param-gather off.
 OPTIMIZER_ARGS=(
-    --matrix-lr $MLR
-    --gains-lr $GAINS_LR
-    --min-lr-mode absolute              # every group floors at --min-lr
+    --matrix-lr "$MLR"
+    --gains-lr "$GAINS_LR"
+    --min-lr-mode absolute
     --use-orthogonal-updates
     --muon-coefficient-type polar_express
     --muon-scale-mode shape_up
@@ -241,7 +251,6 @@ OPTIMIZER_ARGS=(
     --use-layer-wise-distributed-optimizer
     --overlap-grad-reduce
 )
-# Fresh gains preserve loaded magnitudes; resume restores saved gains.
 if [ "$HYPERSPHERE_PRESERVE_INIT" = 1 ]; then
     OPTIMIZER_ARGS+=(--hypersphere-preserve-init)
 fi
@@ -251,25 +260,23 @@ if [ "$MUON_LOG" = 1 ]; then
         --log-muon-sparsity
         --log-muon-per-layer
         --muon-sparsity-thresholds 1e-8 1e-12
-        --muon-log-interval $MUON_LOG_INTERVAL
+        --muon-log-interval "$MUON_LOG_INTERVAL"
     )
 fi
 
-# Ablation dials; an unset ROUTER_LR keeps Megatron's default.
 if [ -n "$ROUTER_LR" ]; then OPTIMIZER_ARGS+=(--router-lr "$ROUTER_LR"); fi
 if [ -n "$QB_EMA" ]; then MODEL_ARGS+=(--moe-router-quantile-balancing-ema "$QB_EMA"); fi
 
 LEARNING_RATE_ARGS=(
-    --lr $LR
-    --min-lr $MIN_LR
+    --lr "$LR"
+    --min-lr "$MIN_LR"
     --lr-decay-style cosine
-    --lr-warmup-fraction $LR_WARMUP_FRACTION
-    # Unset decay length follows the derived train_iters.
+    --lr-warmup-fraction "$LR_WARMUP_FRACTION"
 )
 if [ -n "$LR_DECAY_ITERS" ]; then LEARNING_RATE_ARGS+=(--lr-decay-iters "$LR_DECAY_ITERS"); fi
 
 INITIALIZATION_ARGS=(
-    --seed $SEED
+    --seed "$SEED"
 )
 
 MIXED_PRECISION_ARGS=(
@@ -277,22 +284,25 @@ MIXED_PRECISION_ARGS=(
 )
 
 DISTRIBUTED_ARGS=(
-    --tensor-model-parallel-size $TP
-    --pipeline-model-parallel-size $PP
-    --context-parallel-size $CP
-    --expert-model-parallel-size $EP
+    --tensor-model-parallel-size "$TP"
+    --pipeline-model-parallel-size "$PP"
+    --context-parallel-size "$CP"
+    --expert-model-parallel-size "$EP"
 )
 if [ "$CP" -gt 1 ]; then
     DISTRIBUTED_ARGS+=(--linear-attention-cp-impl "$CP_IMPL")
 fi
-# TP > 1 also splits the activations along the sequence (MegaChonk: TP2, as in its pretraining).
 if [ "$TP" -gt 1 ]; then
     DISTRIBUTED_ARGS+=(--sequence-parallel)
+fi
+if [ -n "$PP_LAYOUT" ] && [ "$PP" -gt 1 ]; then
+    DISTRIBUTED_ARGS+=(--pipeline-model-parallel-layout "$PP_LAYOUT")
 fi
 
 LOGGING_ARGS=(
     --log-throughput
     --log-progress
+    --log-params-norm
     --log-memory-to-tensorboard
     --tensorboard-dir "$TENSORBOARD_DIR"
     --tensorboard-log-interval 1
@@ -304,41 +314,46 @@ TOKENIZER_ARGS=(
     --tokenizer-model "$TOKENIZER_MODEL"
 )
 
-# Read matching data prefixes in stable order; use an argument file above 256 prefixes.
-mapfile -t DATA_PATH_LIST < <(find -L "$SFT_DATA_ROOT" -maxdepth 1 -type f -name "${SFT_DATA_GLOB}.bin" | sed -E 's/\.bin$//' | LC_ALL=C sort -u)
+mapfile -t DATA_PATH_LIST < <(find -L "${SFT_DATA_ROOT%/}" -maxdepth "$SFT_DATA_DEPTH" -type f -name "${SFT_DATA_GLOB}.bin" | sed -E 's/\.bin$//' | LC_ALL=C sort -u)
 [ ${#DATA_PATH_LIST[@]} -gt 0 ] || { echo "ERROR: no ${SFT_DATA_GLOB}.bin under $SFT_DATA_ROOT"; exit 1; }
 for p in "${DATA_PATH_LIST[@]}"; do
     [ -f "$p.idx" ] || { echo "ERROR: $p.bin has no matching $p.idx"; exit 1; }
 done
+if [ -n "${DATA_MANIFEST:-}" ]; then
+    [ -f "$DATA_MANIFEST" ] || { echo "ERROR: DATA_MANIFEST not found: $DATA_MANIFEST"; exit 1; }
+    MANIFEST_FOUND=()
+    for _p in "${DATA_PATH_LIST[@]}"; do
+        _rel=${_p#"${SFT_DATA_ROOT%/}/"}
+        if [ "$SFT_DATA_DEPTH" -gt 1 ] && [[ "$_rel" == */* ]]; then
+            _rel=${_rel%/*}
+        fi
+        MANIFEST_FOUND+=("$_rel")
+    done
+    unset _p _rel
+    if ! diff -u <(printf '%s\n' "${MANIFEST_FOUND[@]}" | LC_ALL=C sort) <(grep -v '^[[:space:]]*\(#\|$\)' "$DATA_MANIFEST" | LC_ALL=C sort) >/dev/null; then
+        echo "ERROR: data prefixes under $SFT_DATA_ROOT differ from DATA_MANIFEST=$DATA_MANIFEST"
+        diff -u <(printf '%s\n' "${MANIFEST_FOUND[@]}" | LC_ALL=C sort) <(grep -v '^[[:space:]]*\(#\|$\)' "$DATA_MANIFEST" | LC_ALL=C sort) || true
+        exit 1
+    fi
+fi
 case "$LOSS_MASK" in
     auto|on|off) SFT_ARGS+=(--ap-sft-loss-mask "$LOSS_MASK") ;;
     *) echo "ERROR: LOSS_MASK must be auto, on or off (got '$LOSS_MASK')"; exit 1 ;;
 esac
-if [ ${#DATA_PATH_LIST[@]} -gt 256 ]; then
-    DATA_ARGS_FILE=$DATASET_CACHE_DIR/sft_data_paths-${SLURM_JOB_ID:-local}.txt
-    [ -n "${DRY_RUN:-}" ] && DATA_ARGS_FILE=$TMPDIR/sft_data_paths-dry.txt
-    mkdir -p "$(dirname "$DATA_ARGS_FILE")"
-    printf '%s\n' "${DATA_PATH_LIST[@]}" > "$DATA_ARGS_FILE"
-    DATA_ARGS=(--data-args-path "$DATA_ARGS_FILE" --split "$SPLIT")
-elif [ "$VALID_PCT" != 0 ]; then
-    DATA_ARGS=(--data-path "${DATA_PATH_LIST[@]}" --split "$SPLIT")
-else
-    DATA_ARGS=(--train-data-path "${DATA_PATH_LIST[@]}")
-fi
+build_data_args
 DATA_ARGS+=(
     --data-cache-path "$DATASET_CACHE_DIR"
-    --num-workers "${NUM_WORKERS:-1}"          # NUM_WORKERS: data-loader processes per rank
+    --num-workers "${NUM_WORKERS:-1}"
 )
 
 RUN_ARGS=(--load "$CKPT_DIR")
-# Stop rather than train from random weights when nothing loads, unless random weights are asked for (BASE_CKPT_DIR=none).
 [ "$BASE_CKPT_DIR" = none ] || RUN_ARGS+=(--exit-on-missing-checkpoint)
-[ "$NO_SAVE" = 1 ] || RUN_ARGS+=(--save "$CKPT_DIR" --save-interval $SAVE_INTERVAL)
+[ "$NO_SAVE" = 1 ] || RUN_ARGS+=(--save "$CKPT_DIR" --save-interval "$SAVE_INTERVAL")
 RUN_ARGS+=(
     --ckpt-format torch_dist
-    --ckpt-fully-parallel-load          # each rank reads only its own shards on load
+    --ckpt-fully-parallel-load
+    --ckpt-staging "$CKPT_STAGING"
 )
-# TIMING_LOG_LEVEL=1|2: per-step timers (batch-generator, forward-backward, optimizer), min/max over ranks.
 [ -z "${TIMING_LOG_LEVEL:-}" ] || RUN_ARGS+=(--timing-log-level "$TIMING_LOG_LEVEL" --timing-log-option minmax)
 if [ -n "$EXIT_ITERS" ]; then
     [ "$AUTO_REQUEUE" = 0 ] || { echo "ERROR: EXIT_ITERS ends the run early; do not combine it with AUTO_REQUEUE=1"; exit 1; }
@@ -347,18 +362,14 @@ fi
 if [ -f "$CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
     RESUME_FROM="$CKPT_DIR ($(tr -dc '0-9' < "$CKPT_DIR/latest_checkpointed_iteration.txt"))"
 elif [ "$BASE_CKPT_DIR" = none ]; then
-    # BASE_CKPT_DIR=none: random weights, for a shallow debug copy of a recipe (SFT_EXTRA_ARGS --num-layers ...).
     RESUME_FROM="random init (BASE_CKPT_DIR=none)"
 else
-    # A folder with latest_checkpointed_iteration.txt, or a pinned base_iteration whose iter_<N> exists (a checkpoint
-    # dump without a tracker file, such as the MegaChonk pretraining folder).
     [ -f "$BASE_CKPT_DIR/latest_checkpointed_iteration.txt" ] \
         || { [ -n "$BASE_CKPT_ITER" ] && [ -d "$BASE_CKPT_DIR/iter_$(printf %07d "$BASE_CKPT_ITER")" ]; } \
         || { echo "ERROR: no Megatron checkpoint under BASE_CKPT_DIR=$BASE_CKPT_DIR (no tracker file, no iter_<base_iteration>)"; exit 1; }
     RESUME_FROM="base: $BASE_CKPT_DIR (${BASE_CKPT_ITER:-$(tr -dc '0-9' < "$BASE_CKPT_DIR/latest_checkpointed_iteration.txt")})"
     if [ ! -f "$BASE_CKPT_DIR/latest_checkpointed_iteration.txt" ]; then
-        # Megatron finds a --pretrained-checkpoint folder only by its tracker file (checkpoint_exists), whatever
-        # --ckpt-step says: load the pinned iteration through a folder with a tracker file and a link to iter_<N>.
+        # Megatron checks latest_checkpointed_iteration.txt even when --ckpt-step is set.
         BASE_ITER_DIR="iter_$(printf %07d "$BASE_CKPT_ITER")"
         BASE_LINK_DIR="$WORK_DIR/base-links/$(basename "$BASE_CKPT_DIR")-$(printf %s "$BASE_CKPT_DIR" | md5sum | cut -c1-8)-$BASE_ITER_DIR"
         mkdir -p "$BASE_LINK_DIR"
@@ -369,7 +380,7 @@ else
     RUN_ARGS+=(--pretrained-checkpoint "$BASE_CKPT_DIR" --finetune)
     if [ -n "$BASE_CKPT_ITER" ]; then RUN_ARGS+=(--ckpt-step "$BASE_CKPT_ITER"); fi
 fi
-# W&B when WANDB_PROJECT is set and the key file is readable; the key is read here, in the job, and never printed.
+# Read the W&B key inside the job so it is never logged or serialized at submit time.
 if [ -n "${WANDB_PROJECT:-}" ] && [ -z "${WANDB_API_KEY:-}" ] && [ -r "${WANDB_KEY_FILE:-}" ]; then
     WANDB_API_KEY=$(< "$WANDB_KEY_FILE"); export WANDB_API_KEY
 fi
@@ -401,14 +412,14 @@ MEGATRON_ARGS=(
     "${TOKENIZER_ARGS[@]}"
     "${DATA_ARGS[@]}"
     "${RUN_ARGS[@]}"
-    # The recipe's flags (architecture, and any launcher default it replaces, e.g. --recompute-modules), last.
+    # Recipe flags and SFT_EXTRA_ARGS come last so they override launcher defaults.
     "${MODEL_ARGS[@]}"
 )
-# Extra Megatron flags of the site or the launch (SFT_EXTRA_ARGS, space-separated), last so that they win.
 read -r -a SFT_EXTRA <<< "${SFT_EXTRA_ARGS:-}"
 MEGATRON_ARGS+=(${SFT_EXTRA[@]+"${SFT_EXTRA[@]}"})
 
-# Install missing container packages once per allocation, under a lock.
+# Serialized into IN_CONTAINER via declare -f; installs missing Python deps under a shared lock.
+# shellcheck disable=SC2329
 install_python_deps() {
     local pkg=$1 marker=$1/.deps_installed_moe_v2 lock=$1/.install.lockdir install="pip install --quiet" waited=0
     mkdir -p "$pkg"
@@ -419,7 +430,7 @@ install_python_deps() {
         sleep 5; waited=$((waited + 5))
     done
     [ -f "$marker" ] && { rmdir "$lock"; return 0; }
-    # uv picks its own newest Python unless told: target the container interpreter (else cpython-314 wheels).
+    # Target the container Python explicitly so uv does not pull wheels for a mismatched interpreter.
     command -v uv >/dev/null 2>&1 && install="uv pip install --quiet --python $(command -v python3)"
     { $install --target="$pkg" wandb omegaconf \
         && { python3 -c "import emerging_optimizers" 2>/dev/null \
@@ -428,35 +439,57 @@ install_python_deps() {
     rmdir "$lock"
 }
 
-# Expand host paths now; escaped SLURM/TMPDIR variables resolve inside each task.
-IN_CONTAINER="$(declare -f install_python_deps)
+# Keep Triton/Inductor/DeepGEMM caches node-local ($TMPDIR) to avoid shared scratch contention.
+if [ "$JITCACHE_LOCAL" = 1 ]; then
+    JIT_TRITON_DIR="\$TMPDIR/triton"
+    JIT_INDUCTOR_DIR="\$TMPDIR/inductor"
+else
+    JIT_TRITON_DIR="${JITCACHE_ROOT@Q}/triton/job-${SLURM_JOB_ID:-interactive}/node-\$SLURM_NODEID"
+    JIT_INDUCTOR_DIR="${JITCACHE_ROOT@Q}/inductor/job-${SLURM_JOB_ID:-interactive}/node-\$SLURM_NODEID"
+fi
+if [ -n "$TRITON_TAR" ]; then
+    TRITON_SETUP="triton_warm_seed \"\$TRITON_CACHE_DIR\" ${TRITON_TAR@Q} || exit 1"
+else
+    TRITON_SETUP="mkdir -p \"\$TRITON_CACHE_DIR\""
+fi
+DG_SETUP=
+if [ "$DG_CACHE_LOCAL" = 1 ]; then
+    DG_SETUP="export DG_JIT_CACHE_DIR=\$TMPDIR/deep_gemm"
+    if [ -n "$DG_CACHE_STORE" ]; then
+        DG_SETUP+=$'\n'"dg_cache_seed \"\$DG_JIT_CACHE_DIR\" ${DG_CACHE_STORE@Q}"
+    else
+        DG_SETUP+=$'\n'"mkdir -p \"\$DG_JIT_CACHE_DIR\""
+    fi
+fi
+IN_CONTAINER="$(declare -f triton_warm_seed dg_kernel_complete dg_cache_seed install_python_deps)
 ulimit -c 0
+export TMPDIR=${TMPDIR@Q}
 export MASTER_ADDR=$MASTER_ADDR MASTER_PORT=$MASTER_PORT
 export RANK=\$SLURM_PROCID WORLD_SIZE=\$SLURM_NTASKS LOCAL_RANK=\$SLURM_LOCALID LOCAL_WORLD_SIZE=$(( ${SLURM_NTASKS:-4} / ${SLURM_NNODES:-1} ))
 export PYTHONPATH=${FLA_DIR@Q}:${MEGATRON_LM_DIR@Q}:${PACKAGE_DIR@Q}
-${KDA_LEVERS:+export $KDA_LEVERS}
-export TRITON_CACHE_DIR=${JITCACHE_ROOT@Q}/triton/job-${SLURM_JOB_ID:-interactive}/node-\$SLURM_NODEID
-export TORCHINDUCTOR_CACHE_DIR=${JITCACHE_ROOT@Q}/inductor/job-${SLURM_JOB_ID:-interactive}/node-\$SLURM_NODEID
+${PRELOAD_ENV}${KDA_LEVERS:+export $KDA_LEVERS
+}export TRITON_CACHE_DIR=$JIT_TRITON_DIR
+export TORCHINDUCTOR_CACHE_DIR=$JIT_INDUCTOR_DIR
 export TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=0
-mkdir -p \"\$TRITON_CACHE_DIR\" \"\$TORCHINDUCTOR_CACHE_DIR\" \"\$TMPDIR\"
+mkdir -p \"\$TORCHINDUCTOR_CACHE_DIR\" \"\$TMPDIR\"
+${TRITON_SETUP}
+${DG_SETUP}
 cd ${MEGATRON_LM_DIR@Q}
 install_python_deps ${PACKAGE_DIR@Q} && python3 pretrain_gpt.py ${MEGATRON_ARGS[*]@Q}"
 
 if [ -n "${DRY_RUN:-}" ]; then
-    echo "DATA:      ${#DATA_PATH_LIST[@]} prefix(es) under $SFT_DATA_ROOT (glob ${SFT_DATA_GLOB})"
-    echo "LOSSMASK:  $LOSS_MASK"
-    echo "LOAD:      $RESUME_FROM"
-    [ "$NO_SAVE" = 0 ] || echo "SAVE:      off (NO_SAVE=1)"
-    echo "PARALLEL:  ${NODES:-?} nodes ($GPUS GPUs) | TP$TP PP$PP EP$EP CP$CP -> DP=$DP | MBS$MBS GBS$GBS x $EPOCHS epoch(s)"
-    echo "KDA:       ${KDA_LEVERS:-(none)}"
+    print_run_summary dry
     echo "=== Megatron argv (DRY_RUN) ==="; printf '%s\n' "${MEGATRON_ARGS[@]}"
+    echo "=== in-container command (DRY_RUN) ==="; echo "$IN_CONTAINER" | sed -n '/^export TMPDIR/,$p'
     exit 0
 fi
 
 mkdir -p "$WORK_DIR/runs" "$DATASET_CACHE_DIR" "$PACKAGE_DIR" "$JITCACHE_ROOT" "$TMPDIR" "$CKPT_DIR"
+if [ "$NO_SAVE" = 0 ]; then record_lineage; fi
 
-# Install FLA and the Swiss AI KDA gate kernel atomically.
-install_fla() {   # runs inside the container on one node; $1 = FLA_DIR, $2 = FLA version, $3 = gate.py URL
+# Serialized into the single-node prep step via declare -f.
+# shellcheck disable=SC2329
+install_fla() {
     local dst=$1 version=$2 gate=$3 tmp=$1.tmp.$$
     if [ ! -f "$dst/fla/__init__.py" ]; then
         rm -rf "$tmp"
@@ -464,7 +497,7 @@ install_fla() {   # runs inside the container on one node; $1 = FLA_DIR, $2 = FL
         curl -sfL "$gate" -o "$tmp/fla/ops/kda/gate.py" || return 1
         if ! mv -T "$tmp" "$dst" 2>/dev/null; then
             if [ -f "$dst/fla/__init__.py" ]; then
-                rm -rf "$tmp"  # Another job finished first.
+                rm -rf "$tmp"
             else
                 rm -rf "$dst" && mv -T "$tmp" "$dst" || return 1
             fi
@@ -473,9 +506,9 @@ install_fla() {   # runs inside the container on one node; $1 = FLA_DIR, $2 = FL
     PYTHONPATH=$dst python3 -c "import fla; assert fla.__version__.startswith('$version'), 'got fla '+fla.__version__; print('fla', fla.__version__, 'OK')"
 }
 srun --nodes=1 --ntasks=1 --overlap --network=disable_rdzv_get --environment="$CONTAINER_ENV" \
-    bash -c "$(declare -f install_fla); install_fla ${FLA_DIR@Q} ${FLA_VERSION@Q} ${FLA_GATE_URL@Q}"
+    bash -c "$(declare -f install_fla build_strtok_shim); install_fla ${FLA_DIR@Q} ${FLA_VERSION@Q} ${FLA_GATE_URL@Q} && build_strtok_shim ${STRTOK_SO@Q}"
 
-# Queue the successor before training so it survives a crash or timeout.
+# Pre-submit the successor before training so it survives a crash or wall-time kill.
 training_complete() {
     local marker=$CKPT_DIR/latest_checkpointed_iteration.txt iter
     [ -n "$TOTAL_ITERS" ] || return 1
@@ -485,14 +518,21 @@ training_complete() {
 }
 REQUEUE_JOBID=""
 if [ "$AUTO_REQUEUE" = 1 ] && [ "$REQUEUE_COUNT" -lt "$MAX_REQUEUES" ] && ! training_complete; then
-    REQUEUE_TIME=$(squeue -h -j "$SLURM_JOB_ID" -o %l 2>/dev/null | tr -d ' ' || true)
+    REQUEUE_TIME=${REQUEUE_TIME:-$(squeue -h -j "$SLURM_JOB_ID" -o %l 2>/dev/null | tr -d ' ' || true)}
+    REQUEUE_EXIT_EXPORT=""
+    if [ -n "$REQUEUE_TIME" ] && [ "$REQUEUE_TIME" != "UNLIMITED" ]; then
+        _requeue_mins=$(slurm_time_mins "$REQUEUE_TIME")
+        REQUEUE_EXIT_MINS=$(( _requeue_mins - 15 ))
+        [ "$REQUEUE_EXIT_MINS" -gt 0 ] || { echo "ERROR: REQUEUE_TIME ($REQUEUE_TIME) is too short (REQUEUE_EXIT_MINS=$REQUEUE_EXIT_MINS <= 0)" >&2; exit 1; }
+        REQUEUE_EXIT_EXPORT=",EXIT_DURATION_MINS=$REQUEUE_EXIT_MINS"
+    fi
     REQUEUE_JOBID=$(sbatch --parsable \
         --dependency=afterany:"$SLURM_JOB_ID",singleton \
         --nodes="$SLURM_NNODES" ${REQUEUE_TIME:+--time="$REQUEUE_TIME"} --job-name="$SLURM_JOB_NAME" \
         ${SLURM_JOB_ACCOUNT:+--account="$SLURM_JOB_ACCOUNT"} --partition="$SLURM_JOB_PARTITION" \
         ${SLURM_JOB_QOS:+--qos="$SLURM_JOB_QOS"} \
         --chdir="$SLURM_SUBMIT_DIR" --output="$SFT_LOG_PATTERN" \
-        --export=ALL,AUTO_REQUEUE=1,TOTAL_ITERS="$TOTAL_ITERS",MAX_REQUEUES="$MAX_REQUEUES",REQUEUE_COUNT=$(( REQUEUE_COUNT + 1 )),MASTER_PORT=$(( 20000 + RANDOM % 20000 )) \
+        --export=ALL,AUTO_REQUEUE=1,TOTAL_ITERS="$TOTAL_ITERS",MAX_REQUEUES="$MAX_REQUEUES",REQUEUE_COUNT=$(( REQUEUE_COUNT + 1 )),MASTER_PORT=$(( 20000 + RANDOM % 20000 ))${REQUEUE_EXIT_EXPORT} \
         "$SELF" "${RESUME_ARGS[@]}") || REQUEUE_JOBID=""
     if [ -n "$REQUEUE_JOBID" ]; then
         echo "auto-requeue: pre-submitted job $REQUEUE_JOBID (afterany:$SLURM_JOB_ID, link $(( REQUEUE_COUNT + 1 ))/$MAX_REQUEUES)"
@@ -501,26 +541,31 @@ if [ "$AUTO_REQUEUE" = 1 ] && [ "$REQUEUE_COUNT" -lt "$MAX_REQUEUES" ] && ! trai
     fi
 fi
 
-echo "EXP_NAME:  $EXP_NAME"
-echo "CKPT_DIR:  $CKPT_DIR"
-echo "LOAD:      $RESUME_FROM"
-echo "DATA:      ${#DATA_PATH_LIST[@]} prefix(es) under $SFT_DATA_ROOT (glob ${SFT_DATA_GLOB})"
-echo "LOSSMASK:  $LOSS_MASK"
-[ "$NO_SAVE" = 0 ] || echo "SAVE:      off (NO_SAVE=1)"
-echo "MEGATRON:  $MEGATRON_LM_DIR @ $(git -C "$MEGATRON_LM_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-echo "CONTAINER: $CONTAINER_ENV"
-echo "NODES:     $SLURM_NNODES ($SLURM_NTASKS GPUs) | TP$TP PP$PP EP$EP CP$CP -> DP=$DP | MBS$MBS GBS$GBS x $EPOCHS epoch(s)"
-echo "CMD:       python3 pretrain_gpt.py ${MEGATRON_ARGS[*]@Q}"
+print_run_summary run
 
+CATCHER_PID=""
+if [ "$HANG_CATCHER" = 1 ] && [ -f "$BACKEND_DIR/lib/hang-catcher.sh" ]; then
+    JOB_LOG=$(scontrol show job "${SLURM_JOB_ID:-}" 2>/dev/null | sed -n 's/^ *StdOut=//p' | head -1 || true)
+    if [ -f "$JOB_LOG" ]; then
+        CATCHER_EP_GROUP="$EP" bash "$BACKEND_DIR/lib/hang-catcher.sh" watch "$JOB_LOG" "$(dirname "$JOB_LOG")/hangdump-$SLURM_JOB_ID" </dev/null >/dev/null 2>&1 &
+        CATCHER_PID=$!
+        trap '[ -z "${CATCHER_PID:-}" ] || kill "$CATCHER_PID" 2>/dev/null || true' EXIT
+        echo "HANGCATCH: watching $JOB_LOG (dumps go to $(dirname "$JOB_LOG")/hangdump-$SLURM_JOB_ID)"
+    else
+        echo "WARNING: HANG_CATCHER=1 could not resolve job log (JOB_LOG='${JOB_LOG:-}')"
+    fi
+fi
 SRUN_RC=0
 srun -lu --mpi=pmix --network=disable_rdzv_get \
     --environment="$CONTAINER_ENV" \
     --cpus-per-task "$SLURM_CPUS_PER_TASK" --wait 120 \
     bash -c "$IN_CONTAINER" || SRUN_RC=$?
+[ -z "$CATCHER_PID" ] || kill "$CATCHER_PID" 2>/dev/null || true
 
 echo "END TIME: $(date) (srun exit code $SRUN_RC)"
 
-[ "${KEEP_JITCACHE:-0}" = 1 ] || rm -rf "$JITCACHE_ROOT/triton/job-$SLURM_JOB_ID" "$JITCACHE_ROOT/inductor/job-$SLURM_JOB_ID"
+[ "${KEEP_JITCACHE:-0}" = 1 ] || rm -rf "$JITCACHE_ROOT/triton/job-${SLURM_JOB_ID:-interactive}" "$JITCACHE_ROOT/inductor/job-${SLURM_JOB_ID:-interactive}"
+rm -rf "$TMPDIR"
 
 if [ -n "$REQUEUE_JOBID" ]; then
     if training_complete; then

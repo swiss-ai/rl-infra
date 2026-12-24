@@ -1,12 +1,13 @@
 # Chonk (Apertus 2 KDA MoE, about 120B: 42 layers, hidden 3584, 256 experts top-8 with latent size 1792, first 3 layers
 # dense; KDA:softmax 3:1, last layer softmax, no RoPE), the long-context base checkpoint at iteration 3,576, fine-tuned
-# with the Apertus SFT trainer. Flags, learning rates and layout are those of the chonk-sft runs (swiss-ai/pretrain
-# apertus-2/sft/sft-chonk.sh, branch ap2-sft, 6bd00f2), including the KDA gate bias of the checkpoint, the DeepEP flex
-# dispatcher and the expert offloading with in-place FP8 expert weights: the pretraining checkpoint stores the routed
-# experts in that layout (weight1/weight2) and does not load without these flags. Left out: that launcher's FP8
-# dispatch and CUDA graphs. Layout: PP4 (its virtual-stage layout) x EP16 on 16 nodes, the smallest one EP16 x PP4
-# allows; the chonk-sft runs used 64 nodes. 8,192 tokens per rank is that launcher's measured memory ceiling on GH200:
-# a longer seq_len needs cp = seq_len / 8192 (and that many times the nodes).
+# with the Apertus SFT trainer. Flags, learning rates and layout are those of the chonk-sft runs (SwissAI-pretrain
+# apertus-2/sft/sft-chonk.sh, branch ap2-sft, e520778), including the KDA gate bias of the checkpoint, the DeepEP flex
+# dispatcher with MoE comm overlap, delayed wgrad and FP8 dispatch, and the expert offloading with in-place FP8 expert
+# weights: the pretraining checkpoint stores the routed experts in that layout (weight1/weight2) and does not load
+# without these flags. Left out: CUDA graphs (disabled in the v0.4 run). Layout: PP4 (virtual-stage layout in
+# parallel.pp_layout) x EP16 on 16 nodes, the smallest one EP16 x PP4 allows; the chonk-sft v0.4 run uses 96 nodes at
+# 131K (CP16). 8,192 tokens per rank is that launcher's measured memory ceiling on GH200: a longer seq_len needs
+# cp = seq_len / 8192 (and that many times the nodes).
 backend: megatron-sft
 base_checkpoint: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/megatron/chonk/pretraining/long_context
 base_iteration: 3576
@@ -15,7 +16,7 @@ job_time: "12:00:00"
 seq_len: 8192
 mbs: 1
 gbs: 256
-parallel: {tp: 1, pp: 4, ep: 16, cp: 1}
+parallel: {tp: 1, pp: 4, ep: 16, cp: 1, pp_layout: "Ettt|(tttttt|)*2,(ttttt|)*2,(tttttt|)*2,tttttL"}
 epochs: 1
 lr:
   lr: 6.16e-4
@@ -64,7 +65,6 @@ model_args:
   - --moe-latent-size 1792
   - "--moe-layer-freq ([0]*3+[1]*39)"
   - --expert-tensor-parallel-size 1
-  - "--pipeline-model-parallel-layout Ettt|(tttttt|)*2,(ttttt|)*2,(tttttt|)*2,tttttL"
   - --moe-router-score-function sigmoid
   - --moe-router-topk-scaling-factor 2.5
   - --moe-router-dtype fp32
@@ -74,6 +74,9 @@ model_args:
   - --moe-permute-fusion
   - --moe-token-dispatcher-type flex
   - --moe-flex-dispatcher-backend deepep
+  - --overlap-moe-expert-parallel-comm
+  - --delay-wgrad-compute
+  - --moe-use-fp8-dispatch
   - --moe-use-offloading-experts
   - --moe-offloading-num-chunks 8
   - --moe-offloading-num-stages 2

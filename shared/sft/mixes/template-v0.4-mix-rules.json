@@ -1,0 +1,8 @@
+{
+  "name": "v0.4-chonk-131k-v1",
+  "default": {"repeat": 2},
+  "domains": {
+    "code": {"repeat": 1},
+    "lean": {"target_tokens": 7593000000}
+  }
+}

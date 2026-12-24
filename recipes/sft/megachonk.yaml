@@ -10,10 +10,8 @@
 # stores the routed experts in the pretraining's expert-offloading layout (weight1/weight2, in-place FP8 weights) and
 # does not load without the pretraining's expert offloading: the recipe trains with it (the flags of the chonk-sft
 # launcher, without its FP8 dispatch). The model weights are those of the import (the MD/Muon gains are optimizer
-# state). The trainer is that run's commit (main 3a68f6307 with
-# --embedding-norm, merged with feat/sft_trainer_ap2 8983149), not the backend's default.
+# state). Uses the backend's pinned trainer commit in backends/megatron-sft/env/stack.env.
 backend: megatron-sft
-megatron_commit: c12e7de5a0643d9af19b7796c0410b85ca360bbb
 base_checkpoint: /capstor/store/cscs/swissai/infra01/apertus_2/megachonk
 base_iteration: 96000
 nodes: 64
@@ -21,7 +19,7 @@ job_time: "12:00:00"
 seq_len: 16384
 mbs: 1
 gbs: 512
-parallel: {tp: 2, pp: 16, ep: 16, cp: 2, cp_impl: kcp}
+parallel: {tp: 2, pp: 16, ep: 16, cp: 2, cp_impl: kcp, pp_layout: "Et|(tt|)*15,t|(tt|)*14,tL"}
 epochs: 1
 lr:
   lr: 6.16e-4
@@ -70,7 +68,6 @@ model_args:
   - --moe-latent-size 4096
   - "--moe-layer-freq ([0]*3+[1]*58)"
   - --expert-tensor-parallel-size 1
-  - "--pipeline-model-parallel-layout Et|(tt|)*15,t|(tt|)*14,tL"
   - --moe-router-score-function sigmoid
   - --moe-router-topk-scaling-factor 2.5
   - --moe-router-dtype fp32
