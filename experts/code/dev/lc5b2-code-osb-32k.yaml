@@ -9,6 +9,7 @@ job_time: "10:00:00"
 grpo:
   max_num_steps: 80
   val_period: 20
+  skip_zero_advantage_groups: true
 
 checkpointing:
   save_period: 20
