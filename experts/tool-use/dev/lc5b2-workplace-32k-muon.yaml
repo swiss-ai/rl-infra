@@ -1,0 +1,7 @@
+# Muon (md_decoupling) w=0 control (no parallel D_pt loss) during 32K Tool-Use RL on KDA 5B LC.
+defaults: lc5b2-workplace-32k-muon-auxpt-w005.yaml
+
+policy:
+  megatron_cfg:
+    aux_pt_loss:
+      enabled: false
