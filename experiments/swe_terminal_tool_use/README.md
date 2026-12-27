@@ -176,6 +176,21 @@ Gym venv builds, Ray) takes 20–30 minutes before the first rollout.
 - **Trial results**: one `result.json` per trial under `$SCRATCH/nemo-rl/results/$RUN/harbor-jobs`.
   `exception_info.exception_type` says why a trial failed (`AgentTimeoutError`,
   `SandboxApiException`, …). Per-turn detail is in `.../<trial>/agent/trajectory.json`.
+- **Rollout logging & checkpoints (Single Controller / OpenCode)**: `env.should_log_nemo_gym_responses`
+  and `env.rollout_dir` are legacy `grpo.py` settings and are unused by Single Controller
+  (`run_grpo_single_controller.py`). Instead, `launch-128k-kcp-opencode-*.sh` logs rollouts
+  automatically via three active paths:
+  - **`$SCRATCH/nemo-rl/results/$RUN/model-calls/*.capture.jsonl`** — full per-rollout model
+    request/response captures (`env.nemo_gym.observability_enabled=true`, enabled by launcher default
+    `OBSERVABILITY=true`).
+  - **`$SCRATCH/nemo-rl/logs/$RUN/exp_001/gym_token_capture/`** — per-rollout token-ID captures and
+    lineage (`token_capture.enabled: true`).
+  - **`$SCRATCH/nemo-rl/results/$RUN/harbor-jobs/<YYYYMMDD>/`** — Harbor per-trial trajectories,
+    agent logs, and verifier outputs (`harbor_jobs_dir`).
+  - **Checkpoints**: saved every 5 steps to `$SCRATCH/nemo-rl/results/$RUN/step_<N>/` (`policy/`,
+    `data_plane/`, `rollout_recovery.pt`, `training_info.json`; `save_optimizer: false`). Default
+    `checkpointing.keep_top_k: 1` retains only the latest checkpoint — pass
+    `checkpointing.keep_top_k=-1` (or a larger integer) to keep multiple checkpoints.
 - **Analysis scripts must use `python3.11`** (or the `uv` `python3.12`). Clariden login nodes have
   `python3` = 3.6.15, which has no `datetime.fromisoformat`; a parser that returns `None` instead of
   raising will make every trajectory silently look empty.
