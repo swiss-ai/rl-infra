@@ -1,0 +1,31 @@
+# Arm I of handover/lc5b-coldstart-plan.md: one NTP phase from the KDA 5B LC base (recipes/sft/lc5b.yaml) on the
+# mixed data of shared/sft/mixes/lc5b-d20s5.yaml (20B tokens of documents and 5B of SFT conversations, shuffled
+# together, loss weight 1, per-token loss) for a cold-start model. Constant LR without warm-up, checkpoints every
+# 100 steps, then an EMA of the checkpoints (alpha 0.1 at a stride of 100 steps, from iteration 3,000). Every 100
+# steps: loss, perplexity and entropy for every validation set (11 SFT datasets and the held-out documents).
+#   RUN=lc5b-i PARTITION=highprio SBATCH_EXTRA="--qos=highprio2" EMA_PARTITION=normal bash run.sh shared/sft/lc5b-i.yaml
+recipe: recipes/sft/lc5b.yaml
+wandb_project: apertus2-ntp-kda5b
+nodes: 16
+job_time: "14:00:00"
+gbs: 32
+save_interval: 100
+lr:
+  schedule: constant
+  lr: 6.8412e-5
+  matrix: 3.40989e-4
+  gains: 6.8412e-5
+  min: 6.8412e-5
+  router: 6.8412e-5
+  warmup_fraction: 0.0
+data:
+  root: lc5b-d20s5
+  glob: "*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: mix
+  interval: 100
+ema:
+  alpha: 0.1
+  start: 3000
+  stride: 1

@@ -1,0 +1,36 @@
+# NTP phase of round 0 of the interleaved RL/NTP rounds on MiniChonk (docs/interleaved-ntp.md): from MiniChonk's SFT
+# iteration 4,440 (its Megatron checkpoint on capstor, the start of the round's RL runs), one epoch over the mix
+# minichonk-ntp-r0 (shared/sft/mixes/: on-policy traces, pretraining documents, off-policy SFT replay), with one named
+# validation loss per part (traces, documents, sft) every 100 steps. Trainer: the chonk-sft-v0.4 commit (full
+# validation with named sets, swiss-ai/Megatron-LM-MoE#146 and #155). Learning rate: the SFT run's final LR
+# (shared/sft/minichonk-v02mix-v03hp.yaml `min`, every group alike) as the peak.
+#   bash backends/megatron-sft/config/check.sh shared/sft/minichonk-ntp-r0.yaml    setup check (DEEP=1: the data too)
+#   EVAL_ONLY=1 bash run.sh shared/sft/minichonk-ntp-r0.yaml                       the base's validation losses
+#   bash run.sh shared/sft/minichonk-ntp-r0.yaml                                   cosine: warm-up 3 %, decay to min
+#   LR_SCHEDULE=constant EMA_ALPHA=0.1 bash run.sh shared/sft/minichonk-ntp-r0.yaml   constant LR, then an EMA of the
+#                                                                                  checkpoints (every 50 steps)
+# Then: SRC=<checkpoints, or the EMA folder> OUT=<export> bash shared/sft-checkpoint/export_kda.sh, the next round's RL.
+recipe: recipes/sft/minichonk.yaml
+base_checkpoint: /capstor/store/cscs/swissai/infra01/models/SFT/minichonk-5b-sft-megatron/kda-5b-v03hp-full-20261201
+base_iteration: 4440
+megatron_commit: 6351f82b5730f2bfd5872d096d6c6a2054f9dafe
+wandb_project: apertus2-ntp-minichonk
+nodes: 4
+job_time: "06:00:00"
+gbs: 64
+save_interval: 50
+lr:
+  schedule: cosine
+  lr: 1.6087e-5
+  matrix: 8.0151e-5
+  gains: 1.6087e-5
+  min: 1.6087e-6
+  router: 1.116e-5
+  warmup_fraction: 0.03
+data:
+  root: minichonk-ntp-r0
+  glob: "*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: mix
+  interval: 100

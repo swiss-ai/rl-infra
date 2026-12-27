@@ -9,8 +9,9 @@
 # Slurm training job for the megatron-sft backend, submitted by launch.sh.
 # Assembles Megatron-LM-MoE (--ap-sft) arguments from recipe model_args and job
 # env vars, prepares container deps (FLA, strtok shim, node-local JIT caches),
-# records run lineage, optionally launches hang diagnostics, and handles
-# checkpoint resume plus AUTO_REQUEUE job chaining.
+# records run lineage, optionally launches hang diagnostics, handles
+# checkpoint resume plus AUTO_REQUEUE job chaining, and supports NTP features
+# (LR_SCHEDULE, EVAL_ONLY, DATASET_LOSS_GROUPS, ON_COMPLETE).
 # shellcheck source-path=SCRIPTDIR
 
 set -euo pipefail
@@ -83,10 +84,16 @@ MAX_DOCS_PER_BIN=${MAX_DOCS_PER_BIN:-64}
 SAVE_INTERVAL=${SAVE_INTERVAL:-250}
 NO_SAVE=${NO_SAVE:-0}
 case "$NO_SAVE" in 0|1) ;; *) echo "ERROR: NO_SAVE must be 0 or 1 (got '$NO_SAVE')"; exit 1 ;; esac
-[ "$NO_SAVE" = 0 ] || [ "${AUTO_REQUEUE:-0}" = 0 ] || { echo "ERROR: NO_SAVE=1 leaves nothing to resume; do not combine it with AUTO_REQUEUE=1"; exit 1; }
 EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-705}
 DIST_TIMEOUT_MIN=${DIST_TIMEOUT_MIN:-60}         # survives first-run dataset index build
 configure_validation 0
+EVAL_ONLY=${EVAL_ONLY:-0}
+case "$EVAL_ONLY" in 0|1) ;; *) echo "ERROR: EVAL_ONLY must be 0 or 1 (got '$EVAL_ONLY')"; exit 1 ;; esac
+if [ "$EVAL_ONLY" = 1 ]; then
+    [ "$VALIDATION_MODE" != off ] || { echo "ERROR: EVAL_ONLY=1 needs validation sets (VALID_ROOT / VALID_DATA_PREFIXES or VALID_PCT)"; exit 1; }
+    NO_SAVE=1
+fi
+[ "$NO_SAVE" = 0 ] || [ "${AUTO_REQUEUE:-0}" = 0 ] || { echo "ERROR: NO_SAVE=1 (or EVAL_ONLY=1) leaves nothing to resume; do not combine it with AUTO_REQUEUE=1"; exit 1; }
 EXIT_ITERS=${EXIT_ITERS:-}
 [[ -z "$EXIT_ITERS" || "$EXIT_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: EXIT_ITERS must be a positive integer (got '$EXIT_ITERS')"; exit 1; }
 
@@ -106,6 +113,9 @@ QB_EMA=${QB_EMA:-0.9}
 LR_DECAY_ITERS=${LR_DECAY_ITERS:-}
 [[ -z "$LR_DECAY_ITERS" || "$LR_DECAY_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: LR_DECAY_ITERS must be a positive integer (got '$LR_DECAY_ITERS')"; exit 1; }
 LR_WARMUP_FRACTION=${LR_WARMUP_FRACTION:-0.03}
+LR_SCHEDULE=${LR_SCHEDULE:-cosine}
+case "$LR_SCHEDULE" in cosine|constant|linear|inverse-square-root) ;;
+    *) echo "ERROR: LR_SCHEDULE must be cosine, constant, linear or inverse-square-root (got '$LR_SCHEDULE')"; exit 1 ;; esac
 
 HYPERSPHERE_PRESERVE_INIT=${HYPERSPHERE_PRESERVE_INIT:-1}
 MUON_LOG=${MUON_LOG:-0}                          # 1 adds Muon diagnostics, which currently hit a TorchDynamo recompile limit
@@ -116,6 +126,10 @@ echo "START TIME: $(date)"
 if [ "$AUTO_REQUEUE" = 1 ] && [[ ! "$TOTAL_ITERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: AUTO_REQUEUE=1 needs TOTAL_ITERS=<N> from config/preflight.py or the 'Apertus SFT: ... ; <N> iterations' log line"
     exit 1
+fi
+if [ -n "${ON_COMPLETE:-}" ]; then
+    [ "$NO_SAVE" = 0 ] || { echo "ERROR: ON_COMPLETE requires checkpoint saving (NO_SAVE=0, EVAL_ONLY=0)"; exit 1; }
+    [[ "$TOTAL_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: ON_COMPLETE needs TOTAL_ITERS=<N> so completion can be detected"; exit 1; }
 fi
 GPUS=${SLURM_NTASKS:-$(( ${SLURM_NNODES:-${NODES:-1}} * 4 ))}
 DP=$(( GPUS / (TP * PP * CP) ))
@@ -185,9 +199,14 @@ SEQUENCE_ARGS=(
 SFT_ARGS=(
     --ap-sft
     --calculate-per-token-loss          # required by --ap-sft
-    --ap-sft-epochs "$EPOCHS"
     --ap-sft-report-assistant-loss
 )
+# --ap-sft-epochs refuses --skip-train, so EVAL_ONLY runs one skipped iteration.
+if [ "$EVAL_ONLY" = 1 ]; then
+    SFT_ARGS+=(--train-iters 1)
+else
+    SFT_ARGS+=(--ap-sft-epochs "$EPOCHS")
+fi
 if [ "$PACK" = 1 ]; then
     SFT_ARGS+=(
         --ap-sft-pack-samples
@@ -219,6 +238,7 @@ TRAINING_ARGS=(
     --recompute-granularity selective
     --recompute-modules qkv_fine
 )
+[ "$EVAL_ONLY" = 0 ] || TRAINING_ARGS+=(--skip-train)
 
 REGULARIZATION_ARGS=(
     --attention-dropout 0.0
@@ -270,7 +290,7 @@ if [ -n "$QB_EMA" ]; then MODEL_ARGS+=(--moe-router-quantile-balancing-ema "$QB_
 LEARNING_RATE_ARGS=(
     --lr "$LR"
     --min-lr "$MIN_LR"
-    --lr-decay-style cosine
+    --lr-decay-style "$LR_SCHEDULE"
     --lr-warmup-fraction "$LR_WARMUP_FRACTION"
 )
 if [ -n "$LR_DECAY_ITERS" ]; then LEARNING_RATE_ARGS+=(--lr-decay-iters "$LR_DECAY_ITERS"); fi
@@ -340,6 +360,14 @@ case "$LOSS_MASK" in
     auto|on|off) SFT_ARGS+=(--ap-sft-loss-mask "$LOSS_MASK") ;;
     *) echo "ERROR: LOSS_MASK must be auto, on or off (got '$LOSS_MASK')"; exit 1 ;;
 esac
+DATASET_LOSS_GROUP_ARGS=()
+DATASET_LOSS_GROUP_DESCS=()
+if [ "$EVAL_ONLY" = 0 ]; then
+    resolve_dataset_loss_groups
+    if (( ${#DATASET_LOSS_GROUP_ARGS[@]} )); then
+        LOGGING_ARGS+=(--log-dataset-loss-groups "${DATASET_LOSS_GROUP_ARGS[@]}")
+    fi
+fi
 build_data_args
 DATA_ARGS+=(
     --data-cache-path "$DATASET_CACHE_DIR"
@@ -423,6 +451,11 @@ MEGATRON_ARGS+=(${SFT_EXTRA[@]+"${SFT_EXTRA[@]}"})
 install_python_deps() {
     local pkg=$1 marker=$1/.deps_installed_moe_v2 lock=$1/.install.lockdir install="pip install --quiet" waited=0
     mkdir -p "$pkg"
+    # Scratch purge can delete files not read for two weeks while leaving the marker intact.
+    if [ -f "$marker" ] && ! PYTHONPATH=$pkg python3 -c "import wandb, omegaconf" >/dev/null 2>&1; then
+        echo "install_python_deps: $pkg incomplete (scratch purge?), installing again" >&2
+        rm -f "$marker"
+    fi
     [ -f "$marker" ] && return 0
     while ! mkdir "$lock" 2>/dev/null; do
         [ -f "$marker" ] && return 0
@@ -491,6 +524,11 @@ if [ "$NO_SAVE" = 0 ]; then record_lineage; fi
 # shellcheck disable=SC2329
 install_fla() {
     local dst=$1 version=$2 gate=$3 tmp=$1.tmp.$$
+    # Scratch purge can keep fla/__init__.py while deleting submodules: reinstall unless layers import.
+    if [ -f "$dst/fla/__init__.py" ] && ! PYTHONPATH=$dst python3 -c "import fla.layers, fla.ops.kda" >/dev/null 2>&1; then
+        echo "install_fla: $dst incomplete (scratch purge?), installing again"
+        rm -rf "$dst"
+    fi
     if [ ! -f "$dst/fla/__init__.py" ]; then
         rm -rf "$tmp"
         pip install --quiet --no-deps --ignore-installed --target="$tmp" "flash-linear-attention==$version" "fla-core==$version" || return 1
@@ -573,5 +611,13 @@ if [ -n "$REQUEUE_JOBID" ]; then
     else
         echo "auto-requeue: training incomplete, pending job $REQUEUE_JOBID will resume"
     fi
+fi
+# ON_COMPLETE: run once in a clean environment when the run reaches TOTAL_ITERS (e.g. next stage launch).
+if [ -n "${ON_COMPLETE:-}" ] && training_complete && [ ! -f "$CKPT_DIR/.on_complete_done" ]; then
+    date > "$CKPT_DIR/.on_complete_done"
+    echo "on-complete: $ON_COMPLETE"
+    env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SCRATCH="${SCRATCH:-}" CLUSTER_NAME="${CLUSTER_NAME:-}" \
+        PATH=/usr/local/bin:/usr/bin:/bin \
+        bash -c "source ~/.bashrc >/dev/null 2>&1 || true; $ON_COMPLETE" || echo "WARNING: on-complete command failed"
 fi
 exit "$SRUN_RC"
