@@ -250,7 +250,7 @@ resolve_dataset_loss_groups() {
         compressed=$(_compress_index_ranges "${matched[@]}")
         DATASET_LOSS_GROUP_ARGS+=("${name}=${compressed}")
         if [ "${#matched[@]}" -eq 1 ]; then
-            DATASET_LOSS_GROUP_DESCS+=("${name}=${compressed} (1 prefix: $(basename "${DATA_PATH_LIST[matched[0]]}"))")
+            DATASET_LOSS_GROUP_DESCS+=("${name}=${compressed} (1 prefix: ${DATA_PATH_LIST[matched[0]]#"${SFT_DATA_ROOT%/}/"})")
         else
             DATASET_LOSS_GROUP_DESCS+=("${name}=${compressed} (${#matched[@]} prefixes)")
         fi
