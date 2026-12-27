@@ -120,7 +120,7 @@ Megatron-Bridge and dies ~7 min in with `linear_attention_cp_impl does not match
 ... Apertus2ModelProvider` (job 4093037). `THINKING` takes `low`, `medium` or `high`; `DRY_RUN=1` prints
 the job without submitting. It asks for 32 nodes rather than 12.
 
-### OpenCode 128K (32-node and 48-node)
+### OpenCode 128K (32-node, 48-node, and 96-node)
 
 `experiments/swe_terminal_tool_use/launch-128k-kcp.sh` hardcodes the Terminus-2 task file
 (`envs/harbor-verified-sft-128K-context.yaml`), so use the dedicated OpenCode wrappers next to it
@@ -134,11 +134,18 @@ bash experiments/swe_terminal_tool_use/launch-128k-kcp-opencode-32n.sh
 # 48-node (16 trainer + 32 vLLM)
 RUN=sft17903-v0.3-harbor-128k-high-opencode-c1000-48n JOB_TIME=24:00:00 \
 bash experiments/swe_terminal_tool_use/launch-128k-kcp-opencode-48n.sh
+
+# 96-node (32 trainer + 64 vLLM, concurrency=4000, policy_model num_workers=16 — recommended)
+RUN=opencode-128k-kcp-96n-32t64v-c4000-w16 JOB_TIME=12:00:00 SBATCH_EXTRA="--qos=highprio" \
+bash experiments/swe_terminal_tool_use/launch-128k-kcp-opencode-96n.sh
 ```
 
-Both set up the same KCP environment (`rl-kcp` Megatron commit + `fla-0.5.2` on `PYTHONPATH`) and
-invoke `run.sh` on `envs/harbor-verified-sft-opencode-128K-context.yaml` (32n) or
-`envs/harbor-verified-sft-opencode-128K-context-48n.yaml` (48n) with
+All three set up the same KCP environment (`rl-kcp` Megatron commit + `fla-0.5.2` on `PYTHONPATH`) and
+invoke `run.sh` on `envs/harbor-verified-sft-opencode-128K-context.yaml` (32n),
+`envs/harbor-verified-sft-opencode-128K-context-48n.yaml` (48n), or
+`envs/harbor-verified-sft-opencode-128K-context-96n.yaml` (96n `32t + 64v`, using
+`experiments/long-context/recipes/code-sftv03-96n-32t64v.yaml`; pass
+`TASK=envs/harbor-verified-sft-opencode-128K-context-96n-16t80v.yaml` for the `16t + 80v` layout) with
 `env.nemo_gym.observability_enabled=true` (`OBSERVABILITY=false` to disable, `TASK=...` to override
 the task file, `THINKING=low|medium|high`, `DRY_RUN=1` to inspect without submitting, and any
 trailing arguments passed through as Hydra overrides).
@@ -169,6 +176,21 @@ Gym venv builds, Ray) takes 20–30 minutes before the first rollout.
 - **Trial results**: one `result.json` per trial under `$SCRATCH/nemo-rl/results/$RUN/harbor-jobs`.
   `exception_info.exception_type` says why a trial failed (`AgentTimeoutError`,
   `SandboxApiException`, …). Per-turn detail is in `.../<trial>/agent/trajectory.json`.
+- **Rollout logging & checkpoints (Single Controller / OpenCode)**: `env.should_log_nemo_gym_responses`
+  and `env.rollout_dir` are legacy `grpo.py` settings and are unused by Single Controller
+  (`run_grpo_single_controller.py`). Instead, `launch-128k-kcp-opencode-*.sh` logs rollouts
+  automatically via three active paths:
+  - **`$SCRATCH/nemo-rl/results/$RUN/model-calls/*.capture.jsonl`** — full per-rollout model
+    request/response captures (`env.nemo_gym.observability_enabled=true`, enabled by launcher default
+    `OBSERVABILITY=true`).
+  - **`$SCRATCH/nemo-rl/logs/$RUN/exp_001/gym_token_capture/`** — per-rollout token-ID captures and
+    lineage (`token_capture.enabled: true`).
+  - **`$SCRATCH/nemo-rl/results/$RUN/harbor-jobs/<YYYYMMDD>/`** — Harbor per-trial trajectories,
+    agent logs, and verifier outputs (`harbor_jobs_dir`).
+  - **Checkpoints**: saved every 5 steps to `$SCRATCH/nemo-rl/results/$RUN/step_<N>/` (`policy/`,
+    `data_plane/`, `rollout_recovery.pt`, `training_info.json`; `save_optimizer: false`). Default
+    `checkpointing.keep_top_k: 1` retains only the latest checkpoint — pass
+    `checkpointing.keep_top_k=-1` (or a larger integer) to keep multiple checkpoints.
 - **Analysis scripts must use `python3.11`** (or the `uv` `python3.12`). Clariden login nodes have
   `python3` = 3.6.15, which has no `datetime.fromisoformat`; a parser that returns `None` instead of
   raising will make every trajectory silently look empty.
@@ -360,3 +382,113 @@ Clariden Slurm job `4171325`, W&B https://wandb.ai/apertus/grpo-dev/runs/fn2vgdi
   trained with DeepEP: run `convert_megatron_to_hf.py` against a temporary config view with
   `moe_enable_deepep: false` and `moe_flex_dispatcher_backend: null`, and make sure any symlink view
   of `iter_0000000/` includes hidden dotfiles (`.metadata`).
+
+### 4K–6K OpenSandbox concurrency scaling experiments (jobs 4264872–4266452, 2026-12-22)
+
+Scaling 12-node 16K-context OpenCode runs (`envs/harbor-verified-sft-opencode.yaml`,
+`num_prompts_per_step=192`, `num_generations_per_prompt=8`, `highprio`, 2 h limit) from 1K to 4K–6K
+concurrent OpenSandbox pods required two Gym patches and tuning the async-RL inflight/staleness
+limits:
+
+- **Gym patches**:
+  - `0068-fix-harbor_agent-use-async-Ray-actor-pool-for-rollou.patch`: replaces per-rollout Ray tasks
+    with a pooled set of `min(64, max(8, concurrency // 16))` (`64`) async `HarborRunnerActor`
+    processes across the 12 nodes, eliminating `worker_pool.cc:600` Ray worker startup timeouts.
+  - `0069-fix-opensandbox-throttle-creates-and-recover-orphan-.patch`: recovers or deletes pods
+    created before a post-create `Get endpoint ... HTTP 503` error (reconnect via
+    `_connect_after_create()`, else `DELETE /v1/sandboxes/{id}` before retrying) and adds
+    process-wide `max_concurrent_creates` + `initial_jitter_s`. All 10 `envs/harbor-verified-sft*.yaml`
+    configs now set `max_concurrent_creates: 6` (`6 × 64 = 384` cluster-wide concurrent creates) and
+    `initial_jitter_s: 5.0`.
+- **Launch pattern** (example for the 6K run `4266452`):
+  ```bash
+  RUN=opencode-16k-12n-c6000-inflight1125 \
+  JOB_TIME=02:00:00 PARTITION=highprio SBATCH_EXTRA="--qos=highprio" \
+  bash run.sh envs/harbor-verified-sft-opencode.yaml \
+    harbor_data_dir=/capstor/store/cscs/swissai/infra01/kpitas/projects/task_datasets/harbor_verified \
+    env.nemo_gym.harbor_agent.responses_api_agents.harbor_agent.concurrency=6000 \
+    async_rl.max_inflight_prompts=1125 \
+    async_rl.max_buffered_rollouts=2250 \
+    ++env.train_off_head=true \
+    env.nemo_gym.observability_enabled=false \
+    ++policy.generation.vllm_kwargs.max_num_seqs=256 \
+    ++env.nemo_gym.sandbox.opensandbox.create.health_check_poll_s=5.0 \
+    ++env.nemo_gym.sandbox.opensandbox.create.health_check_poll_jitter=0.25
+  ```
+- **Results across runs**:
+  - **`4264872`** (`concurrency=4000`, `max_inflight_prompts=500`, before patch `0069`): confirmed
+    `0` Ray worker timeouts with `64` actors, but the unthrottled 4K burst caused `36,765` HTTP
+    503/500 errors (`20,189` create retries) and leaked `~3,650` orphan pods (`6,304` Running on OSB
+    vs `~2,650` real active rollouts).
+  - **`4265362`** (`concurrency=4000`, `max_inflight_prompts=500`, with patch `0069`): eliminated
+    the pod leak and cut HTTP 503s by 99.5% (`170` total, `0` create retries, `0.7%` `infra`
+    failures). Showed that steady-state active pods under `max_inflight_prompts=500` settle at
+    **`~2,650`** (`~5.3 / 8` active siblings per inflight prompt) because faster generations finish
+    and tear down their pods while slower siblings hold the prompt slot until all 8/8 finish.
+  - **`4265802`** (`concurrency=4000`, `max_inflight_prompts=750`, `max_buffered_rollouts=1500`):
+    locked steady-state active pods right at **`~4,000`** (`3,916–4,050` Running, zero pod leak) and
+    completed **7 gradient steps** in 1 h 04 min (Step 2: `333 s`, Step 7: `112 s`, `13,213`
+    finished rollouts). *(Note: a late-run `model_tunnel` `GET /health ... signal: killed` `infra`
+    spike appeared around Steps 3–7 and is still open to investigate.)*
+  - **`4266452`** (`concurrency=6000`, `max_inflight_prompts=1125`, `max_buffered_rollouts=2250`):
+    achieved **`4,298` Running + `62` Pending** (`4,360` active pods) rather than `6,000` because
+    `rollout/inflight` was capped at **`960`** (`5 × 192`) by
+    `async_rl.sampler.max_staleness_versions=4` (`(max_staleness_versions + 1) × num_prompts_per_step = 960`
+    across `inflight + buffered`), draining to `744` while Step 1 executed.
+- **Proposed change to hold stable 6K concurrency** (keep `harbor_agent.concurrency=6000`,
+  `async_rl.max_inflight_prompts=1125`, `async_rl.max_buffered_rollouts=2250`):
+  1. **Minimal 1-flag change**: set **`async_rl.sampler.max_staleness_versions=7`** → raises the
+     window to `(7 + 1) × 192 = 1,536` prompts so `rollout/inflight` stays pegged at `1,125`
+     (`~6,000` active pods) even with 1–2 steps buffered *(tradeoff: allows rollouts up to 7 weight
+     versions stale instead of 4)*.
+  2. **Preserve `max_staleness_versions=4`**: raise **`grpo.num_prompts_per_step`** from `192` →
+     **`256`** (or `320`) → `(4 + 1) × 256 = 1,280` (or `1,600`) prompts inside the 4-version
+     staleness window without increasing off-policy staleness.
+
+### 96-node 128K OpenCode scaling & `policy_model` `num_workers=16` experiments (jobs 4268322, 4269269, 4269781, 2026-12-22–23)
+
+Scaling 128K-context OpenCode runs (`192` prompts/step × `8` gens; `52.08` steps = 1 pass over 10K
+tasks) to 4K–5K concurrency exposed a single-core `policy_model` proxy bottleneck (`60–110 s` stalls
+under `num_workers=1`) and allowed us to measure the optimal trainer/vLLM split across 48–96 nodes:
+
+- **Key fix (`num_workers=16`)**: setting
+  `env.nemo_gym.policy_model.responses_api_models.vllm_model.num_workers: 16` eliminated the
+  `policy_model` proxy stalls (`0 / 4,576` stalled short calls vs `235 / 3,011` with `num_workers=1`),
+  kept vLLM GPUs pegged at `90–100%`, and raised valid training samples per step up to `9×`.
+- **Scaling comparison (all with `num_workers=16`, `health_check_poll_s=5.0`, `max_staleness_versions=8`)**:
+
+  | Config (`T + V`) | Nodes | Conc. | SB / vLLM GPU | Status / Job | Rollout Health | Bottleneck | Steady Step Time | Est. 10K Tasks (1 pass) | Est. Node-Hours / 10K |
+  |---|---:|---:|---:|---|---|---|---:|---:|---:|
+  | **`16 + 32`** (`DP=2`) | 48 | 5,000 | 39.1 | Measured (`4268322`) | `44%` timeout (saturated) | vLLM | ~32–35 min | ~28–30 h | ~1,390 |
+  | **`16 + 80`** (`DP=2`) | 96 | 5,000 | 15.6 | Measured (`4269269`)* | `74% ok`, `12%` timeout | Trainer | ~18–24 min* | ~17–21 h | ~1,820 |
+  | **`32 + 64`** (`DP=4`) | 96 | 4,000 | 15.6 | **Measured (`4269781`)** | **`77.6% ok`, `0.5%` infra** | Trainer (`0s` gen wait) | **9.2–10.9 min** | **~8.5–10.0 h** | **~880** |
+  | **`48 + 80`** (`DP=6`) | 128 | 5,000 | 15.6 | Projected | ~74–78% ok | Balanced (`T ≈ V`) | ~6.8–7.5 min | ~6.5–7.0 h | ~860 |
+
+  *\*`4269269` measured steady rollout rate (`25.8` prompt groups/min) and Step 1 trainer (`14.2 min` at
+  `22M` tokens); steady-state step time is scaled to the `70–98M` tokens/step observed in `4269781`.*
+- **Verified 96-node `32 + 64` result (job `4269781`, 2 h limit)**:
+  - Completed **8 gradient steps** (`2,679` 8/8 prompt groups, `23,179` rollouts) with **`0.0 s`
+    `exposed_generation`** on Steps 4–8, **`0` stale evictions**, `lag` stabilized at `6`, and `0`
+    lingering OpenSandbox pods on timeout.
+  - Steady-state steps (`70–98M` tokens, `1,212–1,425` valid samples) averaged **`10.85 min/step`**
+    across Steps 2–8 and **`9.20 min/step`** on settled Steps 7–8 → **`~8.5–10.0 h`** wall-clock for
+    1 pass over 10K tasks (half the node-hours of `16 + 80`).
+  - **Rollout breakdown**: `77.6% ok`, `19.4% agent_timeout`, `2.2% context_overflow`, `0.5% infra`,
+    `0.3% verifier_timeout`. All SWE datasets achieved **`92–98.4% ok`** (`0.0%` timeouts); nearly
+    all `agent_timeout`s came from 4 terminal datasets with short per-task `agent.timeout_sec` limits
+    (`FACET-Terminal-Tasks-6k` at `120 s` alone was `99.9%` timeout = 57% of all timeouts;
+    `endless-terminals` at `300 s` was `73.9%`; `Recursive-Task-Synthesis` and `Terminal-Lego-15k`
+    at `600–900 s` were `39–44%`).
+- **Why `32 + 64` wins over both `16 + 32` and `16 + 80`**:
+  - On `16 + 32` (`48n`, `c5000`), `39.1` sandboxes/vLLM-GPU oversubscribes vLLM, inflating queue wait
+    (`ttft p90=117 s`), thrashing KV prefix caches, and causing `44%` timeouts.
+  - Keeping `~15.6` sandboxes/vLLM-GPU (`c5000` on `80v` or `c4000` on `64v`) drops latency 10–13×
+    (`p50 ~5.4 s`, `p90 ~26–27 s`), pushing rollout rate to `~0.32–0.36` prompt groups/min per vLLM node.
+  - On `16 + 80`, `80` vLLM nodes outrun `16` trainer nodes (`DP=2`) by ~2×, leaving generation buffered
+    while training takes `~18–24 min/step` on steady-state `70–98M`-token batches. Moving `16` nodes
+    from vLLM to the trainer (`32 + 64`, `DP=4`) keeps `exposed_generation = 0.0 s` while halving
+    wall-clock time and node-hours per 10K tasks.
+- **Config files**: `experiments/long-context/recipes/code-sftv03-96n-32t64v.yaml`,
+  `envs/harbor-verified-sft-opencode-128K-context-96n.yaml` (`32t + 64v`, default),
+  `envs/harbor-verified-sft-opencode-128K-context-96n-16t80v.yaml` (`16t + 80v`), and
+  `experiments/swe_terminal_tool_use/launch-128k-kcp-opencode-96n.sh`.
