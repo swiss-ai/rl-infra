@@ -67,7 +67,7 @@ else
     bad "no ${GLOB}.bin under ${DATA} (depth ${DEPTH})"
 fi
 if [[ -f "${DATA}/mix.json" ]]; then
-    ok "mix.json: $(jq -r '[.parts // {} | to_entries[] | "\(.key) \(.value.tokens // "?") tokens, loss share \(.value.share_loss_weight // "?")"] | join("; ")' "${DATA}/mix.json")"
+    ok "mix.json: $(jq -r '((if .subset_mode then ["subset_mode=\(.subset_mode)"] else [] end) + [.parts // {} | to_entries[] | "\(.key) \(.value.tokens // "?") tokens, loss share \(.value.share_loss_weight // "?")"]) | join("; ")' "${DATA}/mix.json")"
     g="$(jq -r '.glob // empty' "${DATA}/mix.json")"
     [[ -z "${g}" || "${g}" == "${GLOB}" ]] || echo "  note  data.glob ${GLOB} narrows the mix's ${g}"
 fi
@@ -153,7 +153,7 @@ if [[ "${DEEP:-0}" == 1 ]]; then
 #!/bin/bash
 set -euo pipefail
 srun --ntasks=1 --environment="${SFT_EDF}" python3 "${HERE}/check_mix.py" "${DATA}" --glob "${GLOB}" \
-    --seq-len "${SEQ_LEN:-$(key seq_len)}" --tokenizer "${TOKENIZER_MODEL}"
+    --depth "${DEPTH}" --seq-len "${SEQ_LEN:-$(key seq_len)}" --tokenizer "${TOKENIZER_MODEL}"
 SBATCH
     echo "== deep check submitted: ${SFT_OUT}/logs/sft-check-$(basename "${DATA}")-<job>.out"
 fi
