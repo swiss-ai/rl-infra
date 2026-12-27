@@ -1,0 +1,32 @@
+# E001 Gate 1 pilot (T01): 100% SFT ceiling anchor on KDA 5B LC (recipes/sft/lc5b.yaml, T08 optimized 5B setup:
+# 32 nodes, GBS 48, constant LR 1.64e-4 / matrix 8.18e-4, router unset -> MLR, zero warmup).
+# Trains 1 epoch over 5.0B v0.4 SFT tokens (~795 steps, save_interval 25) to evaluate both 2.8B (iter 450) and
+# 5.0B (iter 775 / final) offline EMA readouts and validate --log-dataset-loss-groups (Megatron-LM-MoE#166).
+#   bash backends/megatron-sft/config/check.sh shared/sft/lc5b-e001-t01-sft100.yaml
+#   RUN=lc5b-e001-t01-sft100 PARTITION=normal bash run.sh shared/sft/lc5b-e001-t01-sft100.yaml
+# Offline 2.8B readout (aligned at iter 450, trailing ~40% = 275..450):
+#   CKPT=$SCRATCH/megatron-sft/ckpts/lc5b-e001-t01-sft100 EMA_ALPHA=0.46 EMA_START=275 EMA_END=450 \
+#       bash shared/sft-checkpoint/ema.sh
+recipe: recipes/sft/lc5b.yaml
+megatron_commit: c526ca224ffa8cf546a46b1953d56f120e97649e
+wandb_project: ap2-sft-ablations
+wandb_base_url: https://api.forge.coreweave.com
+nodes: 32
+job_time: "03:00:00"
+gbs: 48
+save_interval: 25
+data:
+  root: lc5b-e001-t01-sft5b
+  glob: "*__p[0-9][0-9]"
+  loss_mask: auto
+dataset_loss_groups:
+  - sft=all
+  - code=glob:code__*
+  - stem=glob:stem__*
+validation:
+  root: mix
+  eval_interval: 50
+ema:
+  alpha: 0.31
+  start: 475
+  stride: 1

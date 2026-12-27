@@ -1,0 +1,31 @@
+# E001 Stage 1 (T03): 10% SFT / 90% PT interleaved NTP on KDA 5B LC (recipes/sft/lc5b.yaml, T08 optimized 5B setup).
+# Trains 1 epoch over 28.0B tokens (25.2B PT + 2.8B SFT, ~4,450 steps, save_interval 150, loss_weight 1 everywhere).
+# Logs pretrain vs SFT training loss share via --log-dataset-loss-groups (Megatron-LM-MoE#166).
+#   bash backends/megatron-sft/config/check.sh shared/sft/lc5b-e001-t03-sft10.yaml
+#   RUN=lc5b-e001-t03-sft10 PARTITION=normal bash run.sh shared/sft/lc5b-e001-t03-sft10.yaml
+# Offline EMA comparisons (align EMA_END to last multiple of 150 to avoid double-weighting an uneven tail save):
+#   tight (~9% run):  EMA_ALPHA=0.31 EMA_START=2700 EMA_END=4350
+#   prop  (~18% run): EMA_ALPHA=0.17 EMA_START=2700 EMA_END=4350
+#   fixed (~500 st):  EMA_ALPHA=0.26 EMA_START=2700 EMA_END=4350
+recipe: recipes/sft/lc5b.yaml
+megatron_commit: c526ca224ffa8cf546a46b1953d56f120e97649e
+wandb_project: ap2-sft-ablations
+wandb_base_url: https://api.forge.coreweave.com
+nodes: 32
+job_time: "10:00:00"
+gbs: 48
+save_interval: 150
+data:
+  root: lc5b-e001-t03-sft10
+  glob: "*__p[0-9][0-9]"
+  loss_mask: auto
+dataset_loss_groups:
+  - pretrain=glob:documents__*
+  - sft=rest
+validation:
+  root: mix
+  eval_interval: 250
+ema:
+  alpha: 0.31
+  start: 2700
+  stride: 1
