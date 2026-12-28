@@ -1,0 +1,19 @@
+# apertus2-chonk-sft17903-alps-vllm-adamw-tools-20n.yaml with the vLLM side quadrupled: the same 16 trainer nodes
+# plus 16 vLLM nodes instead of 4, for 128K (CTX=131072, context parallelism 16) where the prefill and the cache of 64
+# concurrent long rollouts need more engines. The trainer layout (PP2, EP32) is unchanged: 32 ranks per pipeline stage,
+# CP 16, data-parallel size 2. Passed as RECIPE, since agent_v_defaults picks the 20-node recipe for every CTX > 16384.
+defaults: apertus2-chonk-sft17903-alps-vllm-adamw-tools-20n.yaml
+
+# run.sh reads these two and cluster.num_nodes from this file itself (yq), not through the defaults
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.3-iter_0017903
+sft_stage_as: chonk-lc-131k-v0.3-iter_0017903
+
+cluster:
+  num_nodes: 32
+
+policy:
+  model_name: ${oc.env:SCRATCH}/models/chonk-lc-131k-v0.3-iter_0017903
+  generation:
+    colocated:
+      resources:
+        num_nodes: 16

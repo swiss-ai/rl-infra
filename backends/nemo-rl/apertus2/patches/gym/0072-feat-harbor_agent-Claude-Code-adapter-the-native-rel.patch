@@ -1,0 +1,1175 @@
+From 51c33e56ffb9cddbbba8528f7ed562dba76efcc9 Mon Sep 17 00:00:00 2001
+From: Lukas Drescher <lukas.drescher@cscs.ch>
+Date: Thu, 26 Nov 2026 00:18:47 +0100
+Subject: [PATCH 48/49] feat(harbor_agent): Claude Code adapter, the native
+ release mounted into the sandbox
+
+ClaudeCodeNemoGym (custom_agents/claude_code_nemo_gym.py) runs Anthropic's Claude Code CLI inside the task
+sandbox against the Gym model server, like OpenCodeNemoGym and PiNemoGym:
+
+- install: the native release binary (linux-x64, glibc) is mounted read-only into every sandbox by the
+  sandbox platform, an image volume at /opt/rl-tools/claude-code/<version>/claude (claude_bin); setup only
+  checks it (installed_compat.check_mounted_binary, the mounted mode of the Codex and Antigravity adapters).
+  Nothing is uploaded. Harbor's own install needs curl, Node.js, npm and internet in the image.
+- model: Anthropic Messages to ANTHROPIC_BASE_URL = api_base without /v1 (every Gym model server serves
+  /v1/messages, also under the capture prefix); every model tier and the sub-agent model resolve to the policy.
+- capture: compaction, retries, the non-streaming fallback, sub-agents and web tools (denied), MCP, the task
+  repository's settings/hooks/commands, prompt suggestions, background tasks, prompt caching and the
+  attribution block are off; --system-prompt-snapshot on resends the first call's system prompt verbatim;
+  request timeouts are at least the agent's time limit (stream replay sends nothing before generation ends).
+- run: one recorded command (installed_compat), `claude --print --output-format=stream-json --verbose`,
+  stdin from /dev/null, events to agent/claude-code.txt, session to agent/sessions; --max-turns for max_turns;
+  no ATIF trajectory (the model server's capture holds the rollout).
+
+failure_classes.claude_code_end_flags reads the stream-json events (replies by message id, synthetic API-error
+messages skipped; terminal_reason prompt_too_long or a context-length result text) with the rules shared as
+_context_end_flags; app.py uses it when the trial has claude-code.txt and no flags file. README: Claude Code in
+"Agents inside the sandbox".
+
+Behaviour of Claude Code 2.1.326 measured against a stub of the Gym endpoint (rl-infra
+experiments/claude-code-probe), both profiles: only POST /v1/messages, no side calls, no connections outside
+ANTHROPIC_BASE_URL; one root, system prompt and tools identical on every call; tool results never rewritten;
+no retry on 529; --max-turns ends with error_max_turns without another call; a 400 "prompt is too long" ends
+the episode (terminal_reason prompt_too_long). Tool calls echo as Claude Code parsed them (Edit's
+replace_all default filled in, a string timeout turned into a number), which breaks the lineage fingerprint
+until the next patch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ responses_api_agents/harbor_agent/README.md   |  60 ++-
+ responses_api_agents/harbor_agent/app.py      |   9 +
+ .../custom_agents/claude_code_nemo_gym.py     | 309 ++++++++++++++
+ .../test_claude_code_nemo_gym.py              | 389 ++++++++++++++++++
+ .../harbor_agent/failure_classes.py           |  64 +++
+ .../harbor_agent/tests/test_app.py            |  45 ++
+ .../tests/test_failure_classes.py             | 135 ++++++
+ 7 files changed, 1005 insertions(+), 6 deletions(-)
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py
+ create mode 100644 responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py
+
+diff --git a/responses_api_agents/harbor_agent/README.md b/responses_api_agents/harbor_agent/README.md
+index 45e33b09..a7145c5f 100644
+--- a/responses_api_agents/harbor_agent/README.md
++++ b/responses_api_agents/harbor_agent/README.md
+@@ -474,22 +474,23 @@ policy:
+       enable_chunked_prefill: false     # Disable chunked prefill for stability
+ ```
+ 
+-### Agents inside the sandbox (OpenCode, pi, Hermes, Antigravity CLI, mini-swe-agent)
++### Agents inside the sandbox (OpenCode, pi, Hermes, Antigravity CLI, Claude Code, mini-swe-agent)
+ 
+ Terminus-2 runs in the Harbor process and returns its tokens itself (`collect_rollout_details`). An agent that
+-runs *inside* the task sandbox, such as OpenCode, pi or mini-swe-agent, needs three things instead:
++runs *inside* the task sandbox, such as OpenCode, pi, Claude Code or mini-swe-agent, needs three things instead:
+ 
+ 1. **An adapter** that points the agent at the Gym model server: `harbor_agent_import_path`
+    `responses_api_agents.harbor_agent.custom_agents.opencode_nemo_gym:OpenCodeNemoGym`,
+-   `...pi_nemo_gym:PiNemoGym`, `...hermes_nemo_gym:HermesNemoGym` or `...mini_swe_agent_nemo_gym:MiniSweAgentNemoGym`. harbor_agent passes the rollout's model URL as `api_base`.
++   `...pi_nemo_gym:PiNemoGym`, `...hermes_nemo_gym:HermesNemoGym`, `...claude_code_nemo_gym:ClaudeCodeNemoGym` or
++   `...mini_swe_agent_nemo_gym:MiniSweAgentNemoGym`. harbor_agent passes the rollout's model URL as `api_base`.
+ 2. **A model server the sandbox can reach.** `harbor_model_base_url` sets the root of that URL as seen from the
+    sandbox (harbor_agent appends the rollout prefix and `/v1`). If sandboxes cannot open connections to the
+    training nodes, use the per-sandbox model tunnel below and set `harbor_model_base_url: http://127.0.0.1:8000`.
+-3. **Token capture at the model endpoint.** OpenCode and pi write no trajectory with token IDs, so the training tokens
++3. **Token capture at the model endpoint.** OpenCode, pi and Claude Code write no trajectory with token IDs, so the training tokens
+    can only come from Gym's capture: the run-level `token_id_capture.enabled` plus the agent's `token_id_capture`
+    (or `token_id_capture.all_agents`). NeMo RL's single-controller entrypoint turns both on with
+-   `token_capture.enabled: true`. Without capture, a rollout without output items is masked, which for OpenCode
+-   and pi is every rollout.
++   `token_capture.enabled: true`. Without capture, a rollout without output items is masked, which for OpenCode,
++   pi and Claude Code is every rollout.
+ 
+ Under capture, a rollout whose calls form more than one conversation is masked (no single chain to rebuild it
+ from). The OpenCode adapter therefore turns off every call besides the main loop (session title, sub-agents,
+@@ -689,6 +690,53 @@ harbor_agent_kwargs:
+ Logs: the CLI's `--output-format stream-json` events in `agent/antigravity.txt`, its stderr (the `AGY_ERROR: {...}`
+ line of a failed run) in `agent/antigravity-stderr.txt`, its own log and transcripts in `agent/antigravity/`.
+ 
++**Claude Code** (Anthropic's CLI, closed source; `ClaudeCodeNemoGym`): the native release binary (linux-x64, glibc) is
++mounted read-only into every sandbox by the sandbox platform, an image volume at
++`/opt/rl-tools/claude-code/<version>/claude` (`claude_bin`); setup only checks it (the mounted mode of the other
++adapters), nothing is uploaded, and the sandbox needs no internet, curl or Node. Claude Code speaks Anthropic
++Messages: `ANTHROPIC_BASE_URL` is `api_base` without its `/v1`, and every Gym model server serves `/v1/messages`
++(also under the capture prefix). The run is `claude --print --output-format=stream-json --verbose` with the tools
++`Bash`, `Read`, `Edit`, `Write`, `Glob`, `Grep`; events go to `agent/claude-code.txt`, the session to
++`agent/sessions` (`CLAUDE_CONFIG_DIR`). For capture the adapter turns off compaction, retries, the non-streaming
++fallback, sub-agents and web tools (denied), MCP servers, the task repository's settings, hooks and commands,
++prompt suggestions, background tasks, prompt caching and the attribution block, and passes
++`--system-prompt-snapshot on` so the system prompt of the first call is resent verbatim; request timeouts are at
++least the agent's time limit (stream replay sends nothing before generation ends). Every model tier and the
++sub-agent model resolve to the policy, so a stray side call is still visible in the capture. Claude Code sends no
++sampling parameters: use `sampling_overrides`. `max_turns` is the CLI's own `--max-turns`; Claude Code exits 1
++after an error (`result` event with `is_error`); the failure classes read `agent/claude-code.txt`. Behaviour was
++measured with rl-infra's `experiments/claude-code-probe` for the pinned version: one chain per rollout, no calls
++besides `POST /v1/messages`, no rewritten tool results. Tool calls echo as Claude Code parsed them (schema
++defaults filled in, numbers given as strings converted), which the capture's fingerprint has to allow for.
++
++```yaml
++harbor_agent_name: null
++harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.claude_code_nemo_gym:ClaudeCodeNemoGym"
++harbor_model_base_url: http://127.0.0.1:8000        # the tunnel's sandbox end
++harbor_agent_kwargs:
++  version: 2.1.326
++  claude_bin: /opt/rl-tools/claude-code/2.1.326/claude   # the mounted binary
++  claude_timeout_sec: 1740                          # below harbor_agent_max_timeout, so the verifier still runs
++  max_turns: 100
++  model_info:
++    max_input_tokens: ${policy.max_total_sequence_length}
++    max_output_tokens: ${policy.generation.max_new_tokens}
++```
++
++| Option | Default | Meaning |
++|---|---|---|
++| `version` | `2.1.326` | Claude Code release. Flags and environment were probed against this release; another one needs a new image and the probe again. |
++| `claude_bin` | required | Absolute path of the mounted `claude` in the sandbox (e.g. `/opt/rl-tools/claude-code/2.1.326/claude`). Setup fails, as a failed install, when it is missing or not executable, and logs its `--version`. |
++| `claude_timeout_sec` | none | Claude Code is ended with exit 124 after this, so its log and exit status are recorded before Harbor's agent timeout. |
++| `claude_workdir` | none | Absolute path Claude Code runs in (created if missing); unset = the image's working directory. |
++| `claude_profile` | `default` | `default`: Claude Code's own system prompt and tool schemas. `bare`: `--bare`, a minimal system prompt. |
++| `claude_tools` | `Bash,Read,Edit,Write,Glob,Grep` | Built-in tools offered (`--tools`). |
++| `claude_settings` | `{}` | Deep-merged last into the `--settings` JSON; `null` deletes a key. |
++| `claude_env` | `{}` | Deep-merged last into the CLI's environment; `null` deletes a variable. |
++| `claude_debug` | `false` | Debug log to `agent/sessions/debug.log`. |
++| `max_turns` | none | `--max-turns`. |
++| `model_info` | `{}` | `max_input_tokens` / `max_output_tokens`: `CLAUDE_CODE_MAX_CONTEXT_TOKENS` / `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, and the context limit for failure classes. |
++
+ **Per-sandbox model tunnel** (`harbor_environment_kwargs.model_tunnel`, `NemoGymSandboxEnvironment`): for clusters
+ where sandboxes cannot reach the training nodes but the node reaches the sandbox through the provider's endpoint
+ (e.g. OpenSandbox's proxy or gateway, WebSockets included). At every start the environment uploads
+diff --git a/responses_api_agents/harbor_agent/app.py b/responses_api_agents/harbor_agent/app.py
+index 6d509895..fdcbe512 100644
+--- a/responses_api_agents/harbor_agent/app.py
++++ b/responses_api_agents/harbor_agent/app.py
+@@ -50,6 +50,7 @@ from nemo_gym.openai_utils import (
+ from responses_api_agents.harbor_agent.failure_classes import (
+     antigravity_end_flags,
+     classify_rollout,
++    claude_code_end_flags,
+     hermes_end_flags,
+     opencode_end_flags,
+     pi_end_flags,
+@@ -178,6 +179,8 @@ _PI_LOG = "pi.txt"
+ _HERMES_AGENT_LOG = "hermes/agent.log"
+ # The Antigravity CLI's --output-format stream-json events (AntigravityNemoGym)
+ _ANTIGRAVITY_LOG = "antigravity.txt"
++# Claude Code's `--output-format=stream-json` events in the trial's agent dir (ClaudeCodeNemoGym, Harbor's layout).
++_CLAUDE_CODE_LOG = "claude-code.txt"
+ 
+ 
+ def _exception_type(trial_result: Optional[dict]) -> Optional[str]:
+@@ -438,6 +441,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
+                     pi_log = trial_dir / "agent" / _PI_LOG
+                     hermes_log = trial_dir / "agent" / _HERMES_AGENT_LOG
+                     antigravity_log = trial_dir / "agent" / _ANTIGRAVITY_LOG
++                    claude_code_log = trial_dir / "agent" / _CLAUDE_CODE_LOG
+                     if flags_path.exists():
+                         flags = json.loads(flags_path.read_text())
+                     elif opencode_log.exists():
+@@ -456,6 +460,11 @@ class HarborAgent(SimpleResponsesAPIAgent):
+                         flags = antigravity_end_flags(
+                             antigravity_log.read_text(errors="replace"), self._agent_context_limit()
+                         )
++                    elif claude_code_log.exists():
++                        # nor does Claude Code; it ends on the endpoint's 400 for an overflow without retrying
++                        flags = claude_code_end_flags(
++                            claude_code_log.read_text(errors="replace"), self._agent_context_limit()
++                        )
+                     else:
+                         flags = {}
+                     return (
+diff --git a/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py
+new file mode 100644
+index 00000000..75df58d2
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py
+@@ -0,0 +1,309 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Harbor's installed Claude Code agent, pointed at a NeMo Gym model server over Anthropic Messages.
++
++Harbor's own ClaudeCode installs the CLI in the sandbox with Anthropic's bootstrap script or npm (it needs curl,
++bash, Node.js, npm, procps and internet in the image) and raises when the CLI exits non-zero. This subclass runs
++the pinned native release binary that the sandbox platform mounts read-only into every sandbox (an image volume at
++/opt/rl-tools/claude-code/<version>/claude, `claude_bin`; setup only checks it), through `installed_compat` like
++PiNemoGym and OpenCodeNemoGym: one recorded command, the exit status written down instead of raised. Nothing is
++uploaded, and the sandbox needs no internet, curl or Node.
++
++Claude Code speaks only Anthropic Messages: it posts to `ANTHROPIC_BASE_URL` + `/v1/messages`. Every Gym model
++server serves that route (nemo_gym/base_responses_api_model.py, AnthropicConverter to Responses), also under a
++rollout's capture prefix, so ANTHROPIC_BASE_URL is harbor_agent's `api_base` without its trailing `/v1`.
++
++Under token capture a rollout is usable only if all its model calls form one chain whose system prompt and tool
++list stay byte-stable, so the configuration keeps Claude Code to its main loop: no compaction, retries, non-streaming
++fallback, sub-agents, web tools, MCP servers, skills, slash commands, prompt suggestions or background tasks; the
++system prompt is recorded on the first call and resent verbatim (`--system-prompt-snapshot on`, which `--bare` would
++otherwise turn off); the attribution block, prompt-cache markers and experimental betas are off. Every request
++timeout is at or above the agent's own time limit, because under stream replay the model server sends no byte
++before generation ends. Sampling parameters come from the Gym model server's `sampling_overrides`.
++
++Claude Code is closed source: flags and environment variables below were checked by their effect on the requests
++it sends, with rl-infra's experiments/claude-code-probe (a stub of the Gym endpoint), for the version pinned here.
++Another version needs the probe again.
++
++The CLI runs inside the task sandbox, so `api_base` must be reachable from there (harbor_agent's
++`harbor_model_base_url`, e.g. the per-sandbox model tunnel). The adapter writes no ATIF trajectory: for training the
++tokens come from model-server capture. The stream-json event log goes to `/logs/agent/claude-code.txt`
++(failure_classes.claude_code_end_flags reads it), the session to `/logs/agent/sessions` (CLAUDE_CONFIG_DIR).
++"""
++
++import json
++import re
++import shlex
++from typing import Any, Mapping
++
++from harbor.agents.installed.base import with_prompt_template
++from harbor.agents.installed.claude_code import ClaudeCode
++from harbor.environments.base import BaseEnvironment
++from harbor.models.agent.context import AgentContext
++
++from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    PIPEFAIL_IF_SUPPORTED,
++    TIMEOUT_KILL_AFTER_SEC,
++    ExecInput,
++    check_mounted_binary,
++    deep_merge,
++    drop_shared_kwargs,
++    kwargs_for_harbor_options,
++    run_commands,
++)
++
++
++# Gym's model server replaces the request's model with its own (vllm_model/app.py); the policy's name may be a path.
++MODEL_ID = "policy"
++# Every model tier Claude Code may pick resolves to the policy, so a stray side call still reaches the model server
++# (and is then visible as a second root in the capture).
++MODEL_ENV_VARS = (
++    "ANTHROPIC_MODEL",
++    "ANTHROPIC_SMALL_FAST_MODEL",
++    "ANTHROPIC_DEFAULT_OPUS_MODEL",
++    "ANTHROPIC_DEFAULT_SONNET_MODEL",
++    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
++    "ANTHROPIC_DEFAULT_FABLE_MODEL",
++    "CLAUDE_CODE_SUBAGENT_MODEL",
++)
++
++# Release whose flags and environment this adapter was probed against.
++DEFAULT_VERSION = "2.1.326"
++
++LOG_FILE = "/logs/agent/claude-code.txt"  # Harbor's ClaudeCode layout
++CONFIG_DIR = "/logs/agent/sessions"  # CLAUDE_CONFIG_DIR, Harbor's layout; the session JSONL lands under projects/
++
++PROFILES = ("default", "bare")
++# Built-in tools offered to the model (--tools); the rest of the default set (sub-agents, web, notebooks, todo and
++# plan tools, ...) is not offered at all.
++DEFAULT_TOOLS = ("Bash", "Read", "Edit", "Write", "Glob", "Grep")
++# Denied as well, in case a version brings one back into a restricted set: each would start calls outside the
++# main loop (a sub-agent) or reach the internet.
++DISALLOWED_TOOLS = ("Task", "Agent", "WebFetch", "WebSearch")
++
++_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+-]*$")
++
++
++class ClaudeCodeNemoGym(ClaudeCode):
++    @classmethod
++    def preflight(cls, kwargs: dict[str, Any] | None = None, env: Mapping[str, str] | None = None) -> None:
++        # Harbor 0.25 checks the config's kwargs before any trial (Job.create); ours are taken by __init__
++        super().preflight(kwargs=kwargs_for_harbor_options(cls, kwargs), env=env)
++
++    @classmethod
++    def check_model_credentials(cls, connection, *, kwargs, env, explicit_env=None) -> None:
++        # The model server takes any key; Harbor's Anthropic credential rules (API key, OAuth) do not apply.
++        return None
++
++    def __init__(
++        self,
++        *args: Any,
++        api_base: str | None = None,
++        api_key: str = "EMPTY",
++        responses_create_params: dict[str, Any] | None = None,
++        max_turns: int | None = None,
++        model_info: dict[str, Any] | None = None,
++        claude_bin: str | None = None,
++        claude_timeout_sec: int | None = None,
++        claude_workdir: str | None = None,
++        claude_profile: str = "default",
++        claude_tools: str | None = None,
++        claude_settings: dict[str, Any] | None = None,
++        claude_env: dict[str, Any] | None = None,
++        claude_debug: bool = False,
++        **kwargs: Any,
++    ) -> None:
++        # Harbor's base keeps `version` (the Claude Code release).
++        super().__init__(*args, **drop_shared_kwargs(kwargs))
++        if not api_base:
++            raise ValueError("ClaudeCodeNemoGym needs api_base (harbor_agent passes the model server URL)")
++        if claude_timeout_sec is not None and int(claude_timeout_sec) <= 0:
++            raise ValueError(f"claude_timeout_sec must be positive, got {claude_timeout_sec!r}")
++        if claude_profile not in PROFILES:
++            raise ValueError(f"claude_profile must be one of {PROFILES}, got {claude_profile!r}")
++        if self._version is None:
++            self._version = DEFAULT_VERSION
++        if not _VERSION_RE.match(self._version):
++            raise ValueError(f"invalid Claude Code version {self._version!r}")
++        if claude_workdir is not None and not str(claude_workdir).startswith("/"):
++            raise ValueError(f"claude_workdir must be an absolute path, got {claude_workdir!r}")
++        if not str(claude_bin or "").startswith("/"):
++            raise ValueError(
++                "ClaudeCodeNemoGym needs claude_bin as an absolute path (the mounted binary, e.g. "
++                f"/opt/rl-tools/claude-code/<version>/claude), got {claude_bin!r}"
++            )
++        self._claude_bin = str(claude_bin)
++        self._api_base = api_base
++        self._api_key = api_key
++        self._responses_create_params = responses_create_params or {}
++        self._max_turns = int(max_turns) if max_turns else None
++        self._model_info = model_info or {}
++        self._timeout_sec = int(claude_timeout_sec) if claude_timeout_sec is not None else None
++        self._workdir = claude_workdir
++        self._profile = claude_profile
++        self._tools = claude_tools if claude_tools is not None else ",".join(DEFAULT_TOOLS)
++        self._settings_overlay = claude_settings or {}
++        self._env_overlay = claude_env or {}
++        self._debug = bool(claude_debug)
++
++    @staticmethod
++    def name() -> str:
++        return "claude-code-nemo-gym"
++
++    # --- install -------------------------------------------------------------------------------
++
++    async def install(self, environment: BaseEnvironment) -> None:
++        # the sandbox platform mounts the binary (read-only); a missing one fails setup like a failed install
++        await check_mounted_binary(self, environment, "claude-code", self._claude_bin)
++
++    # --- configuration -------------------------------------------------------------------------
++
++    def model_limits(self) -> dict[str, int]:
++        """Context window and per-reply output limit from Terminus-2-style `model_info` (empty when unknown).
++
++        `max_input_tokens` is the whole context window in our overlays (max_total_sequence_length), as for
++        Terminus-2; the output limit is additionally capped by the request's max_output_tokens.
++        """
++        context = self._model_info.get("max_input_tokens") or self._model_info.get("max_tokens")
++        if not context:
++            return {}
++        output = self._model_info.get("max_output_tokens") or context
++        request_cap = self._responses_create_params.get("max_output_tokens")
++        if request_cap:
++            output = min(int(output), int(request_cap))
++        return {"context": int(context), "output": int(output)}
++
++    def request_timeout_ms(self) -> int:
++        """Claude Code's API request timeout: at least the agent's own time limit (one turn may take all of it,
++        and under stream replay nothing arrives before generation ends)."""
++        return max(self._timeout_sec or 0, 3600) * 1000
++
++    def settings_json(self) -> dict[str, Any]:
++        settings: dict[str, Any] = {
++            # threshold compaction is a summary call under another prompt (and rewrites the history)
++            "autoCompactEnabled": False,
++            # no co-author trailer or attribution text in commits and PRs the agent writes
++            "includeCoAuthoredBy": False,
++            "permissions": {"deny": list(DISALLOWED_TOOLS)},
++        }
++        return deep_merge(settings, self._settings_overlay)
++
++    def claude_env(self) -> dict[str, str]:
++        timeout_ms = str(self.request_timeout_ms())
++        env: dict[str, Any] = {
++            # --- the endpoint: Claude Code appends /v1/messages itself
++            "ANTHROPIC_BASE_URL": self._api_base.removesuffix("/").removesuffix("/v1"),
++            # x-api-key; under --bare the only credential Claude Code reads. The server takes any key.
++            "ANTHROPIC_API_KEY": self._api_key,
++            **{name: MODEL_ID for name in MODEL_ENV_VARS},
++            # --- one chain of calls per rollout
++            "DISABLE_COMPACT": "1",
++            "DISABLE_AUTO_COMPACT": "1",
++            # a retry or a non-streaming fallback is a second call for the same turn
++            "CLAUDE_CODE_MAX_RETRIES": "0",
++            "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
++            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
++            "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": "false",
++            "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
++            # a per-request block in the system prompt would change it on every call
++            "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
++            # --- request shape
++            "DISABLE_PROMPT_CACHING": "1",
++            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
++            "DISABLE_INTERLEAVED_THINKING": "1",
++            # the policy's server owns reasoning; Claude Code asks for no thinking budget
++            "MAX_THINKING_TOKENS": "0",
++            # --- silent calls under stream replay
++            "API_TIMEOUT_MS": timeout_ms,
++            "CLAUDE_STREAM_IDLE_TIMEOUT_MS": timeout_ms,
++            # --- isolation: no traffic to Anthropic, no updates, no feature flags
++            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
++            "DISABLE_TELEMETRY": "1",
++            "DISABLE_ERROR_REPORTING": "1",
++            "DISABLE_AUTOUPDATER": "1",
++            "CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1",
++            # bypassPermissions as root (Harbor sets it too)
++            "IS_SANDBOX": "1",
++            "CLAUDE_CONFIG_DIR": CONFIG_DIR,
++        }
++        limits = self.model_limits()
++        if limits:
++            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(limits["output"])
++            # otherwise Claude Code assumes its own model's window for an unknown model name
++            env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(limits["context"])
++        env = deep_merge(env, self._env_overlay)
++        return {key: str(value) for key, value in env.items()}
++
++    # --- run -----------------------------------------------------------------------------------
++
++    def claude_argv(self, instruction: str) -> list[str]:
++        argv: list[str] = []
++        if self._timeout_sec is not None:
++            # Ends Claude Code before Harbor's agent timeout so the command's return code is recorded.
++            argv += ["timeout", "-k", str(TIMEOUT_KILL_AFTER_SEC), str(self._timeout_sec)]
++        argv += [
++            self._claude_bin,
++            "--print",
++            "--output-format=stream-json",
++            # stream-json in print mode requires --verbose
++            "--verbose",
++            "--permission-mode=bypassPermissions",
++            "--tools",
++            self._tools,
++            "--disallowed-tools",
++            ",".join(DISALLOWED_TOOLS),
++            # no MCP servers, and none of the task repository's settings, hooks, skills or commands
++            "--strict-mcp-config",
++            "--setting-sources",
++            "user",
++            "--disable-slash-commands",
++            "--prompt-suggestions",
++            "false",
++            # the system prompt of the first call is resent verbatim (the capture's envelope)
++            "--system-prompt-snapshot",
++            "on",
++            "--settings",
++            json.dumps(self.settings_json(), separators=(",", ":")),
++        ]
++        if self._profile == "bare":
++            argv.append("--bare")
++        if self._max_turns:
++            argv += ["--max-turns", str(self._max_turns)]
++        if self._debug:
++            argv += ["--debug-file", f"{CONFIG_DIR}/debug.log"]
++        # "--": an instruction starting with "-" stays the prompt
++        argv += ["--", instruction]
++        return argv
++
++    def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
++        # stdin from /dev/null: the sandbox exec leaves it open, and with a non-TTY stdin the CLI would wait for it.
++        # pipefail keeps Claude Code's exit status (e.g. 124 from timeout) instead of tee's.
++        run = f"{shlex.join(self.claude_argv(instruction))} 2>&1 </dev/null | tee {shlex.quote(LOG_FILE)}"
++        command = PIPEFAIL_IF_SUPPORTED + f"mkdir -p {shlex.quote(CONFIG_DIR)} && {run}"
++        if self._workdir:
++            # Claude Code's cwd is its project (and in its system prompt); tasks may expect the agent to create it.
++            # If that fails, it still runs in the exec's cwd.
++            workdir = shlex.quote(self._workdir)
++            command = f"mkdir -p {workdir} && cd {workdir}; {command}"
++        return [ExecInput(command=command, env=self.claude_env())]
++
++    @with_prompt_template
++    async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
++        await run_commands(self, environment, self.create_run_agent_commands(instruction))
++
++    def populate_context_post_run(self, context: AgentContext) -> None:
++        # Harbor's ClaudeCode converts its session into an ATIF trajectory.json, which harbor_agent would turn into
++        # output items; as for PiNemoGym, the model server's capture holds the rollout instead.
++        pass
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py
+new file mode 100644
+index 00000000..1970cf68
+--- /dev/null
++++ b/responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py
+@@ -0,0 +1,389 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++import json
++import os
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++
++
++pytest.importorskip("harbor")
++
++from responses_api_agents.harbor_agent.custom_agents import claude_code_nemo_gym as mod  # noqa: E402
++from responses_api_agents.harbor_agent.custom_agents.claude_code_nemo_gym import ClaudeCodeNemoGym  # noqa: E402
++
++
++API_BASE = "http://127.0.0.1:8000/ng-rollout/3-1/training-token-capture/v1"
++# a policy model name as NeMo-RL passes it: a path (vllm_model replaces the request's model with its own)
++MODEL = "/scratch/models/chonk-sft-v0.2"
++MODEL_INFO = {"max_input_tokens": 65536, "max_output_tokens": 16384}
++VERSION = "2.1.326"
++needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
++
++
++# the agent-image-volumes mount (rl-tools/claude-code), as claude-code-sc.yaml sets claude_bin
++BIN = f"/opt/rl-tools/claude-code/{VERSION}/claude"
++
++
++def _agent(tmp_path: Path, **kwargs) -> ClaudeCodeNemoGym:
++    kwargs.setdefault("claude_bin", BIN)
++    return ClaudeCodeNemoGym(logs_dir=tmp_path, model_name=MODEL, api_base=API_BASE, **kwargs)
++
++
++def _command(agent: ClaudeCodeNemoGym, instruction: str = "x"):
++    (cmd,) = agent.create_run_agent_commands(instruction)
++    return cmd
++
++
++def test_requires_api_base(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="api_base"):
++        ClaudeCodeNemoGym(logs_dir=tmp_path, model_name=MODEL)
++
++
++# --- environment and settings --------------------------------------------------------------------------
++
++
++def test_env_points_claude_code_at_the_model_server(tmp_path: Path) -> None:
++    env = _agent(tmp_path).claude_env()
++    # Claude Code appends /v1/messages itself
++    assert env["ANTHROPIC_BASE_URL"] == API_BASE.removesuffix("/v1")
++    assert env["ANTHROPIC_API_KEY"] == "EMPTY"
++    # every tier resolves to the policy, so a stray side call still reaches the model server
++    assert {name: env[name] for name in mod.MODEL_ENV_VARS} == {name: mod.MODEL_ID for name in mod.MODEL_ENV_VARS}
++    assert env["CLAUDE_CONFIG_DIR"] == mod.CONFIG_DIR
++    assert env["IS_SANDBOX"] == "1"
++
++
++def test_env_keeps_claude_code_to_one_chain(tmp_path: Path) -> None:
++    """Each of these was a second call or a changed history in the probe (rl-infra experiments/claude-code-probe)."""
++    env = _agent(tmp_path).claude_env()
++    for name, value in {
++        "DISABLE_COMPACT": "1",
++        "DISABLE_AUTO_COMPACT": "1",
++        "CLAUDE_CODE_MAX_RETRIES": "0",
++        "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
++        "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
++        "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
++        "DISABLE_PROMPT_CACHING": "1",
++        "MAX_THINKING_TOKENS": "0",
++        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
++        "DISABLE_TELEMETRY": "1",
++        "DISABLE_AUTOUPDATER": "1",
++    }.items():
++        assert env[name] == value, name
++
++
++def test_request_timeouts_are_at_least_the_agent_time_limit(tmp_path: Path) -> None:
++    # under stream replay the model server sends nothing before generation ends
++    assert _agent(tmp_path, claude_timeout_sec=7200).claude_env()["API_TIMEOUT_MS"] == "7200000"
++    assert _agent(tmp_path, claude_timeout_sec=870).claude_env()["API_TIMEOUT_MS"] == "3600000"
++    env = _agent(tmp_path).claude_env()
++    assert env["API_TIMEOUT_MS"] == env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == "3600000"
++
++
++def test_limits_from_model_info_capped_by_the_request(tmp_path: Path) -> None:
++    env = _agent(tmp_path, model_info=MODEL_INFO).claude_env()
++    assert (env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]) == ("16384", "65536")
++    env = _agent(tmp_path, model_info=MODEL_INFO, responses_create_params={"max_output_tokens": 6144}).claude_env()
++    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "6144"
++    env = _agent(tmp_path).claude_env()
++    assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in env and "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in env
++
++
++def test_env_overlay_is_deep_merged_last(tmp_path: Path) -> None:
++    env = _agent(
++        tmp_path, claude_env={"CLAUDE_CODE_MAX_RETRIES": 2, "DISABLE_TELEMETRY": None, "FOO": "bar"}
++    ).claude_env()
++    assert (env["CLAUDE_CODE_MAX_RETRIES"], env["FOO"]) == ("2", "bar")
++    assert "DISABLE_TELEMETRY" not in env
++
++
++def test_settings_switch_off_compaction_and_deny_sub_agents_and_web_tools(tmp_path: Path) -> None:
++    settings = _agent(tmp_path).settings_json()
++    assert settings["autoCompactEnabled"] is False
++    assert settings["includeCoAuthoredBy"] is False
++    assert set(settings["permissions"]["deny"]) == {"Task", "Agent", "WebFetch", "WebSearch"}
++    overlaid = _agent(tmp_path, claude_settings={"autoCompactEnabled": True, "permissions": {"allow": ["Bash"]}})
++    settings = overlaid.settings_json()
++    assert settings["autoCompactEnabled"] is True
++    assert settings["permissions"] == {"deny": list(mod.DISALLOWED_TOOLS), "allow": ["Bash"]}
++
++
++# --- the run command -------------------------------------------------------------------------------------
++
++
++def test_run_command(tmp_path: Path) -> None:
++    agent = _agent(tmp_path, max_turns=30, claude_timeout_sec=1740)
++    argv = agent.claude_argv("-fix it")
++    assert argv[:5] == ["timeout", "-k", "10", "1740", BIN]
++    for flag in (
++        "--print",
++        "--output-format=stream-json",
++        "--verbose",
++        "--permission-mode=bypassPermissions",
++        "--strict-mcp-config",
++        "--disable-slash-commands",
++    ):
++        assert flag in argv
++    pairs = {argv[i]: argv[i + 1] for i in range(len(argv) - 1) if argv[i].startswith("--")}
++    assert pairs["--tools"] == "Bash,Read,Edit,Write,Glob,Grep"
++    assert pairs["--disallowed-tools"] == "Task,Agent,WebFetch,WebSearch"
++    assert pairs["--setting-sources"] == "user"
++    assert pairs["--prompt-suggestions"] == "false"
++    # the capture's envelope: the first call's system prompt is resent verbatim (off by default under --bare)
++    assert pairs["--system-prompt-snapshot"] == "on"
++    assert json.loads(pairs["--settings"]) == agent.settings_json()
++    assert pairs["--max-turns"] == "30"
++    assert "--bare" not in argv
++    # "--": an instruction starting with "-" stays the prompt
++    assert argv[-2:] == ["--", "-fix it"]
++    cmd = _command(agent, "-fix it")
++    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED)
++    assert cmd.command.endswith(f"2>&1 </dev/null | tee {mod.LOG_FILE}")
++    assert cmd.env == agent.claude_env()
++
++
++def test_bare_profile_and_debug_file(tmp_path: Path) -> None:
++    argv = _agent(tmp_path, claude_profile="bare", claude_debug=True).claude_argv("x")
++    assert "--bare" in argv
++    assert argv[argv.index("--debug-file") + 1] == f"{mod.CONFIG_DIR}/debug.log"
++    assert "--max-turns" not in argv and argv[0] == BIN
++
++
++@pytest.mark.parametrize(
++    "kwargs, match",
++    [
++        ({"claude_timeout_sec": 0}, "claude_timeout_sec"),
++        ({"claude_profile": "full"}, "claude_profile"),
++        ({"claude_workdir": "app"}, "absolute"),
++        ({"version": "2.1.326; rm -rf /"}, "version"),
++        ({"claude_bin": None}, "claude_bin"),
++        ({"claude_bin": "opt/rl-tools/claude-code/2.1.326/claude"}, "claude_bin"),
++    ],
++)
++def test_rejects_bad_kwargs(tmp_path: Path, kwargs: dict, match: str) -> None:
++    with pytest.raises(ValueError, match=match):
++        _agent(tmp_path, **kwargs)
++
++
++def _fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> Path:
++    """Points the adapter's pod paths (and _agent's claude_bin) into tmp_path and installs a fake claude there; returns
++    the log path."""
++    pod = tmp_path / "pod"
++    monkeypatch.setitem(globals(), "BIN", str(pod / "opt" / "claude"))
++    monkeypatch.setattr(mod, "CONFIG_DIR", str(pod / "logs" / "sessions"))
++    monkeypatch.setattr(mod, "LOG_FILE", str(pod / "logs" / "claude-code.txt"))
++    (pod / "opt").mkdir(parents=True)
++    (pod / "logs").mkdir(parents=True)
++    fake = pod / "opt" / "claude"
++    fake.write_text(body)
++    fake.chmod(0o755)
++    return pod / "logs" / "claude-code.txt"
++
++
++@needs_bash
++@pytest.mark.parametrize("timeout_sec", [None, 30])
++def test_run_command_in_bash_closes_stdin_and_keeps_the_exit_status(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_sec: int | None
++) -> None:
++    if timeout_sec and shutil.which("timeout") is None:
++        pytest.skip("needs coreutils timeout")
++    # Stands in for claude: reads stdin to EOF, prints its last two arguments and its config dir, exits 1 (as after
++    # an API error).
++    log = _fake_claude(
++        tmp_path,
++        monkeypatch,
++        '#!/bin/bash\nstdin=$(cat)\nn=$#\nprintf "%s\\n" "${@:n-1}"\necho "stdin=[$stdin]"\n'
++        'test -d "$CLAUDE_CONFIG_DIR" && echo config-dir\necho "key=$ANTHROPIC_API_KEY"\nexit 1\n',
++    )
++    cmd = _command(_agent(tmp_path, claude_timeout_sec=timeout_sec), "-fix it")
++    read_end, write_end = os.pipe()  # stdin left open, like the sandbox exec's
++    try:
++        proc = subprocess.run(
++            ["bash", "-c", cmd.command],
++            stdin=read_end,
++            capture_output=True,
++            text=True,
++            env={**os.environ, **cmd.env},
++            timeout=20,
++        )
++    finally:
++        os.close(read_end)
++        os.close(write_end)
++    assert proc.returncode == 1  # claude's status, not tee's 0
++    lines = log.read_text().splitlines()
++    assert lines == proc.stdout.splitlines()
++    assert lines == ["--", "-fix it", "stdin=[]", "config-dir", "key=EMPTY"]
++
++
++@pytest.mark.parametrize("shell", ["sh", "dash"])
++def test_run_command_starts_claude_in_a_posix_sh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str) -> None:
++    """The sandbox exec may use /bin/sh; a shell without pipefail must still run Claude Code."""
++    if shutil.which(shell) is None:
++        pytest.skip(f"needs {shell}")
++    log = _fake_claude(tmp_path, monkeypatch, "#!/bin/sh\necho started\nexit 3\n")
++    cmd = _command(_agent(tmp_path))
++    proc = subprocess.run(
++        [shell, "-c", cmd.command], capture_output=True, text=True, env={**os.environ, **cmd.env}, timeout=20
++    )
++    supports_pipefail = subprocess.run([shell, "-c", "set -o pipefail"], capture_output=True).returncode == 0
++    assert log.read_text().splitlines() == ["started"]
++    assert proc.returncode == (3 if supports_pipefail else 0)
++
++
++@needs_bash
++def test_run_command_starts_claude_in_the_created_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    log = _fake_claude(tmp_path, monkeypatch, "#!/bin/sh\npwd\n")
++    workdir = tmp_path / "does" / "not" / "exist yet"
++    cmd = _command(_agent(tmp_path, claude_workdir=str(workdir)))
++    proc = subprocess.run(
++        ["bash", "-c", cmd.command], cwd="/", capture_output=True, text=True, env={**os.environ, **cmd.env}, timeout=20
++    )
++    assert proc.returncode == 0
++    assert log.read_text().splitlines() == [str(workdir)]
++
++
++@pytest.mark.asyncio
++async def test_run_records_the_command_and_a_failed_exit_without_raising(tmp_path: Path) -> None:
++    from harbor.models.agent.context import AgentContext
++
++    agent = _agent(tmp_path, claude_timeout_sec=870)
++    env = _Env(return_code=124)
++    await agent.run("do it", env, AgentContext())
++    (call,) = env.calls
++    expected = _command(agent, "do it")
++    assert call["command"] == expected.command and call["env"] == expected.env
++    assert call["user"] is None  # the environment's default user, as for OpenCode and pi
++    assert (tmp_path / "command-0" / "return-code.txt").read_text() == "124"
++
++
++# --- install -----------------------------------------------------------------------------------------
++
++
++class _Env:
++    """Records exec/upload calls; every command exits with return_code."""
++
++    def __init__(self, return_code: int = 0) -> None:
++        self.calls: list[dict] = []
++        self.uploads: list[tuple[bytes, str]] = []
++        self.return_code = return_code
++        self.default_user = None
++
++    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
++        from harbor.environments.base import ExecResult
++
++        self.calls.append({"command": command, "cwd": cwd, "env": env, "timeout_sec": timeout_sec, "user": user})
++        return ExecResult(stdout="out", stderr=None, return_code=self.return_code)
++
++    async def upload_file(self, source_path, target_path):
++        self.uploads.append((Path(source_path).read_bytes(), target_path))
++
++
++@pytest.mark.asyncio
++async def test_install_only_checks_the_mounted_binary(tmp_path: Path) -> None:
++    agent = _agent(tmp_path)
++    env = _Env()
++    await agent.install(env)
++    # the check script (installed_compat.check_mounted_binary) is all that goes into the sandbox
++    ((script, target),) = env.uploads
++    assert target == "/installed-agent/install.sh"
++    assert f"bin={BIN}" in script.decode()
++    assert env.calls[-1]["command"] == "bash /installed-agent/install.sh"
++    assert env.calls[-1]["user"] == "root"
++
++
++@pytest.mark.asyncio
++async def test_install_fails_without_the_mounted_binary(tmp_path: Path) -> None:
++    with pytest.raises(RuntimeError, match="Agent setup failed"):
++        await _agent(tmp_path).install(_Env(return_code=1))
++
++
++def test_default_version() -> None:
++    assert mod.DEFAULT_VERSION == VERSION
++    agent = ClaudeCodeNemoGym(logs_dir=Path("/tmp"), model_name=MODEL, api_base=API_BASE, claude_bin=BIN)
++    assert agent._version == VERSION
++
++
++# --- Harbor 0.25 kwargs, credentials and trajectory -------------------------------------------------------
++
++
++def test_unknown_kwargs_still_fail(tmp_path: Path) -> None:
++    with pytest.raises(ValueError, match="Unknown option 'bogus'"):
++        _agent(tmp_path, bogus=1)
++
++
++def test_no_anthropic_credential_check() -> None:
++    # the model server takes any key; Harbor's ClaudeCode would ask for an Anthropic API key or OAuth token
++    assert ClaudeCodeNemoGym.check_model_credentials(None, kwargs={}, env={}) is None
++
++
++def test_writes_no_atif_trajectory(tmp_path: Path) -> None:
++    """Harbor's ClaudeCode converts its session into trajectory.json, which harbor_agent would turn into output
++    items; under token capture the model server rebuilds the rollout, as for OpenCode and pi."""
++    from harbor.models.agent.context import AgentContext
++
++    context = AgentContext()
++    _agent(tmp_path).populate_context_post_run(context)
++    assert not (tmp_path / "trajectory.json").exists()
++    assert context.is_empty()
++
++
++def test_preflight_accepts_the_kwargs_harbor_agent_passes() -> None:
++    kwargs = {
++        "api_base": API_BASE,
++        "responses_create_params": {"temperature": 1.0},
++        "temperature": 1.0,
++        "max_turns": 50,
++        "interleaved_thinking": False,
++        "model_info": MODEL_INFO,
++        "claude_bin": BIN,
++        "claude_timeout_sec": 870,
++        "claude_workdir": "/app",
++        "claude_profile": "bare",
++        "claude_settings": {"autoCompactEnabled": False},
++        "claude_env": {"FOO": "1"},
++        "version": VERSION,
++    }
++    ClaudeCodeNemoGym.preflight(kwargs=kwargs, env={})
++
++
++def test_preflight_still_rejects_an_unknown_option() -> None:
++    with pytest.raises(ValueError, match="Unknown option 'not_an_option'"):
++        ClaudeCodeNemoGym.preflight(kwargs={"api_base": API_BASE, "not_an_option": 1}, env={})
++
++
++def _training_yaml_kwargs() -> dict:
++    from omegaconf import OmegaConf
++
++    path = Path(__file__).parents[1] / "configs" / "harbor_agent_opensandbox_training.yaml"
++    cfg = OmegaConf.to_container(OmegaConf.load(path), resolve=False)
++    return cfg["harbor_agent"]["responses_api_agents"]["harbor_agent"]["harbor_agent_kwargs"]
++
++
++def test_init_and_preflight_accept_the_training_yaml_kwargs(tmp_path: Path) -> None:
++    """The Terminus-2 kwargs of Gym's training yaml reach every agent (job 5330618)."""
++    kwargs = {
++        **_training_yaml_kwargs(),
++        "max_consecutive_truncations": 8,
++        "truncation_retry": "resample",
++        "context_limit_truncation": "overflow",
++        "api_base": API_BASE,
++        "responses_create_params": {"temperature": 1.0},
++        "temperature": 1.0,
++    }
++    ClaudeCodeNemoGym.preflight(kwargs=kwargs, env={})
++    ClaudeCodeNemoGym(logs_dir=tmp_path, model_name=MODEL, claude_bin=BIN, **kwargs)
+diff --git a/responses_api_agents/harbor_agent/failure_classes.py b/responses_api_agents/harbor_agent/failure_classes.py
+index 02618706..168f9b64 100644
+--- a/responses_api_agents/harbor_agent/failure_classes.py
++++ b/responses_api_agents/harbor_agent/failure_classes.py
+@@ -437,6 +437,70 @@ def antigravity_end_flags(log_text: str, context_limit: Optional[int] = None) ->
+     return _context_end_flags("Antigravity", steps, overflow_error, context_limit)
+ 
+ 
++# Claude Code's own wording of a context overflow (its `result` text and synthetic error message), next to the vLLM
++# phrases of _CONTEXT_TEXT that its `result` repeats when the endpoint's 400 carries them.
++_CLAUDE_CODE_CONTEXT_TEXT = re.compile(r"prompt is too long", re.IGNORECASE)
++
++
++def claude_code_end_flags(log_text: str, context_limit: Optional[int] = None) -> dict[str, Any]:
++    """``agent_error_flags.json`` fields for a Claude Code episode that ended at the context limit, else ``{}``.
++
++    ``log_text`` is Claude Code's ``--print --output-format=stream-json --verbose`` output (one JSON event per line).
++    Each served reply appears as one ``assistant`` event per content block, all with the reply's ``message.id``,
++    ``stop_reason`` and ``usage`` (``input_tokens``, ``output_tokens``, cache fields); an API error appears as an
++    ``assistant`` event with ``is_api_error_message`` and model ``<synthetic>``, which is not a model call. The last
++    event is ``result``: ``terminal_reason`` (``prompt_too_long``, ``api_error``, ``max_turns``, ...), ``is_error``
++    and the ``result`` text. Claude Code exits 1 after an error. A context overflow shows up as:
++
++    - ``terminal_reason: prompt_too_long``, or an error ``result`` with a context-length text: the endpoint answered
++      the overflow with a 400 (Gym's Messages route does for its context-overflow placeholder), and Claude Code ended
++      the episode without retrying;
++    - the rules of ``opencode_end_flags`` on the replies (a last ``max_tokens`` reply without tokens; a last
++      ``max_tokens`` reply cut by the context ceiling).
++
++    Checked with rl-infra's experiments/claude-code-probe for Claude Code 2.1.326.
++    """
++    steps: list[tuple[str, int, int]] = []
++    seen: set[str] = set()
++    overflow_error: Optional[str] = None
++    for line in str(log_text or "").splitlines():
++        line = line.strip()
++        if not line.startswith("{"):
++            continue
++        try:
++            event = json.loads(line)
++        except ValueError:
++            continue
++        if not isinstance(event, dict):
++            continue
++        if event.get("type") == "result":
++            text = str(event.get("result") or "")
++            if overflow_error is None and (
++                event.get("terminal_reason") == "prompt_too_long"
++                or (event.get("is_error") and (_CONTEXT_TEXT.search(text) or _CLAUDE_CODE_CONTEXT_TEXT.search(text)))
++            ):
++                overflow_error = f"{event.get('terminal_reason') or 'error'}: {text}".strip()
++            continue
++        if event.get("type") != "assistant" or event.get("is_api_error_message"):
++            continue
++        message = event.get("message")
++        if not isinstance(message, dict) or message.get("model") == "<synthetic>":
++            continue
++        message_id = str(message.get("id") or "")
++        if message_id in seen:
++            continue  # the same reply, another content block
++        seen.add(message_id)
++        usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
++        prompt = (
++            _int(usage.get("input_tokens"))
++            + _int(usage.get("cache_read_input_tokens"))
++            + _int(usage.get("cache_creation_input_tokens"))
++        )
++        reason = "length" if message.get("stop_reason") == "max_tokens" else str(message.get("stop_reason") or "")
++        steps.append((reason, prompt, _int(usage.get("output_tokens"))))
++    return _context_end_flags("claude-code", steps, overflow_error, context_limit)
++
++
+ def classify_rollout(
+     trial_result: Optional[dict],
+     agent_error_flags: Optional[dict] = None,
+diff --git a/responses_api_agents/harbor_agent/tests/test_app.py b/responses_api_agents/harbor_agent/tests/test_app.py
+index 93c3d099..f6b66077 100644
+--- a/responses_api_agents/harbor_agent/tests/test_app.py
++++ b/responses_api_agents/harbor_agent/tests/test_app.py
+@@ -702,6 +702,51 @@ class TestApp:
+         assert dumped["failure_detail"].startswith("ContextLengthExceededError: Antigravity: agent executor error")
+         assert response.instance_config == {"mask_sample": True}
+ 
++    @pytest.mark.parametrize("mask_context_overflow", [True, False])
++    async def test_run_classifies_a_claude_code_context_overflow_and_masks_it_under_capture(
++        self, mask_context_overflow: bool
++    ):
++        # Claude Code writes no ATIF (ClaudeCodeNemoGym) and no agent_error_flags.json; its stream-json events are
++        # agent/claude-code.txt. The endpoint's 400 for an overflow ends it with terminal_reason prompt_too_long.
++        reply = {
++            "id": "chatcmpl-1",
++            "model": "policy",
++            "role": "assistant",
++            "content": [{"type": "tool_use"}],
++            "stop_reason": "tool_use",
++            "usage": {"input_tokens": 4691, "output_tokens": 80},
++        }
++        log = "\n".join(
++            [
++                json.dumps({"type": "assistant", "message": reply}),
++                json.dumps(
++                    {
++                        "type": "result",
++                        "is_error": True,
++                        "terminal_reason": "prompt_too_long",
++                        "result": "Prompt is too long",
++                    }
++                ),
++            ]
++        )
++        server = self._capture_server(
++            harbor_agent_name=None,
++            harbor_agent_import_path=(
++                "responses_api_agents.harbor_agent.custom_agents.claude_code_nemo_gym:ClaudeCodeNemoGym"
++            ),
++            harbor_mask_context_overflow=mask_context_overflow,
++        )
++        trial_result = {**DEFAULT_TRIAL_RESULT, "verifier_result": {"rewards": {"reward": 0.0}}}
++        with _harbor_run_mocks(trial_result=trial_result, agent_files={"claude-code.txt": log}):
++            response = await server.run(self._capture_request())
++
++        dumped = response.model_dump()
++        assert (dumped["failure_class"], dumped["failure_context_overflow"]) == ("context_overflow", 1)
++        assert (
++            dumped["failure_detail"] == "ContextLengthExceededError: claude-code: prompt_too_long: Prompt is too long"
++        )
++        assert response.instance_config == {"mask_sample": mask_context_overflow}
++
+     async def test_run_opencode_log_without_overflow_stays_ok(self):
+         log = json.dumps({"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": 5600, "output": 40}}})
+         server = self._capture_server(harbor_mask_context_overflow=True)
+diff --git a/responses_api_agents/harbor_agent/tests/test_failure_classes.py b/responses_api_agents/harbor_agent/tests/test_failure_classes.py
+index 23bbb232..2aa1bae9 100644
+--- a/responses_api_agents/harbor_agent/tests/test_failure_classes.py
++++ b/responses_api_agents/harbor_agent/tests/test_failure_classes.py
+@@ -23,6 +23,7 @@ from responses_api_agents.harbor_agent.failure_classes import (
+     FAILURE_CLASSES,
+     antigravity_end_flags,
+     classify_rollout,
++    claude_code_end_flags,
+     hermes_end_flags,
+     mask_secrets,
+     opencode_context_cut_margin,
+@@ -577,6 +578,140 @@ def test_pi_logs_without_a_context_overflow_give_no_flags(log, context_limit) ->
+     assert pi_end_flags(log, context_limit=context_limit) == {}
+ 
+ 
++# --- Claude Code: its `--output-format=stream-json --verbose` events (agent/claude-code.txt) ---------------------
++# Event shapes of Claude Code 2.1.326 as recorded by rl-infra's experiments/claude-code-probe: one `assistant` event per
++# content block of a served reply (all with the reply's id, stop_reason and usage); an API error as an `assistant`
++# event with is_api_error_message and model <synthetic>; a final `result` event.
++
++
++def _cc_reply(message_id: str, stop_reason: str, prompt: int, completion: int, blocks=("text", "tool_use")) -> str:
++    usage = {"input_tokens": prompt, "output_tokens": completion, "cache_read_input_tokens": 0}
++    return "\n".join(
++        json.dumps(
++            {
++                "type": "assistant",
++                "message": {
++                    "id": message_id,
++                    "model": "policy",
++                    "role": "assistant",
++                    "type": "message",
++                    "content": [{"type": block}],
++                    "stop_reason": stop_reason,
++                    "usage": usage,
++                },
++            }
++        )
++        for block in blocks
++    )
++
++
++def _cc_api_error(text: str, status: int) -> str:
++    message = {
++        "id": "1f15ca59-3800-423b-b1aa-6b60564365bd",
++        "model": "<synthetic>",
++        "role": "assistant",
++        "content": [{"type": "text", "text": text}],
++        "stop_reason": "stop_sequence",
++        "usage": {"input_tokens": 0, "output_tokens": 0},
++    }
++    return json.dumps(
++        {"type": "assistant", "message": message, "is_api_error_message": True, "api_error_status": status}
++    )
++
++
++def _cc_result(terminal_reason: str, result: str, is_error: bool, subtype: str = "success") -> str:
++    return json.dumps(
++        {
++            "type": "result",
++            "subtype": subtype,
++            "is_error": is_error,
++            "terminal_reason": terminal_reason,
++            "result": result,
++        }
++    )
++
++
++def _cc_log(*chunks: str) -> str:
++    # tool results come as `user` events between the replies; the parser does not read them
++    return "\n".join([json.dumps({"type": "system", "subtype": "init", "session_id": "s1"}), *chunks]) + "\n"
++
++
++_CC_TOOL_TURN = _cc_reply("chatcmpl-1", "tool_use", 4691, 80)
++
++
++def test_claude_code_prompt_too_long_is_a_context_overflow() -> None:
++    # the endpoint's 400 for an overflow: Claude Code ends at once (terminal_reason prompt_too_long), no retry
++    log = _cc_log(
++        _CC_TOOL_TURN,
++        _cc_api_error("Prompt is too long", 400),
++        _cc_result("prompt_too_long", "Prompt is too long", True),
++    )
++    flags = claude_code_end_flags(log, context_limit=65536)
++
++    assert (flags["answered_model_calls"], flags["prompt_over_context_limit"]) == (1, True)
++    failure = classify_rollout(_trial(), flags)
++    assert failure.failure_class == "context_overflow"
++    assert failure.detail == "ContextLengthExceededError: claude-code: prompt_too_long: Prompt is too long"
++
++
++def test_claude_code_vllm_context_text_in_an_error_result_is_a_context_overflow() -> None:
++    text = "API Error: 400 This model's maximum context length is 65536 tokens. However, you requested 70000 tokens"
++    flags = claude_code_end_flags(_cc_log(_CC_TOOL_TURN, _cc_result("api_error", text, True)), context_limit=None)
++
++    assert classify_rollout(_trial(), flags).failure_class == "context_overflow"
++
++
++def test_claude_code_counts_each_reply_once_and_skips_synthetic_messages() -> None:
++    # the reply cut by the context ceiling comes as two content-block events with the same id
++    log = _cc_log(
++        _CC_TOOL_TURN,
++        _cc_reply("chatcmpl-2", "max_tokens", 60000, 5536, blocks=("text", "tool_use")),
++        _cc_api_error("API Error: 529 Overloaded", 529),
++        _cc_result("api_error", "API Error: 529 Overloaded", True),
++    )
++    flags = claude_code_end_flags(log, context_limit=65536)
++
++    assert (flags["answered_model_calls"], flags["last_truncation_at_context_limit"]) == (2, True)
++    assert (
++        "reply cut by the context limit (prompt 60000 + completion 5536 of 65536); claude-code ended"
++        in (flags["end_message"])
++    )
++
++
++@pytest.mark.parametrize(
++    "log, context_limit",
++    [
++        pytest.param(
++            _cc_log(
++                _CC_TOOL_TURN, _cc_reply("chatcmpl-2", "end_turn", 5000, 40), _cc_result("completed", "Done", False)
++            ),
++            65536,
++            id="finished",
++        ),
++        # --max-turns: the run stops after a tool_use reply, without another model call
++        pytest.param(
++            _cc_log(_CC_TOOL_TURN, _cc_result("max_turns", "", True, subtype="error_max_turns")), 65536, id="max-turns"
++        ),
++        pytest.param(
++            _cc_log(
++                _CC_TOOL_TURN,
++                _cc_api_error("API Error: 529 Overloaded", 529),
++                _cc_result("api_error", "Overloaded", True),
++            ),
++            65536,
++            id="other-api-error",
++        ),
++        pytest.param(_cc_log(_cc_reply("chatcmpl-1", "max_tokens", 6000, 764)), 65536, id="length-room-left"),
++        pytest.param("", 65536, id="empty-log"),
++        pytest.param(
++            "{not json\n[1, 2]\n" + json.dumps({"type": "assistant", "message": "x"}) + "\n", 65536, id="junk"
++        ),
++    ],
++)
++def test_claude_code_logs_without_a_context_overflow_give_no_flags(log, context_limit) -> None:
++    assert claude_code_end_flags(log, context_limit=context_limit) == {}
++
++
+ # Hermes v0.23.6 agent.log lines, verbatim from runs against a scripted OpenAI-compatible server
+ # (agent/conversation_loop.py: a usage line per answered call, a "truncated" line before it for a length reply).
+ _HERMES_SID = "[local-c49296435023cdfa8b3d858fd38fdcaa75f9172d41c226181624eeea8dd811dc]"
+-- 
+2.43.0
+

@@ -58,7 +58,7 @@ index b21f7d9cd..f2ac2aea0 100644
  from contextlib import nullcontext
  from dataclasses import dataclass, fields
 -from typing import Any, Callable, Optional, TypeVar, cast
-+from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, cast
++from typing import Any, Callable, Optional, Sequence, TypeVar, cast
  
  import numpy as np
  import ray

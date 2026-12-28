@@ -1,0 +1,76 @@
+diff --git a/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py
+index 661811ce..61049588 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/claude_code_nemo_gym.py
+@@ -54,6 +54,7 @@ from harbor.environments.base import BaseEnvironment
+ from harbor.models.agent.context import AgentContext
+ 
+ from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    CPU_AFFINITY_PREFIX,
+     PIPEFAIL_IF_SUPPORTED,
+     TIMEOUT_KILL_AFTER_SEC,
+     ExecInput,
+@@ -243,6 +244,14 @@ class ClaudeCodeNemoGym(ClaudeCode):
+             # bypassPermissions as root (Harbor sets it too)
+             "IS_SANDBOX": "1",
+             "CLAUDE_CONFIG_DIR": CONFIG_DIR,
++            # --- gVisor: /proc/meminfo and nproc report the host (e.g. 251 GiB / 256 CPUs), not the pod's limits;
++            # Claude Code's native build is a Bun executable, so it gets OpenCode's Bun/JavaScriptCore heap and
++            # runtime thread-pool caps (with CPU_AFFINITY_PREFIX in the command)
++            "BUN_OPTIONS": "--smol",
++            "JSC_forceRAMSize": "134217728",
++            "JSC_gcMaxHeapSize": "268435456",
++            "UV_THREADPOOL_SIZE": "2",
++            "RAYON_NUM_THREADS": "2",
+         }
+         limits = self.model_limits()
+         if limits:
+@@ -295,9 +304,10 @@ class ClaudeCodeNemoGym(ClaudeCode):
+ 
+     def create_run_agent_commands(self, instruction: str) -> list[ExecInput]:
+         # stdin from /dev/null: the sandbox exec leaves it open, and with a non-TTY stdin the CLI would wait for it.
+-        # pipefail keeps Claude Code's exit status (e.g. 124 from timeout) instead of tee's.
++        # pipefail keeps Claude Code's exit status (e.g. 124 from timeout) instead of tee's. The CPU affinity prefix
++        # caps Bun/JSC thread pools under gVisor's host-wide CPU count.
+         run = f"{shlex.join(self.claude_argv(instruction))} 2>&1 </dev/null | tee {shlex.quote(LOG_FILE)}"
+-        command = PIPEFAIL_IF_SUPPORTED + f"mkdir -p {shlex.quote(CONFIG_DIR)} && {run}"
++        command = PIPEFAIL_IF_SUPPORTED + CPU_AFFINITY_PREFIX + f"mkdir -p {shlex.quote(CONFIG_DIR)} && {run}"
+         if self._workdir:
+             # Claude Code's cwd is its project (and in its system prompt); tasks may expect the agent to create it.
+             # If that fails, it still runs in the exec's cwd.
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py
+index fa7366e7..c24a2c05 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_claude_code_nemo_gym.py
+@@ -89,6 +89,22 @@ def test_env_keeps_claude_code_to_one_chain(tmp_path: Path) -> None:
+         assert env[name] == value, name
+ 
+ 
++def test_env_caps_bun_and_jsc_under_gvisor(tmp_path: Path) -> None:
++    """The native build is a Bun executable: under gVisor it would size its JSC heap and thread pools for the host,
++    so it gets OpenCode's caps (Gym 0065); claude_env can still change or drop each one."""
++    env = _agent(tmp_path).claude_env()
++    assert {k: env[k] for k in ("BUN_OPTIONS", "JSC_forceRAMSize", "JSC_gcMaxHeapSize", "UV_THREADPOOL_SIZE",
++                                "RAYON_NUM_THREADS")} == {
++        "BUN_OPTIONS": "--smol",
++        "JSC_forceRAMSize": "134217728",
++        "JSC_gcMaxHeapSize": "268435456",
++        "UV_THREADPOOL_SIZE": "2",
++        "RAYON_NUM_THREADS": "2",
++    }
++    env = _agent(tmp_path, claude_env={"JSC_gcMaxHeapSize": "536870912", "BUN_OPTIONS": None}).claude_env()
++    assert env["JSC_gcMaxHeapSize"] == "536870912" and "BUN_OPTIONS" not in env
++
++
+ def test_request_timeouts_are_at_least_the_agent_time_limit(tmp_path: Path) -> None:
+     # under stream replay the model server sends nothing before generation ends
+     assert _agent(tmp_path, claude_timeout_sec=7200).claude_env()["API_TIMEOUT_MS"] == "7200000"
+@@ -154,7 +170,7 @@ def test_run_command(tmp_path: Path) -> None:
+     # "--": an instruction starting with "-" stays the prompt
+     assert argv[-2:] == ["--", "-fix it"]
+     cmd = _command(agent, "-fix it")
+-    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED)
++    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED + mod.CPU_AFFINITY_PREFIX)
+     assert cmd.command.endswith(f"2>&1 </dev/null | tee {mod.LOG_FILE}")
+     assert cmd.env == agent.claude_env()
+ 
