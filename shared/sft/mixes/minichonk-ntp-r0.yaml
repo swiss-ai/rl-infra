@@ -1,0 +1,47 @@
+# NTP mix of round 0 of the interleaved RL/NTP rounds on MiniChonk (docs/interleaved-ntp.md): three parts.
+#   traces     on-policy: the rollouts of the round's three RL runs (STEM, tool use, code) from SFT iteration 4,440,
+#              correct and finished, at most 2 per prompt (backends/megatron-sft/setup/traces.sh); the reference part,
+#              read whole
+#   documents  pretraining text as Apertus 2 document messages, loss on the payload only: tranche_01 of the MegaChonk
+#              mixture, which MiniChonk's pretraining (tranche_00) did not read (setup/documents.sh)
+#   sft        off-policy: replay of MiniChonk's own SFT data (the chonk-sft-v0.2 staging run), its datasets in the
+#              shares of the SFT mix chonk-v0.2-minichonk (trained tokens)
+# Token ratio traces : documents : sft = 1 : 1 : 1 (`ratio`), loss weight 1 everywhere (`loss_weight`); both are the
+# knobs of the mix. A dataset that is not built yet stops mix.py. Build: bash backends/megatron-sft/setup/mix.sh
+# shared/sft/mixes/minichonk-ntp-r0.yaml; train: shared/sft/minichonk-ntp-r0.yaml.
+name: minichonk-ntp-r0
+seed: 42
+split: train
+seq_len: 16384
+validation: {split: validation, max_tokens: 4000000}
+reference: traces
+parts:
+  traces:
+    loss_weight: 1.0
+    source: ${SCRATCH}/megatron-sft/ntp/traces
+    datasets:
+      r0-stem: {}
+      r0-tool-use: {}
+      r0-code: {}
+  documents:
+    ratio: 1.0
+    loss_weight: 1.0
+    source: ${SCRATCH}/megatron-sft/ntp/documents
+    datasets:
+      tranche01-1b: {}
+  sft:
+    ratio: 1.0
+    loss_weight: 1.0
+    source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.2/tokenized
+    datasets:
+      stem__cold_start_sft_v2: {share: 4478394872}
+      code__all_swe_terminal_v1: {share: 4478406486}
+      tool_use__cold_start_sft_v1: {share: 4478394482}
+      lean__part1_verified_exception_v1: {share: 1275000508}
+      chat__personafactory_sft_v1: {share: 2691513912}
+      medical__cold_start_sft_v1: {share: 499739876}
+      instruction_following__if_sft_v2: {share: 258526190}
+      instruction_following__ifgym_prefix_30k_v1: {share: 219503908}
+      web_search__cold_start_sft_v1: {share: 73468212}
+      factuality__cold_start_sft_v1: {share: 57462088}
+      safety__safety_sft_30k_v1: {share: 52669944}

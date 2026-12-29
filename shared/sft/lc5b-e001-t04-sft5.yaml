@@ -1,0 +1,37 @@
+# E001 Stage 1 (T04): 5% SFT / 95% PT interleaved NTP on KDA 5B LC (recipes/sft/lc5b.yaml, T08 optimized 5B setup).
+# Trains 1 epoch over 56.0B tokens (53.2B PT + 2.8B SFT, ~8,901 steps, save_interval 100, loss_weight 1 everywhere)
+# using the pre-built zero-copy mix under /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/ntp-2p8b-sft05,
+# validating on all 11 SFT domains + held-out PT documents (12 named sets) and logging pretrain vs SFT loss share via
+# --log-dataset-loss-groups (Megatron-LM-MoE#166).
+#   bash backends/megatron-sft/config/check.sh shared/sft/lc5b-e001-t04-sft5.yaml
+#   RUN=lc5b-e001-t04-sft5 AUTO_REQUEUE=1 TOTAL_ITERS=<N> PARTITION=normal bash run.sh shared/sft/lc5b-e001-t04-sft5.yaml
+# Offline EMA comparisons (save_interval 100 per #1395; align EMA_END=8900 to drop 1-step tail):
+#   #1395 (~949 st):  EMA_ALPHA=0.10 EMA_START=5500 EMA_END=8900   (default; 35 ckpts = 3.6 tau)
+#   fixed (~500 st):  EMA_ALPHA=0.18 EMA_START=5500 EMA_END=8900
+#   tight (~9% run):  EMA_ALPHA=0.12 EMA_START=5500 EMA_END=8900
+recipe: recipes/sft/lc5b.yaml
+megatron_commit: c526ca224ffa8cf546a46b1953d56f120e97649e
+wandb_project: ap2-sft-ablations
+wandb_base_url: https://api.forge.coreweave.com
+nodes: 32
+job_time: "12:00:00"
+gbs: 48
+save_interval: 100
+data:
+  root: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/ntp-2p8b-sft05
+  glob: tokens
+  depth: 2
+  manifest: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/ntp-2p8b-sft05/datasets.txt
+  loss_mask: auto
+dataset_loss_groups:
+  - pretrain=glob:00_documents__*
+  - sft=rest
+validation:
+  mode: separate
+  root: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/val-v04-plus-docs
+  sets: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/val-v04-plus-docs/validation.txt
+  eval_interval: 300
+ema:
+  alpha: 0.1
+  start: 5500
+  stride: 1

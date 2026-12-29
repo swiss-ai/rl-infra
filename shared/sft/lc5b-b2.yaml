@@ -1,0 +1,33 @@
+# Arm B, stage 2 (SFT) of handover/lc5b-coldstart-plan.md: from the last iterate of stage 1 (run lc5b-b1, weights
+# only, a fresh optimizer state) on the SFT parts of shared/sft/mixes/lc5b-d20s5.yaml only (the 5B tokens of arm I),
+# with arm I's LR, loss and validation sets. Checkpoints every 50 steps, then an EMA (alpha 0.2 at a stride of 50
+# steps: a window of about 250 of about 1,400 steps, the share of arm I's window in its run).
+# base_iteration: the last iteration of lc5b-b1 (set at launch, BASE_CKPT_ITER=<n>).
+#   RUN=lc5b-b2 BASE_CKPT_ITER=<n> PARTITION=highprio SBATCH_EXTRA="--qos=highprio2 --dependency=afterok:<b1 job>" \
+#       EMA_PARTITION=normal bash run.sh shared/sft/lc5b-b2.yaml
+recipe: recipes/sft/lc5b.yaml
+base_checkpoint: /iopsstor/scratch/cscs/dmelikidze/megatron-sft/ckpts/lc5b-b1
+wandb_project: apertus2-ntp-kda5b
+nodes: 16
+job_time: "04:00:00"
+gbs: 32
+save_interval: 50
+lr:
+  schedule: constant
+  lr: 6.8412e-5
+  matrix: 3.40989e-4
+  gains: 6.8412e-5
+  min: 6.8412e-5
+  router: 6.8412e-5
+  warmup_fraction: 0.0
+data:
+  root: lc5b-d20s5
+  glob: "[!d]*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: /iopsstor/scratch/cscs/dmelikidze/megatron-sft/data/lc5b-d20s5/validation
+  interval: 100
+ema:
+  alpha: 0.2
+  start: 0
+  stride: 1

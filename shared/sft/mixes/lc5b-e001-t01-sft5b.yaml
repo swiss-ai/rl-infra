@@ -1,0 +1,45 @@
+# E001 Gate 1 (T01): 100% SFT pilot mix for KDA 5B LC (recipes/sft/lc5b.yaml), 5.0B tokens in exact
+# chonk-sft-v0.4 proportions across all 11 domains (full 131k length, loss weight 1 everywhere).
+# One part per dataset for named per-domain validation losses (up to 2M tokens per validation split).
+# Build: bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/lc5b-e001-t01-sft5b.yaml
+name: lc5b-e001-t01-sft5b
+seed: 42
+split: train
+seq_len: 131072
+validation: {split: validation, max_tokens: 2000000}
+source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.4/tokenized
+reference: code
+parts:
+  code:
+    datasets:
+      code__swe_terminal_agent80_50b_v1: {tokens: 2149826000}
+  stem:
+    tokens: 1520436000
+    datasets: {stem__stem_sft_v04_v2: {}}
+  tool:
+    tokens: 503785000
+    datasets: {tool_use__cold_start_sft_v3: {}}
+  lean:
+    tokens: 326376000
+    datasets: {lean__chonk_v04_all_v1: {}}
+  chat:
+    tokens: 232689000
+    datasets: {chat__chat_sft_v1: {}}
+  medical:
+    tokens: 146321000
+    datasets: {medical__cold_start_sft_v7: {}}
+  search:
+    tokens: 72974000
+    datasets: {web_search__cold_start_sft_v3: {}}
+  if:
+    tokens: 28805000
+    datasets: {instruction_following__ifgym_v04_v2: {}}
+  factuality:
+    tokens: 14321000
+    datasets: {factuality__cold_start_sft_v5: {}}
+  safety:
+    tokens: 2394000
+    datasets: {safety__msafetemp_30k_v1: {}}
+  perturbed:
+    tokens: 2074000
+    datasets: {perturbed__atlas_text_sft_v1: {}}

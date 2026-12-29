@@ -1,0 +1,39 @@
+# E001 Gate 1 pilot (T01): 100% SFT baseline on KDA 5B LC (recipes/sft/lc5b.yaml, T08 optimized 5B setup:
+# 32 nodes, GBS 48, constant LR 1.64e-4 / matrix 8.18e-4, router unset -> MLR, zero warmup).
+# Trains 1 epoch over 5.0B v0.4 SFT tokens (~795 steps, save_interval 25) using the pre-built zero-copy mix under
+# /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/sft-5b-v04, validating on all 11 SFT domains + held-out
+# pretraining documents (val-v04-plus-docs, 12 named sets) and logging --log-dataset-loss-groups (Megatron-LM-MoE#166).
+#   bash backends/megatron-sft/config/check.sh shared/sft/lc5b-e001-t01-sft100.yaml
+#   RUN=lc5b-e001-t01-sft100 PARTITION=normal bash run.sh shared/sft/lc5b-e001-t01-sft100.yaml
+# Offline 2.8B readout (aligned at iter 450, trailing ~40% = 275..450):
+#   CKPT=$SCRATCH/megatron-sft/ckpts/lc5b-e001-t01-sft100 EMA_ALPHA=0.46 EMA_START=275 EMA_END=450 \
+#       bash shared/sft-checkpoint/ema.sh
+# Stride-100 comparison matching T02-T04 (25 divides 100 -> EMA_STRIDE=4 selects 100, 200, ..., 700):
+#   EMA_ALPHA=0.10 EMA_START=100 EMA_END=700 EMA_STRIDE=4 bash shared/sft-checkpoint/ema.sh
+recipe: recipes/sft/lc5b.yaml
+megatron_commit: c526ca224ffa8cf546a46b1953d56f120e97649e
+wandb_project: ap2-sft-ablations
+wandb_base_url: https://api.forge.coreweave.com
+nodes: 32
+job_time: "03:00:00"
+gbs: 48
+save_interval: 25
+data:
+  root: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/sft-5b-v04
+  glob: tokens
+  depth: 2
+  manifest: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/sft-5b-v04/datasets.txt
+  loss_mask: auto
+dataset_loss_groups:
+  - sft=all
+  - code=glob:code__*
+  - stem=glob:stem__*
+validation:
+  mode: separate
+  root: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/val-v04-plus-docs
+  sets: /iopsstor/scratch/cscs/rkreft/sft-data/kda5b-ntp-e001/val-v04-plus-docs/validation.txt
+  eval_interval: 50
+ema:
+  alpha: 0.31
+  start: 475
+  stride: 1

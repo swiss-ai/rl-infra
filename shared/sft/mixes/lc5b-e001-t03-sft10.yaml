@@ -1,0 +1,50 @@
+# E001 Stage 1 (T03): 10% SFT / 90% PT NTP mix for KDA 5B LC (recipes/sft/lc5b.yaml), 28.0B total tokens:
+# 25.2B pretraining documents subsampled from tranche01-58b-131k-nopii (MegaChonk tranche_01, DROP_PII=1, 131k)
+# and 2.8B SFT tokens in exact chonk-sft-v0.4 proportions across all 11 domains. Loss weight 1 everywhere.
+# Build: bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/lc5b-e001-t03-sft10.yaml
+name: lc5b-e001-t03-sft10
+seed: 42
+split: train
+seq_len: 131072
+validation: {split: validation, max_tokens: 2000000}
+source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.4/tokenized
+reference: documents
+parts:
+  documents:
+    loss_weight: 1.0
+    source: ${SCRATCH}/megatron-sft/ntp/documents
+    datasets:
+      tranche01-58b-131k-nopii: {tokens: 25200000000}
+  code:
+    tokens: 1203902000
+    datasets: {code__swe_terminal_agent80_50b_v1: {}}
+  stem:
+    tokens: 851444000
+    datasets: {stem__stem_sft_v04_v2: {}}
+  tool:
+    tokens: 282120000
+    datasets: {tool_use__cold_start_sft_v3: {}}
+  lean:
+    tokens: 182771000
+    datasets: {lean__chonk_v04_all_v1: {}}
+  chat:
+    tokens: 130306000
+    datasets: {chat__chat_sft_v1: {}}
+  medical:
+    tokens: 81940000
+    datasets: {medical__cold_start_sft_v7: {}}
+  search:
+    tokens: 40865000
+    datasets: {web_search__cold_start_sft_v3: {}}
+  if:
+    tokens: 16131000
+    datasets: {instruction_following__ifgym_v04_v2: {}}
+  factuality:
+    tokens: 8020000
+    datasets: {factuality__cold_start_sft_v5: {}}
+  safety:
+    tokens: 1341000
+    datasets: {safety__msafetemp_30k_v1: {}}
+  perturbed:
+    tokens: 1161000
+    datasets: {perturbed__atlas_text_sft_v1: {}}
