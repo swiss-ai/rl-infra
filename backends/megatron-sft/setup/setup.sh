@@ -1,8 +1,9 @@
 #!/bin/bash
-# Fetch pinned Megatron-LM-MoE (MEGATRON_SFT_COMMIT) and apertus-omni-tokenizer
-# (TOKENIZER_COMMIT) checkouts as atomic blobless clones. Invoked by launch.sh;
-# safe to rerun.
+# Fetch pinned Megatron-LM-MoE and tokenizer checkouts as atomic blobless clones.
+# Invoked by launch.sh; safe to rerun.
 set -euo pipefail
+
+# --- Load site paths and clean up incomplete clones ---
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$(cd "${HERE}/.." && pwd)"
 ROOT="$(cd "${BACKEND_DIR}/../.." && pwd)"
@@ -12,6 +13,7 @@ source "${ROOT}/sites/load.sh" && rl_infra_load
 _CLONE_TMP=""
 trap '[[ -z "${_CLONE_TMP:-}" ]] || rm -rf "${_CLONE_TMP}"' EXIT
 
+# --- Create or update one checkout at its pinned commit ---
 clone_at() {  # <url> <dir> <commit>
     local url="$1" dir="$2" commit="$3" target=""
     if [[ ! -d "${dir}/.git" ]]; then
@@ -36,6 +38,8 @@ clone_at() {  # <url> <dir> <commit>
     fi
     echo "${dir} @ $(git -C "${dir}" rev-parse --short HEAD)"
 }
+
+# --- Prepare the trainer and tokenizer checkouts ---
 clone_at "${MEGATRON_SFT_URL}" "${MEGATRON_SFT_DIR}" "${MEGATRON_SFT_COMMIT}"
 clone_at "${TOKENIZER_URL}" "${TOKENIZER_DIR}" "${TOKENIZER_COMMIT}"
 [[ -f "${MEGATRON_SFT_DIR}/megatron/training/datasets/apertus_sft_dataset.py" ]] \

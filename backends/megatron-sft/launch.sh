@@ -4,6 +4,8 @@
 # configs/manifests/validation sets under SFT_OUT/configs/<run>, runs setup/setup.sh,
 # and submits job/train.sbatch (supports DEBUG=1 and DRY_RUN=1).
 set -euo pipefail
+
+# --- Locate the task and load site defaults ---
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "${HERE}/../.." && pwd)"
 TASK="$(realpath "$1")"; shift
@@ -14,6 +16,7 @@ BACKEND_DIR="${HERE}"
 # shellcheck source=/dev/null
 source "${ROOT}/sites/load.sh" && rl_infra_load
 
+# --- Resolve the recipe and configuration helpers ---
 RECIPE_FILE="${RECIPE:-$(yq r "${TASK}" recipe)}"
 [[ "${RECIPE_FILE}" == /* ]] || RECIPE_FILE="${ROOT}/${RECIPE_FILE}"
 [[ -f "${RECIPE_FILE}" ]] || { echo "ERROR: recipe ${RECIPE_FILE} not found" >&2; exit 1; }
@@ -50,7 +53,9 @@ time_mins() {  # Slurm time (MM, MM:SS, HH:MM:SS, D-HH, D-HH:MM, D-HH:MM:SS) -> 
         || { echo "ERROR: invalid Slurm time '${1}'" >&2; return 1; }
     echo $(( 10#${d} * 1440 + 10#${h} * 60 + 10#${m} + 10#${s} / 60 ))
 }
-# Environment overrides win over task/recipe keys (including explicit empty values).
+
+# --- Merge environment overrides with task and recipe values ---
+# Explicit environment values take precedence, including empty values.
 while read -r var k; do
     [[ -n "${!var+x}" ]] || printf -v "${var}" '%s' "$(key "${k}")"
     export "${var?}"
@@ -96,6 +101,8 @@ EOF
 [[ -n "${SFT_DATA_ROOT}" && "${SFT_DATA_ROOT}" != "???" ]] || { echo "ERROR: the task gives no data.root (a folder of <glob>.bin/.idx)" >&2; exit 1; }
 [[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"
 export SFT_DATA_ROOT
+
+# --- Resolve tracking settings ---
 SITE_WANDB_PROJECT="${WANDB_PROJECT-}"
 WANDB_PROJECT="${LAUNCH_WANDB_PROJECT:-$(key wandb_project)}"; WANDB_PROJECT="${WANDB_PROJECT:-${SITE_WANDB_PROJECT}}"
 export WANDB_PROJECT WANDB_ENTITY="${WANDB_ENTITY:-apertus}" WANDB_KEY_FILE
@@ -106,6 +113,7 @@ else
     unset WANDB_BASE_URL
 fi
 
+# --- Choose run identity and site limits ---
 DEBUG="${DEBUG:-0}"; DRY_RUN="${DRY_RUN:-}"
 if [[ -z "${RUN:-}" ]]; then
     if [[ "${TASK}" == "${ROOT}/experts/"* ]]; then name="${TASK#"${ROOT}"/experts/}"; else name="$(basename "${TASK}")"; fi
@@ -133,9 +141,10 @@ else
     export EXIT_DURATION_MINS
 fi
 
+# --- Select the trainer checkout and freeze run inputs ---
 export RUN EXP_NAME="sft/${RUN}" WORK_DIR="${SFT_OUT}" CACHE_DIR="${SFT_OUT}/cache"
 export CKPT_DIR="${CKPT_DIR:-${SFT_OUT}/ckpts/${RUN}}"
-# Allow a recipe to pin megatron_commit unless overridden at launch.
+# A launch-time commit override takes precedence over the recipe pin.
 RECIPE_MEGATRON_COMMIT="$(key megatron_commit || true)"
 if [[ -z "${LAUNCH_MEGATRON_SFT_COMMIT}" && -n "${RECIPE_MEGATRON_COMMIT}" && "${RECIPE_MEGATRON_COMMIT}" != "${MEGATRON_SFT_COMMIT}" ]]; then
     MEGATRON_SFT_COMMIT="${RECIPE_MEGATRON_COMMIT}"
@@ -184,6 +193,7 @@ yq r "${RECIPE_FILE}" 'model_args[*]' > "${CONF}/model_args.txt"
 [[ -s "${CONF}/model_args.txt" ]] || { echo "ERROR: ${RECIPE_FILE} has no model_args" >&2; exit 1; }
 export MODEL_ARGS_FILE="${CONF}/model_args.txt" SFT_LOG_PATTERN="${SFT_OUT}/logs/%x-%j.out"
 
+# --- Preview the launch or prepare and submit the job ---
 echo "run ${RUN}: ${NODES} nodes, ${PARTITION}, ${JOB_TIME}; recipe $(realpath --relative-to="${ROOT}" "${RECIPE_FILE}"); data ${SFT_DATA_ROOT}/${SFT_DATA_GLOB:-tokens}"
 echo "W&B ${WANDB_PROJECT:-(off)}; checkpoints ${CKPT_DIR}"
 if [[ -n "${DRY_RUN}" ]]; then

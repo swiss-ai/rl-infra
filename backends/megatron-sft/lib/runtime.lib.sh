@@ -1,11 +1,9 @@
 # shellcheck shell=bash
-# Runtime helpers sourced by backends/megatron-sft/job/train.sbatch.
-# Owns the multi-node libfabric strtok TLS shim (configure_strtok_shim, build_strtok_shim),
-# node-local Triton and DeepGEMM cache seeding (triton_warm_seed, dg_kernel_complete,
-# dg_cache_seed), run lineage and Slurm time parsing (record_lineage, slurm_time_mins),
-# and the unified launch/job summary banner (print_run_summary).
+# Helpers sourced by train.sbatch: container shims, node-local caches, run lineage,
+# Slurm time parsing, and run summaries.
 [[ "${BASH_SOURCE[0]}" != "$0" ]] || { echo "ERROR: ${BASH_SOURCE[0]##*/} is sourced by train.sbatch, not run" >&2; exit 1; }
 
+# --- Configure and build the libfabric strtok shim ---
 # Libfabric 2.6.0 calls non-reentrant strtok concurrently during multi-node CXI setup.
 configure_strtok_shim() {
     local container_image strtok_tag
@@ -27,7 +25,7 @@ configure_strtok_shim() {
     fi
 }
 
-# Build libstrtok_tls.so atomically once per image hash inside the container.
+# Build the shim atomically for this container image.
 build_strtok_shim() {
     local so=${1:-} tmp
     if [ -z "$so" ] || [ -f "$so" ]; then return 0; fi
@@ -43,7 +41,8 @@ build_strtok_shim() {
     return 1
 }
 
-# Local rank 0 seeds an opt-in read-only Triton archive into node-local cache; other ranks wait.
+# --- Seed the node-local Triton cache ---
+# Local rank 0 unpacks the optional archive; other ranks wait.
 triton_warm_seed() {
     local dest=$1 tar_path=$2 stamp=$1/.triton_warm_done staging
     [ -f "$tar_path" ] || { echo "[triton-warm] no archive at $tar_path -- cold start (will JIT)" >&2; mkdir -p "$dest"; return 0; }
@@ -89,9 +88,10 @@ PY
     mkdir -p "$dest"
 }
 
+# --- Seed complete DeepGEMM kernels ---
 dg_kernel_complete() { [ -f "$1/kernel.cu" ] && [ -f "$1/kernel.cubin" ]; }
 
-# Local rank 0 seeds complete DeepGEMM kernels from a read-only store; other ranks wait.
+# Local rank 0 copies complete kernels from the store; other ranks wait.
 dg_cache_seed() {
     local dest=$1/cache store=$2 stamp=$1/.dg_seed_done k
     [ -d "$store" ] || { echo "[deep-gemm] no store at $store -- cold start" >&2; mkdir -p "$dest"; return 0; }
@@ -114,7 +114,7 @@ dg_cache_seed() {
     fi
 }
 
-# Append job provenance to lineage.tsv, warn on trainer/image drift across resumes, and set WANDB_NOTES.
+# --- Record provenance and check resume drift ---
 record_lineage() {
     local dir=${CONF_DIR:-$CKPT_DIR} lineage image image_sha start_iter=0 rl_dir rl_sha meg_sha meg_short prev row t=$'\t'
     mkdir -p "$dir"
@@ -142,7 +142,7 @@ record_lineage() {
     export WANDB_NOTES="${WANDB_NOTES:-rl-infra $rl_sha megatron $meg_short image $(basename "${image:-none}")}"
 }
 
-# Parse Slurm time (MM, MM:SS, HH:MM:SS, D-HH, D-HH:MM, D-HH:MM:SS) into whole minutes.
+# --- Convert Slurm time limits to minutes ---
 slurm_time_mins() {
     local t="$1" d=0 h=0 m=0 s=0 a="" b="" c=""
     if [[ "$t" == *-* ]]; then
@@ -161,7 +161,7 @@ slurm_time_mins() {
     echo $(( 10#$d * 1440 + 10#$h * 60 + 10#$m + 10#$s / 60 ))
 }
 
-# Print the unified summary banner for DRY_RUN ("dry") or a live Slurm job ("run").
+# --- Print the dry-run or live-job summary ---
 print_run_summary() {
     local mode=${1:-run}
     if [ "$mode" = run ]; then

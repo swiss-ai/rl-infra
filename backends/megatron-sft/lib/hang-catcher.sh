@@ -6,6 +6,8 @@
 #                                    and collecting py-spy / gdb backtraces for affected ranks.
 # Every failure is ignored so training is never disturbed.
 set -u
+
+# --- Set diagnostic triggers and command defaults ---
 PAT='wait_until_cmd_consumed|DeepEP timeout check failed'
 MATCH=${CATCHER_MATCH:-pretrain_gpt.py}
 GROUP=${CATCHER_EP_GROUP:-16}
@@ -15,11 +17,12 @@ SLOW_MAX=${CATCHER_SLOW_MAX:-3}
 PYSPY=${CATCHER_PYSPY:-$(command -v py-spy 2>/dev/null)}
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
-ranks_in() {   # task ids of the srun -l prefix ("201: [wait_until..."), first $1 distinct
+# --- Extract rank IDs and missing expert-group members ---
+ranks_in() {   # Up to $1 distinct task IDs from srun -l output.
     sed -n -E 's/^ *([0-9]+): .*/\1/p' | awk -v n="$1" '!seen[$1]++ { print; if (++k >= n) exit }' | tr '\n' ' '
 }
 
-missing_in_groups() {   # $1 waiting ranks, $2 ranks that timed out -> group members in neither list
+missing_in_groups() {   # $1 waiters, $2 timed-out ranks -> absent ranks in their groups.
     awk -v w="$1" -v d="$2" -v g="$GROUP" 'BEGIN {
         n = split(w, a, " "); for (i = 1; i <= n; i++) { seen[a[i]] = 1; grp[int(a[i] / g) * g] = 1 }
         m = split(d, b, " "); for (i = 1; i <= m; i++) seen[b[i]] = 1
@@ -27,7 +30,8 @@ missing_in_groups() {   # $1 waiting ranks, $2 ranks that timed out -> group mem
     }'
 }
 
-run_round() {   # $1 out, $2 round, $3 ranks ("ALL" = py-spy on every rank, no gdb)
+# --- Run one distributed diagnostic round ---
+run_round() {   # $1 output dir, $2 round, $3 ranks or ALL (py-spy only).
     echo "$(date '+%F %T') round $2: ranks [$3]" >>"$1/catcher.log"
     if [ "${CATCHER_DRY:-0}" = 1 ]; then
         bash "$SELF" dump "$1" "$2" "$3" >>"$1/catcher.log" 2>&1
@@ -39,6 +43,7 @@ run_round() {   # $1 out, $2 round, $3 ranks ("ALL" = py-spy on every rank, no g
     echo "$(date '+%F %T') round $2 done (rc $?)" >>"$1/catcher.log"
 }
 
+# --- Watch the job log for hangs and slow steps ---
 watch() {   # $1 log, $2 out
     local log=$1 out=$2 off=0 size new round=0 t1=0 ranks deepep wait miss started=0 last=0 iters=0 slow=0 armed=0
     trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
@@ -89,7 +94,8 @@ watch() {   # $1 log, $2 out
     done
 }
 
-sample() {   # $1 pid -> "tid state utime stime cpu nvcsw wchan syscall comm" per thread
+# --- Sample per-thread process state ---
+sample() {   # Emit per-thread state, CPU, wait-channel, and syscall fields.
     for t in /proc/"$1"/task/*; do echo "${t##*/}"; done | awk -v p="$1" '{
         d = "/proc/" p "/task/" $1
         s = ""; getline s < (d "/stat"); close(d "/stat")
@@ -104,7 +110,8 @@ sample() {   # $1 pid -> "tid state utime stime cpu nvcsw wchan syscall comm" pe
     }'
 }
 
-training_pids() {   # main processes only (dataloader workers have a training process as parent)
+# --- Find the top-level Megatron training processes ---
+training_pids() {   # Exclude child processes such as dataloader workers.
     local d p pp exe
     for d in /proc/[0-9]*; do
         p=${d#/proc/}
@@ -117,6 +124,7 @@ training_pids() {   # main processes only (dataloader workers have a training pr
     done
 }
 
+# --- Collect per-rank process and stack diagnostics ---
 dump() {
     local out=$1 round=$2 want=" $3 " host pids p rank tmp gdbit=0 spyit=0
     host=$(hostname -s); tmp=$(mktemp -d -p /tmp) || exit 0
@@ -140,7 +148,7 @@ dump() {
              print $1, x[2] "/" $2, ($3 - x[3]) + ($4 - x[4]), $5, $6 - x[6], $7, $8, $9 }' \
             "$tmp/a.$p" "$tmp/b.$p" | sort -k3,3nr
     done
-    # Inspect the container-side Triton cache via the first training process's /proc root.
+    # Read the container cache through the first training process's /proc root.
     p=$(printf '%s\n' "$pids" | head -1); tc=
     [ -n "$p" ] && tc=/proc/$p/root$(tr '\0' '\n' <"/proc/$p/environ" 2>/dev/null | sed -n 's/^TRITON_CACHE_DIR=//p')
     if [ -n "$p" ] && [ -f "$tc/.triton_warm_done" ]; then
@@ -174,6 +182,7 @@ dump() {
     rm -rf "$tmp"
 }
 
+# --- Dispatch the requested watcher or dump mode ---
 case "${1:-}" in
     watch) watch "$2" "$3" ;;
     dump) dump "$2" "$3" "${4:-}" ;;

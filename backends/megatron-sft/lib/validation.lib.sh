@@ -6,6 +6,7 @@
 #   describe_validation   formats the validation summary and per-set loss mapping for logs.
 [[ "${BASH_SOURCE[0]}" != "$0" ]] || { echo "ERROR: ${BASH_SOURCE[0]##*/} is sourced by train.sbatch, not run" >&2; exit 1; }
 
+# --- Resolve and validate validation settings ---
 # $1 = 1 disables validation regardless of env vars (e.g. kernel warm-up).
 configure_validation() {
     local never=${1:-0} name
@@ -62,7 +63,8 @@ configure_validation() {
     SPLIT=$(awk -v v="$VALID_PCT" 'BEGIN { printf "%g,%g,0", 100 - v, v }')
 }
 
-# Above 256 training prefixes, pass paths via --data-args-path to avoid argv limits.
+# --- Build Megatron data arguments ---
+# Without separate validation prefixes, use a file above 256 training prefixes to avoid argv limits.
 build_data_args() {
     local i p set_count=0
     if (( ${#VALID_PREFIXES[@]} )); then
@@ -93,13 +95,14 @@ build_data_args() {
         pooled)   DATA_ARGS+=(--full-validation) ;;
     esac
     if (( ${#VALID_NAMES[@]} )); then
-        # With VALID_PCT every training source holds out one set, in the order of the training prefixes.
+        # Validation set names pair with sets in argument order.
         (( ${#VALID_NAMES[@]} == set_count )) \
             || { echo "ERROR: VALID_DATA_NAMES needs one name per validation set (got ${#VALID_NAMES[@]} for $set_count)"; exit 1; }
         DATA_ARGS+=(--validation-set-names "${VALID_NAMES[@]}")
     fi
 }
 
+# --- Format validation details for the run summary ---
 describe_validation() {
     local -a sets=("${VALID_PREFIXES[@]}")
     local i unnamed_shown=12
@@ -116,7 +119,7 @@ describe_validation() {
     fi
     echo " every $EVAL_INTERVAL steps"
     [ "$VALIDATION_MODE" = separate ] || return 0
-    # The trainer pairs names with sets by position only. Show every named pairing it will log.
+    # Names pair with sets by position; show the pairings the trainer will log.
     for i in "${!sets[@]}"; do
         if (( ! ${#VALID_NAMES[@]} && i == unnamed_shown )); then
             echo "           ... and $(( ${#sets[@]} - unnamed_shown )) more, numbered in this order"; break
