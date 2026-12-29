@@ -1,0 +1,108 @@
+From e6270f6c99f76159fe6b8e0795772b0fa44ebb28 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Tue, 29 Dec 2026 02:01:02 +0100
+Subject: [PATCH] fix(harbor_agent): restore mounted test helpers for codex,
+ copilot, and hermes
+
+---
+ .../custom_agents/test_codex_nemo_gym.py        | 13 +++++++++++--
+ .../custom_agents/test_copilot_cli_nemo_gym.py  | 17 ++++++++++++++---
+ .../custom_agents/test_hermes_nemo_gym.py       |  7 +++++++
+ 3 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_codex_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_codex_nemo_gym.py
+index b8a8593d..733ab1b3 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/test_codex_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_codex_nemo_gym.py
+@@ -19,7 +19,6 @@ from responses_api_agents.harbor_agent.custom_agents.codex_nemo_gym import (
+     KNOWN_ARCHIVE_SHA256,
+     LOG_FILE,
+     PIPEFAIL_IF_SUPPORTED,
+-    POD_ARCHIVE,
+     PROVIDER_ID,
+     CodexNemoGym,
+     deep_merge,
+@@ -40,6 +39,16 @@ def _make_archive(tmp_path: Path, version: str = DEFAULT_VERSION, asset: str = D
+ 
+ 
+ 
++MOUNTED_BIN = "/opt/rl-tools/codex/0.174.0/codex"
++
++
++def _make_agent(tmp_path: Path, **kwargs) -> CodexNemoGym:
++    kwargs.setdefault("api_base", "http://127.0.0.1:8000/ng-rollout/r0/v1")
++    kwargs.setdefault("codex_install", "mounted")
++    kwargs.setdefault("codex_bin", MOUNTED_BIN)
++    return CodexNemoGym(logs_dir=tmp_path, model_name="apertus2-test", **kwargs)
++
++
+ def test_codex_config_toml_and_overlay(tmp_path: Path):
+     agent = _make_agent(
+         tmp_path,
+@@ -83,7 +92,7 @@ def test_codex_env_and_run_command(tmp_path: Path):
+     assert "config.toml" in cmd
+     assert PIPEFAIL_IF_SUPPORTED in cmd
+     assert CPU_AFFINITY_PREFIX in cmd
+-    assert "timeout -k 10 1740 codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model apertus2-test --json -- '-fix the bug'" in cmd
++    assert f"timeout -k 10 1740 {MOUNTED_BIN} exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model apertus2-test --json -- '-fix the bug'" in cmd
+     assert f"| tee {LOG_FILE}" in cmd
+     assert "mkdir -p /workspace && cd /workspace;" in cmd
+ 
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
+index 881fd282..0728ec02 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
+@@ -45,6 +45,16 @@ MODEL_INFO = {"max_input_tokens": 65536, "max_output_tokens": 16384}
+ 
+ 
+ 
++MOUNTED_BIN = "/opt/rl-tools/copilot/1.0.121/copilot"
++
++
++def _agent(tmp_path: Path, **kwargs) -> CopilotCliNemoGym:
++    kwargs.setdefault("api_base", API_BASE)
++    kwargs.setdefault("copilot_install", "mounted")
++    kwargs.setdefault("copilot_bin", MOUNTED_BIN)
++    return CopilotCliNemoGym(logs_dir=tmp_path, model_name=MODEL, **kwargs)
++
++
+ class _Env:
+     """Minimal Harbor environment stand-in; records calls; every command exits return_code."""
+ 
+@@ -200,11 +210,12 @@ def test_create_run_agent_commands_carries_byok_env_not_executed(tmp_path: Path)
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_install_uploads_archive_and_runs_template(tmp_path: Path) -> None:
++async def test_install_checks_mounted_binary(tmp_path: Path) -> None:
+     env = _Env()
+     await _agent(tmp_path).install(env)
+-    assert any(target.endswith("cli.tar.gz") for _, target in env.uploads), env.uploads
+-    assert env.calls, "the install template ran"  # rendered install script executed in the sandbox
++    assert not any(target.endswith(".tar.gz") for _, target in env.uploads), env.uploads
++    assert any(target.endswith("install.sh") for _, target in env.uploads), env.uploads
++    assert env.calls, "the mounted-binary check ran"
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
+index 2427d5fc..4004b20d 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
+@@ -54,6 +54,13 @@ def _command(agent: HermesNemoGym, instruction: str = "x"):
+     return cmd
+ 
+ 
++def _agent(tmp_path: Path, **kwargs) -> HermesNemoGym:
++    kwargs.setdefault("api_base", API_BASE)
++    kwargs.setdefault("hermes_install", "mounted")
++    kwargs.setdefault("hermes_bin", mod.HERMES_BIN)
++    return HermesNemoGym(logs_dir=tmp_path, model_name=MODEL, **kwargs)
++
++
+ def test_requires_api_base(tmp_path: Path) -> None:
+     with pytest.raises(ValueError, match="api_base"):
+         HermesNemoGym(logs_dir=tmp_path, model_name=MODEL)
+-- 
+2.43.0
+

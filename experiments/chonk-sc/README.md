@@ -364,7 +364,7 @@ nothing changes; above it the defaults are:
 | `MAX_TURNS` | 30 | 100 | `harbor_agent_kwargs.max_turns` (OpenCode: steps) |
 | `AGENT_CAP` | 1800 | 3000 | `harbor_agent_max_timeout`; OV: OpenCode `AGENT_CAP - 60` (2940), rollout/stall timeout `+4800` / `+5100` (7800/8100) |
 | `TTL` | 3600 | 4800 | `harbor_environment_kwargs.sandbox_ttl_s` |
-| `MASK_AGENT_TIMEOUT` | 0 | 1 | `harbor_mask_agent_timeout` (rule ii; on run V's Gym entrypoint NeMo-RL 0057 keeps masked rows out of the group baseline) |
+| `MASK_AGENT_TIMEOUT` | 0 | 1 | `harbor_mask_agent_timeout` (rule ii; on run V's Gym entrypoint NeMo-RL 0058 keeps masked rows out of the group baseline) |
 | `MASK_OVERFLOW` | 0 | 1 | `harbor_mask_context_overflow` (rule i, Gym 0045); `check_gym_capture` requires Gym 0045 when 1 |
 | `HANG_DUMP_AFTER_S` / `HANG_KILL_AFTER_S` | 900 / 2700 | 3600 / 14400 (from 65536) | hang watchdog (exported; reaching the job on Alps UNVERIFIED) |
 | `STEPS` / `JOB_TIME` | 20 (V), 10 (OV) / 08:00:00 | 10 / 12:00:00; `SMOKE=1`: 1 step, 4 x 8, 03:00:00 | Daint's time limit for `normal`: UNVERIFIED |

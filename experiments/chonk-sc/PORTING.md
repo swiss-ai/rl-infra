@@ -48,7 +48,7 @@ Several are open PRs against swiss-ai/nemo-gym; rl-infra drops a patch once its 
 Most of `patches/nemo-rl/` is Apertus 2 and Chonk support (output format, tool calls, thinking budget, Megatron
 and vLLM fixes, memory and NCCL knobs, debugging dumps). Two matter for agent RL with any model:
 
-- **0057**: masked rows stay out of the GRPO group baseline (Gym entrypoint, sync and async). The Single Controller
+- **0058**: masked rows stay out of the GRPO group baseline (Gym entrypoint, sync and async). The Single Controller
   path already leaves them out.
 - `env.should_mask_flagged_samples: true` (a config key, not a patch): NeMo-RL drops the rows Gym flags with
   `mask_sample` only with it. Without it, masked rollouts train as reward 0.

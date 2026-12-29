@@ -1,3 +1,10 @@
+From 1afdfebf9afa911bc07d2f5a70ac69eda0dbfed6 Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <cwstas2007@hotmail.com>
+Date: Sat, 12 Dec 2026 11:28:59 +0100
+Subject: [PATCH] fix(vllm_model): route by rollout_id for sticky prefix-cache affinity
+
+Co-Authored-By: davmels <davmelous@gmail.com>
+---
 diff --git a/nemo_gym/base_responses_api_model.py b/nemo_gym/base_responses_api_model.py
 index ef8fc0bf2..cd293e89a 100644
 --- a/nemo_gym/base_responses_api_model.py

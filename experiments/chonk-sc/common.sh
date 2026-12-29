@@ -26,7 +26,7 @@ SFT_MODEL_DIR="${SCRATCH}/models/${SFT_V01_NAME}"
 # Its own EDF: run S needs the apertus-common overlay in the container spec, which setup.sh bakes into
 # ~/.edf/<EDF_NAME>.toml; a shared EDF would change under jobs of the other runs waiting in the queue.
 SFT_EDF_NAME="${SFT_EDF_NAME:-nemo-rl-apertus2-sft}"
-# NeMo-RL 0057 (valid_mask in the group baseline on the Gym entrypoint, rule (ii)): a string only 0057 adds to
+# NeMo-RL 0058 (valid_mask in the group baseline on the Gym entrypoint, rule (ii)): a string only 0057 adds to
 # nemo_rl/algorithms/grpo.py (twice: sync and async compute_advantage); check_nemo_rl_clone requires it. Empty = skip.
 : "${NRL_0057_MARKER=valid_mask=sample_mask}"
 
@@ -48,7 +48,7 @@ SFT_EDF_NAME="${SFT_EDF_NAME:-nemo-rl-apertus2-sft}"
 #   AGENT_CAP  3000 s Harbor agent cap (the tasks' own); run OV: OpenCode ends at AGENT_CAP - 60, rollout timeout
 #              AGENT_CAP + 4800 (two pod creates <= 1800 each, verifier 1200), stall watchdog 300 s more
 #   TTL        4800 s sandbox_ttl_s (agent cap + create deadline 1200 + margin)
-#   MASK_AGENT_TIMEOUT  1: harbor_mask_agent_timeout (rule (ii)); NeMo-RL 0057 keeps masked rows out of the group
+#   MASK_AGENT_TIMEOUT  1: harbor_mask_agent_timeout (rule (ii)); NeMo-RL 0058 keeps masked rows out of the group
 #              baseline on the Gym entrypoint (run V)
 #   MASK_OVERFLOW  1: harbor_mask_context_overflow (rule (i)), a key of Gym 0045 (check_gym_capture requires 0045)
 #   HANG_DUMP_AFTER_S / HANG_KILL_AFTER_S  3600 / 14400 from 65536 on (backends/nemo-rl/hang_watch.sh: 900 / 2700)
@@ -421,14 +421,14 @@ check_nemo_rl_clone() {
     grep -q "def _invalid_apertus2_history" "${d}/nemo_rl/models/generation/vllm/vllm_worker_async.py" 2>/dev/null \
         && ok "NeMo-RL patch 0054: an unencodable Apertus 2 chat history gets HTTP 400" \
         || bad "NeMo-RL patch 0054 missing (_invalid_apertus2_history in vllm_worker_async.py); run backends/nemo-rl/apertus2/setup.sh"
-    # NeMo-RL patch 0057: masked rows leave the group baseline on the Gym entrypoint (rule (ii)); checked while
+    # NeMo-RL patch 0058: masked rows leave the group baseline on the Gym entrypoint (rule (ii)); checked while
     # NRL_0057_MARKER (top of this file) is non-empty
     if [[ -n "${NRL_0057_MARKER}" ]]; then
         grep -qF -- "${NRL_0057_MARKER}" "${d}/nemo_rl/algorithms/grpo.py" 2>/dev/null \
-            && ok "NeMo-RL patch 0057: masked rows leave the group baseline (${NRL_0057_MARKER})" \
-            || bad "NeMo-RL patch 0057 missing ('${NRL_0057_MARKER}' in nemo_rl/algorithms/grpo.py); run backends/nemo-rl/apertus2/setup.sh"
+            && ok "NeMo-RL patch 0058: masked rows leave the group baseline (${NRL_0057_MARKER})" \
+            || bad "NeMo-RL patch 0058 missing ('${NRL_0057_MARKER}' in nemo_rl/algorithms/grpo.py); run backends/nemo-rl/apertus2/setup.sh"
     fi
-    # NeMo-RL patch 0058: a chunk with zero valid rows skips its logprob/optimizer passes instead of
+    # NeMo-RL patch 0059: a chunk with zero valid rows skips its logprob/optimizer passes instead of
     # crashing the CP-8 Kcp logprob path on the all-placeholder batch (the fix-B limitation, runs
     # 1116444, 1116390, 1077484: [10752, 3] vs [10752, 2] at lp_prep_exit); the guard is the
     # _num_valid_train_rows counter (the row level of global_valid_seqs) in grpo.py (the sync
@@ -436,21 +436,21 @@ check_nemo_rl_clone() {
     # the path the SingleController runs crash on + the step-close without an optimizer step)
     for f in nemo_rl/algorithms/grpo.py nemo_rl/algorithms/single_controller.py; do
         grep -q "_num_valid_train_rows" "${d}/${f}" 2>/dev/null \
-            && ok "NeMo-RL patch 0058: zero-valid-row skip guard in ${f}" \
-            || bad "NeMo-RL patch 0058 missing (_num_valid_train_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
+            && ok "NeMo-RL patch 0059: zero-valid-row skip guard in ${f}" \
+            || bad "NeMo-RL patch 0059 missing (_num_valid_train_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
     done
-    # NeMo-RL patch 0059: the degenerate no_records rows (the placeholder rows of rejected
+    # NeMo-RL patch 0060: the degenerate no_records rows (the placeholder rows of rejected
     # rollouts -- the soupsieve empty-instruction crashes) are dropped from the batch that
     # enters the logprob pass (the fix-B level 2, run 1121110: a mixed chunk of ~15 valid
-    # rows + 8 degenerate rows passes the 0058 count and still crashes the fla CP conv);
+    # rows + 8 degenerate rows passes the 0059 count and still crashes the fla CP conv);
     # the filter is the _filter_meta_rows helper in grpo.py + the SC pump's dispatch in
     # single_controller.py (_train_pump, the path the chonk-sc runs crash on)
     for f in nemo_rl/algorithms/grpo.py nemo_rl/algorithms/single_controller.py; do
         grep -q "_filter_meta_rows" "${d}/${f}" 2>/dev/null \
-            && ok "NeMo-RL patch 0059: degenerate-row filter in ${f}" \
-            || bad "NeMo-RL patch 0059 missing (_filter_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
+            && ok "NeMo-RL patch 0060: degenerate-row filter in ${f}" \
+            || bad "NeMo-RL patch 0060 missing (_filter_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
     done
-    # NeMo-RL patch 0059, the divisibility revision (run 1121283, the copilot cross-check):
+    # NeMo-RL patch 0060, the divisibility revision (run 1121283, the copilot cross-check):
     # the drop can leave a row count that is not a multiple of the DP shard count, and the
     # DP sharding (shard_meta_for_dp -> BatchedDataDict.shard_by_batch_size) hard-asserts
     # the multiple, so the count is padded back up to the next multiple with masked dummy
@@ -458,10 +458,10 @@ check_nemo_rl_clone() {
     # the pad is the _pad_meta_rows helper in grpo.py + the SC pump's _pad_meta_to_dp_shards
     for f in nemo_rl/algorithms/grpo.py nemo_rl/algorithms/single_controller.py; do
         grep -q "_pad_meta_rows" "${d}/${f}" 2>/dev/null \
-            && ok "NeMo-RL patch 0059: divisibility pad in ${f}" \
-            || bad "NeMo-RL patch 0059 missing (_pad_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
+            && ok "NeMo-RL patch 0060: divisibility pad in ${f}" \
+            || bad "NeMo-RL patch 0060 missing (_pad_meta_rows in ${f}); run backends/nemo-rl/apertus2/setup.sh"
     done
-    # NeMo-RL patch 0060 (from kpitas/test_opencode, his 0059): async vLLM generation pauses
+    # NeMo-RL patch 0061 (from kpitas/test_opencode, his 0059): async vLLM generation pauses
     # (mode="keep", clear_cache=recompute_kv_cache_after_weight_updates) immediately before
     # the _sync_weights refit collective and resumes in a finally -- async engines scheduling
     # forward passes while DP/EP ranks enter the refit broadcast deadlock NCCL AB-BA
@@ -470,11 +470,11 @@ check_nemo_rl_clone() {
     # sampler (in_order, lookahead 0) nothing is in flight at _sync_weights: a cheap no-op
     # that also folds the KV reset into the pause; load-bearing for the async run C
     grep -q "_should_pause_generation_for_refit" "${d}/nemo_rl/algorithms/single_controller.py" 2>/dev/null \
-        && ok "NeMo-RL patch 0060: generation pauses around the refit (_should_pause_generation_for_refit)" \
-        || bad "NeMo-RL patch 0060 missing (_should_pause_generation_for_refit in nemo_rl/algorithms/single_controller.py); run backends/nemo-rl/apertus2/setup.sh"
+        && ok "NeMo-RL patch 0061: generation pauses around the refit (_should_pause_generation_for_refit)" \
+        || bad "NeMo-RL patch 0061 missing (_should_pause_generation_for_refit in nemo_rl/algorithms/single_controller.py); run backends/nemo-rl/apertus2/setup.sh"
     grep -q "pause_generation_async.remote" "${d}/nemo_rl/models/generation/vllm/vllm_generation.py" 2>/dev/null \
-        && ok "NeMo-RL patch 0060: the pause scoped to the refit leader workers" \
-        || bad "NeMo-RL patch 0060 missing (pause_generation_async.remote in nemo_rl/models/generation/vllm/vllm_generation.py); run backends/nemo-rl/apertus2/setup.sh"
+        && ok "NeMo-RL patch 0061: the pause scoped to the refit leader workers" \
+        || bad "NeMo-RL patch 0061 missing (pause_generation_async.remote in nemo_rl/models/generation/vllm/vllm_generation.py); run backends/nemo-rl/apertus2/setup.sh"
     for f in "${SC_SCRIPT}" nemo_rl/algorithms/single_controller.py nemo_rl/algorithms/single_controller_utils/config.py; do
         [[ -f "${d}/${f}" ]] && ok "${f} present" || bad "${f} missing"
     done
