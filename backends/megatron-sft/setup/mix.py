@@ -4,8 +4,10 @@
 The trainer has no per-dataset weights, so the mix is made of files. Two spec layouts:
 
 1. `datasets` (an SFT mix, e.g. shared/sft/mixes/chonk-v0.2-minichonk.yaml). For every dataset under `source`:
-  - `tokens` (optional): a random subset of its documents with about this many tokens, written as new
-    tokens.bin/.idx (and tokens.loss_weights.bin/.idx when the dataset stores loss weights);
+  - `tokens` (optional): a random subset of its documents with about this many tokens. By default (`subset_mode: copy`)
+    this writes compact contiguous tokens.bin/.idx (and tokens.loss_weights.bin/.idx when stored); with
+    `subset_mode: index` (or `--zero-copy` / `ZERO_COPY=1`) it writes only a zero-copy `.idx` with original byte
+    pointers and symlinks the source `.bin` (0 bytes copied, seconds to build);
   - `passes` (default 1): how often it is read; each pass is one prefix `<dataset>__p<k>` in the mix folder,
     linked to the same files.
   A spec-wide `scale` (default 1) multiplies every dataset's tokens (the `tokens` target, else the whole dataset):
@@ -19,7 +21,8 @@ The trainer has no per-dataset weights, so the mix is made of files. Two spec la
   - size: the `reference` part (default: the first part without `ratio` or `tokens`) is read whole, `passes` times
     (dataset key, default 1), or `tokens` per dataset; another part gets `ratio` x the reference's tokens, or `tokens`,
     spread over its datasets by `share` (dataset key; default: their sizes). A dataset asked for more than it has is
-    read in whole passes plus a random subset for the rest.
+    read in whole passes plus a random subset for the rest. Subsets use `subset_mode` (`copy` default, or `index` via
+    `--zero-copy` / `ZERO_COPY=1`).
   - `loss_weight` (part or dataset key, default 1): every training weight of the part is multiplied by it. Stored
     weights are scaled into new files; a dataset without stored weights and a weight other than 1 gets the trainer's
     own output masking written out (1 on output frames and <|wait|>, 0 on inputs) times the weight.
@@ -30,10 +33,12 @@ The trainer has no per-dataset weights, so the mix is made of files. Two spec la
   mix.json reports per part and dataset: documents, tokens, passes, supervised tokens (weight > 0), the sum of the
   weights, and each part's share of the tokens, of the supervised tokens and of the loss weight.
 
-Usage: mix.py <spec.yaml> <out_root> [--dry-run]; the mix is written to <out_root>/<spec name>/. Called by mix.sh.
+Usage: mix.py <spec.yaml> <out_root> [--dry-run] [--zero-copy | --subset-mode {copy,index}]; the mix is written to
+<out_root>/<spec name>/. Called by mix.sh.
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import struct
@@ -65,12 +70,16 @@ def read_index(path):
     return code, np.asarray(lengths), np.asarray(pointers), np.asarray(docs)
 
 
-def write_index(path, code, lengths):
+def write_index(path, code, lengths, pointers=None):
     lengths = np.asarray(lengths, dtype=np.int32)
     itemsize = np.dtype(DTYPES[code]).itemsize
-    pointers = np.zeros(len(lengths), dtype=np.int64)
-    if len(lengths) > 1:
-        np.cumsum(lengths[:-1].astype(np.int64) * itemsize, out=pointers[1:])
+    if pointers is None:
+        pointers = np.zeros(len(lengths), dtype=np.int64)
+        if len(lengths) > 1:
+            np.cumsum(lengths[:-1].astype(np.int64) * itemsize, out=pointers[1:])
+    else:
+        pointers = np.ascontiguousarray(pointers, dtype=np.int64)
+        assert len(pointers) == len(lengths), f"pointers/lengths mismatch ({len(pointers)} vs {len(lengths)})"
     tmp = path + ".part"
     with open(tmp, "wb") as f:
         f.write(HEADER)
@@ -128,16 +137,82 @@ def _copy_chunk(bounds):
     return b - a
 
 
+def _is_contiguous(lengths, pointers, itemsize):
+    if len(lengths) == 0:
+        return True
+    expected = np.zeros(len(lengths), dtype=np.int64)
+    if len(lengths) > 1:
+        np.cumsum(lengths[:-1].astype(np.int64) * itemsize, out=expected[1:])
+    return np.array_equal(pointers, expected)
+
+
 def subset_done(dst_prefix, code, sub_lengths):
-    """A finished subset from an earlier attempt: index and .bin match the selection exactly."""
-    if not (os.path.exists(dst_prefix + ".bin") and os.path.exists(dst_prefix + ".idx")):
+    """A finished physical-copy subset from an earlier attempt: real .bin and contiguous .idx match exactly."""
+    dst_bin = dst_prefix + ".bin"
+    dst_idx = dst_prefix + ".idx"
+    if os.path.islink(dst_bin) or not (os.path.exists(dst_bin) and os.path.exists(dst_idx)):
         return False
     try:
-        dcode, dlengths, _, _ = read_index(dst_prefix + ".idx")
+        dcode, dlengths, dpointers, ddocs = read_index(dst_idx)
     except Exception:
         return False
-    size = int(sub_lengths.astype(np.int64).sum()) * np.dtype(DTYPES[code]).itemsize
-    return dcode == code and np.array_equal(dlengths, sub_lengths) and os.path.getsize(dst_prefix + ".bin") == size
+    itemsize = np.dtype(DTYPES[code]).itemsize
+    size = int(sub_lengths.astype(np.int64).sum()) * itemsize
+    return (
+        dcode == code
+        and np.array_equal(dlengths, sub_lengths)
+        and np.array_equal(ddocs, np.arange(len(sub_lengths) + 1))
+        and _is_contiguous(dlengths, dpointers, itemsize)
+        and os.path.getsize(dst_bin) == size
+    )
+
+
+def index_subset_done(src_prefix, dst_prefix, code, sub_lengths, sub_pointers):
+    """A finished zero-copy subset: symlinked .bin to the exact source file and matching .idx pointers."""
+    dst_bin = dst_prefix + ".bin"
+    dst_idx = dst_prefix + ".idx"
+    if not (os.path.islink(dst_bin) and os.path.exists(dst_bin) and os.path.exists(dst_idx)):
+        return False
+    try:
+        dcode, dlengths, dpointers, ddocs = read_index(dst_idx)
+    except Exception:
+        return False
+    return (
+        dcode == code
+        and np.array_equal(dlengths, sub_lengths)
+        and np.array_equal(dpointers, sub_pointers)
+        and np.array_equal(ddocs, np.arange(len(sub_lengths) + 1))
+        and os.path.realpath(dst_bin) == os.path.realpath(src_prefix + ".bin")
+    )
+
+
+def index_subset(src_prefix, dst_prefix, sel, log):
+    """Build a zero-copy subset view: new .idx with selected pointers and a symlink to the source .bin."""
+    code, lengths, pointers, _ = read_index(src_prefix + ".idx")
+    sub_lengths = lengths[sel]
+    sub_pointers = pointers[sel]
+    name = os.path.basename(os.path.dirname(dst_prefix)) + "/" + os.path.basename(dst_prefix)
+    if index_subset_done(src_prefix, dst_prefix, code, sub_lengths, sub_pointers):
+        log(f"  {name}: zero-copy index already built, kept")
+        return sub_lengths
+    src_bin = os.path.realpath(src_prefix + ".bin")
+    dst_bin = dst_prefix + ".bin"
+    tmp_link = dst_bin + ".part"
+    if os.path.lexists(tmp_link):
+        os.remove(tmp_link)
+    os.symlink(src_bin, tmp_link)
+    os.replace(tmp_link, dst_bin)
+    write_index(dst_prefix + ".idx", code, sub_lengths, sub_pointers)
+    itemsize = np.dtype(DTYPES[code]).itemsize
+    tok_bytes = int(sub_lengths.astype(np.int64).sum()) * itemsize
+    log(f"  {name}: zero-copy index, {len(sel):,} documents ({tok_bytes / 1e9:.1f} GB virtual, 0 B copied)")
+    return sub_lengths
+
+
+def build_subset(src_prefix, dst_prefix, sel, log, workers, subset_mode):
+    if subset_mode == "index":
+        return index_subset(src_prefix, dst_prefix, sel, log)
+    return copy_subset(src_prefix, dst_prefix, sel, log, workers)
 
 
 def copy_subset(src_prefix, dst_prefix, sel, log, workers):
@@ -173,21 +248,62 @@ def copy_subset(src_prefix, dst_prefix, sel, log, workers):
     return sub_lengths
 
 
-def check_prefix(prefix):
-    """Every SFT prefix: non-empty, positive lengths, one sequence per document, contiguous pointers, matching .bin size."""
+def check_prefix(prefix, *, allow_noncontiguous=False):
+    """Verify an indexed prefix: non-empty, positive lengths, one sequence per document, valid pointers and .bin size."""
     code, lengths, pointers, docs = read_index(prefix + ".idx")
     itemsize = np.dtype(DTYPES[code]).itemsize
     assert len(lengths) > 0, f"empty index: {prefix}"
     assert (lengths > 0).all(), f"non-positive sequence length in {prefix}"
     assert np.array_equal(docs, np.arange(len(lengths) + 1)), f"not one sequence per document: {prefix}"
-    expected_ptrs = np.zeros(len(lengths), dtype=np.int64)
-    if len(lengths) > 1:
-        np.cumsum(lengths[:-1].astype(np.int64) * itemsize, out=expected_ptrs[1:])
-    assert np.array_equal(pointers, expected_ptrs), f"non-contiguous pointers in {prefix}"
-    expected = int(lengths.astype(np.int64).sum()) * itemsize
     actual = os.path.getsize(os.path.realpath(prefix + ".bin"))
-    assert expected == actual, f"{prefix}.bin has {actual} bytes, index says {expected}"
+    expected = int(lengths.astype(np.int64).sum()) * itemsize
+    if _is_contiguous(lengths, pointers, itemsize) and expected == actual:
+        return code, lengths
+    assert allow_noncontiguous, (
+        f"non-contiguous pointers in {prefix}"
+        if not _is_contiguous(lengths, pointers, itemsize)
+        else f"{prefix}.bin has {actual} bytes, index says {expected}"
+    )
+    assert (pointers >= 0).all(), f"negative pointer in {prefix}"
+    assert (pointers % itemsize == 0).all(), f"unaligned pointer in {prefix}"
+    if len(lengths) > 1:
+        assert (pointers[1:] >= pointers[:-1] + lengths[:-1].astype(np.int64) * itemsize).all(), (
+            f"overlapping or unsorted pointers in {prefix}"
+        )
+    end = int(pointers[-1]) + int(lengths[-1]) * itemsize
+    assert end <= actual, f"{prefix}.bin has {actual} bytes, index reaches {end}"
     return code, lengths
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _iter_prefix_blocks(src, lengths, pointers, itemsize, max_tokens=1 << 28):
+    """Yield (block_array, seq_lengths) chunks for both contiguous and zero-copy non-contiguous prefixes."""
+    if _is_contiguous(lengths, pointers, itemsize):
+        ends = np.concatenate([[0], np.cumsum(lengths.astype(np.int64))])
+        for a, b in blocks(lengths, max_tokens=max_tokens):
+            yield np.asarray(src[ends[a]:ends[b]]), lengths[a:b]
+        return
+    # Non-contiguous zero-copy index: gather each selected sequence by its stored pointer.
+    gather_budget = min(max_tokens, 1 << 26)
+    for a, b in blocks(lengths, max_tokens=gather_budget):
+        parts = [
+            src[int(pointers[i]) // itemsize:int(pointers[i]) // itemsize + int(lengths[i])]
+            for i in range(a, b)
+        ]
+        yield np.concatenate(parts) if len(parts) > 1 else np.asarray(parts[0]), lengths[a:b]
+
+
+def resolve_subset_mode(spec, args):
+    mode = args.subset_mode if args.subset_mode is not None else spec.get("subset_mode", "copy")
+    assert mode in ("copy", "index"), f"subset_mode must be 'copy' or 'index', got {mode!r}"
+    return mode
 
 
 def link(target, name, out):
@@ -206,6 +322,7 @@ def datasets_main(spec, args, log):
     """Layout 1: an SFT mix of subsets and passes (unchanged behaviour)."""
     name, source, seed = spec["name"], spec["source"], int(spec.get("seed", 42))
     scale = float(spec.get("scale", 1.0))
+    subset_mode = resolve_subset_mode(spec, args)
     assert 0 < scale <= 1, f"scale must be in (0, 1], got {scale}"
     out = os.path.join(args.out_root, name)
     if not args.dry_run:
@@ -214,7 +331,7 @@ def datasets_main(spec, args, log):
             if os.path.lexists(old):
                 os.remove(old)
 
-    report = {"name": name, "source": source, "seed": seed, "scale": scale, "datasets": {}}
+    report = {"name": name, "source": source, "seed": seed, "scale": scale, "subset_mode": subset_mode, "datasets": {}}
     total_trained = 0
     for ds, rule in spec["datasets"].items():
         rule = rule or {}
@@ -222,9 +339,9 @@ def datasets_main(spec, args, log):
         assert 1 <= passes <= 9, f"{ds}: passes must be in 1..9 for glob '*__p[0-9]', got {passes}"
         src = os.path.join(source, ds, spec.get("split", "train"), "tokens")
         has_weights = os.path.exists(src + ".loss_weights.idx")
-        code, lengths = check_prefix(src)
+        code, lengths = check_prefix(src, allow_noncontiguous=True)
         if has_weights:
-            wcode, wlengths = check_prefix(src + ".loss_weights")
+            wcode, wlengths = check_prefix(src + ".loss_weights", allow_noncontiguous=True)
             assert np.array_equal(lengths, wlengths), f"token and weight indices differ: {src}"
         n, tok = len(lengths), int(lengths.astype(np.int64).sum())
         target = int(float(rule.get("tokens", tok)) * scale)
@@ -235,13 +352,13 @@ def datasets_main(spec, args, log):
             k = int(np.searchsorted(np.cumsum(lengths[perm].astype(np.int64)), target)) + 1
             sel = np.sort(perm[:k])
             sub_tok = int(lengths[sel].astype(np.int64).sum())
-            log(f"{ds}: {k:,}/{n:,} documents ({100 * k / n:.2f}%), {sub_tok:,}/{tok:,} tokens, x{passes}")
+            log(f"{ds}: {k:,}/{n:,} documents ({100 * k / n:.2f}%), {sub_tok:,}/{tok:,} tokens, x{passes} ({subset_mode})")
             prefix = os.path.join(out, "subsets", ds, "tokens")
             if not args.dry_run:
                 os.makedirs(os.path.dirname(prefix), exist_ok=True)
-                copy_subset(src, prefix, sel, log, args.workers)
+                build_subset(src, prefix, sel, log, args.workers, subset_mode)
                 if has_weights:
-                    copy_subset(src + ".loss_weights", prefix + ".loss_weights", sel, log, args.workers)
+                    build_subset(src + ".loss_weights", prefix + ".loss_weights", sel, log, args.workers, subset_mode)
             docs_used, tok_used = k, sub_tok
         else:
             log(f"{ds}: all {n:,} documents, {tok:,} tokens, x{passes}")
@@ -263,15 +380,16 @@ def datasets_main(spec, args, log):
         print(json.dumps(report, indent=1))
         return
     # Check every prefix of the finished folder as the trainer will read it.
+    allow_nc = (subset_mode == "index")
     for ds, r in report["datasets"].items():
         for p in range(1, r["passes"] + 1):
-            code, lengths = check_prefix(os.path.join(out, f"{ds}__p{p}"))
+            code, lengths = check_prefix(os.path.join(out, f"{ds}__p{p}"), allow_noncontiguous=allow_nc)
             assert int(lengths.astype(np.int64).sum()) == r["tokens"], f"{ds}__p{p}: token count changed"
             if r["loss_weights"]:
-                check_prefix(os.path.join(out, f"{ds}__p{p}.loss_weights"))
+                check_prefix(os.path.join(out, f"{ds}__p{p}.loss_weights"), allow_noncontiguous=allow_nc)
     with open(os.path.join(out, "mix.json"), "w") as f:
         json.dump(report, f, indent=1)
-    log(f"mix written to {out} (glob '*__p[0-9]'); report {out}/mix.json")
+    log(f"mix written to {out} (glob '*__p[0-9]', subset_mode={subset_mode}); report {out}/mix.json")
 
 
 # ---------------------------------------------------------------------------------------------------- layout 2: parts
@@ -310,12 +428,15 @@ def blocks(lengths, max_tokens=1 << 28):
 
 
 def _weights_meta(tok_prefix, scale, stored, lengths):
-    src_bin = os.path.realpath((tok_prefix + ".loss_weights.bin") if stored else (tok_prefix + ".bin"))
+    src_base = (tok_prefix + ".loss_weights") if stored else tok_prefix
+    src_bin = os.path.realpath(src_base + ".bin")
+    src_idx = os.path.realpath(src_base + ".idx")
     st = os.stat(src_bin)
     return {
         "src_bin": src_bin,
         "src_size": st.st_size,
         "src_mtime_ns": st.st_mtime_ns,
+        "src_idx_sha256": _sha256_file(src_idx),
         "loss_weight": float(scale),
         "stored": bool(stored),
         "n_seq": int(len(lengths)),
@@ -329,7 +450,7 @@ def weights_done(wprefix, tok_prefix, scale, stored):
     if not os.path.exists(meta_path):
         return False
     try:
-        _, lengths = check_prefix(tok_prefix)
+        _, lengths = check_prefix(tok_prefix, allow_noncontiguous=True)
         expected = _weights_meta(tok_prefix, scale, stored, lengths)
         with open(meta_path) as f:
             cached = json.load(f)
@@ -340,15 +461,22 @@ def weights_done(wprefix, tok_prefix, scale, stored):
 
 def write_weights(prefix, out_prefix, scale, stored):
     """out_prefix.loss_weights.{bin,idx}: stored weights x scale, or the output masking x scale (float32)."""
-    code, lengths = check_prefix(prefix)
-    ends = np.concatenate([[0], np.cumsum(lengths.astype(np.int64))])
-    src = np.memmap(os.path.realpath((prefix + ".loss_weights.bin") if stored else (prefix + ".bin")), mode="r",
-                    dtype=DTYPES[read_index(prefix + ".loss_weights.idx")[0]] if stored else DTYPES[code])
+    code, lengths = check_prefix(prefix, allow_noncontiguous=True)
+    if stored:
+        wcode, wlengths = check_prefix(prefix + ".loss_weights", allow_noncontiguous=True)
+        assert np.array_equal(lengths, wlengths), f"token and weight indices differ: {prefix}"
+        _, _, pointers, _ = read_index(prefix + ".loss_weights.idx")
+        dtype = DTYPES[wcode]
+        src = np.memmap(os.path.realpath(prefix + ".loss_weights.bin"), mode="r", dtype=dtype)
+    else:
+        _, _, pointers, _ = read_index(prefix + ".idx")
+        dtype = DTYPES[code]
+        src = np.memmap(os.path.realpath(prefix + ".bin"), mode="r", dtype=dtype)
+    itemsize = np.dtype(dtype).itemsize
     total, count = 0.0, 0
     with open(out_prefix + ".loss_weights.bin.part", "wb") as f:
-        for a, b in blocks(lengths):
-            block = np.asarray(src[ends[a]:ends[b]])
-            w = block.astype(np.float32) * scale if stored else output_weights(block, lengths[a:b]) * scale
+        for block, seq_lens in _iter_prefix_blocks(src, lengths, pointers, itemsize):
+            w = block.astype(np.float32) * scale if stored else output_weights(block, seq_lens) * scale
             assert np.all(np.isfinite(w)) and np.all(w >= 0), f"bad weights in {prefix}"
             total += float(w.sum(dtype=np.float64))
             count += int((w > 0).sum())
@@ -364,18 +492,21 @@ def write_weights(prefix, out_prefix, scale, stored):
 
 def weight_stats(prefix, stored):
     """Sum of the weights and supervised tokens (weight > 0) of a prefix as the trainer weights it."""
-    code, lengths = check_prefix(prefix)
-    ends = np.concatenate([[0], np.cumsum(lengths.astype(np.int64))])
+    code, lengths = check_prefix(prefix, allow_noncontiguous=True)
     if stored:
-        wcode, wlengths = check_prefix(prefix + ".loss_weights")
+        wcode, wlengths = check_prefix(prefix + ".loss_weights", allow_noncontiguous=True)
         assert np.array_equal(lengths, wlengths), f"token and weight indices differ: {prefix}"
-        src = np.memmap(os.path.realpath(prefix + ".loss_weights.bin"), mode="r", dtype=DTYPES[wcode])
+        _, _, pointers, _ = read_index(prefix + ".loss_weights.idx")
+        dtype = DTYPES[wcode]
+        src = np.memmap(os.path.realpath(prefix + ".loss_weights.bin"), mode="r", dtype=dtype)
     else:
-        src = np.memmap(os.path.realpath(prefix + ".bin"), mode="r", dtype=DTYPES[code])
+        _, _, pointers, _ = read_index(prefix + ".idx")
+        dtype = DTYPES[code]
+        src = np.memmap(os.path.realpath(prefix + ".bin"), mode="r", dtype=dtype)
+    itemsize = np.dtype(dtype).itemsize
     total, count = 0.0, 0
-    for a, b in blocks(lengths):
-        block = np.asarray(src[ends[a]:ends[b]])
-        w = block.astype(np.float32) if stored else output_weights(block, lengths[a:b])
+    for block, seq_lens in _iter_prefix_blocks(src, lengths, pointers, itemsize):
+        w = block.astype(np.float32) if stored else output_weights(block, seq_lens)
         assert np.all(np.isfinite(w)) and np.all(w >= 0), f"bad weights in {prefix}"
         total += float(w.sum(dtype=np.float64))
         count += int((w > 0).sum())
@@ -401,6 +532,7 @@ def resolve(part, ds, rule, spec):
 def parts_main(spec, args, log):
     name, seed = spec["name"], int(spec.get("seed", 42))
     split = spec.get("split", "train")
+    subset_mode = resolve_subset_mode(spec, args)
     vspec = spec.get("validation", {}) or {}
     vsplit, vmax = vspec.get("split", "validation"), int(float(vspec.get("max_tokens", 4e6)))
     seq_len = int(spec.get("seq_len", 0))
@@ -425,10 +557,10 @@ def parts_main(spec, args, log):
             rule = rule or {}
             folder = resolve(part, ds, rule, spec)
             src = os.path.join(folder, split, "tokens")
-            code, lengths = check_prefix(src)
+            code, lengths = check_prefix(src, allow_noncontiguous=True)
             stored = os.path.exists(src + ".loss_weights.idx")
             if stored:
-                wcode, wlengths = check_prefix(src + ".loss_weights")
+                wcode, wlengths = check_prefix(src + ".loss_weights", allow_noncontiguous=True)
                 assert np.array_equal(lengths, wlengths), f"token and weight indices differ: {src}"
             weight = float(rule.get("loss_weight", part.get("loss_weight", 1.0)))
             assert weight > 0, f"{pname}/{ds}: loss_weight must be > 0 (leave the dataset out instead)"
@@ -455,7 +587,8 @@ def parts_main(spec, args, log):
             d["target"] = int(target * shares[ds] / sum(shares.values()))
     log(f"reference part {reference}: {ref_tokens:,} tokens" if reference is not None else "explicit-tokens spec (no reference part)")
 
-    report = {"name": name, "seed": seed, "split": split, "reference": reference, "parts": {}}
+    report = {"name": name, "seed": seed, "split": split, "reference": reference,
+              "subset_mode": subset_mode, "parts": {}}
     prefixes = []
     if not args.dry_run:
         os.makedirs(os.path.join(out, "subsets"), exist_ok=True)
@@ -506,9 +639,10 @@ def parts_main(spec, args, log):
                     continue
                 if kind == "subset":
                     os.makedirs(os.path.dirname(tok_prefix), exist_ok=True)
-                    copy_subset(d["src"], tok_prefix, sel, log, args.workers)
+                    build_subset(d["src"], tok_prefix, sel, log, args.workers, subset_mode)
                     if d["stored"]:
-                        copy_subset(d["src"] + ".loss_weights", tok_prefix + ".loss_weights", sel, log, args.workers)
+                        build_subset(d["src"] + ".loss_weights", tok_prefix + ".loss_weights",
+                                     sel, log, args.workers, subset_mode)
                 for ext in (".bin", ".idx"):
                     link(tok_prefix + ext, prefix + ext, out)
                 # Weights: stored as they are (weight 1), else written x weight; none for derived masking at 1.
@@ -539,7 +673,7 @@ def parts_main(spec, args, log):
                 if p.endswith(".loss_weights.bin"):
                     continue
                 prefix = p[:-4]
-                code, lengths = check_prefix(prefix)
+                code, lengths = check_prefix(prefix, allow_noncontiguous=True)
                 sources.append((prefix, code, lengths, os.path.exists(prefix + ".loss_weights.idx")))
         if not sources or vmax <= 0:
             log(f"validation {pname}: none")
@@ -556,7 +690,7 @@ def parts_main(spec, args, log):
             data = np.memmap(os.path.realpath(prefix + ".bin"), mode="r", dtype=DTYPES[code])
             wdata, wpointers, witem = None, None, 0
             if stored:
-                wcode, wlengths = check_prefix(prefix + ".loss_weights")
+                wcode, wlengths = check_prefix(prefix + ".loss_weights", allow_noncontiguous=True)
                 assert np.array_equal(lengths, wlengths), f"validation token and weight indices differ: {prefix}"
                 _, _, wpointers, _ = read_index(prefix + ".loss_weights.idx")
                 wdata = np.memmap(os.path.realpath(prefix + ".loss_weights.bin"), mode="r", dtype=DTYPES[wcode])
@@ -594,9 +728,10 @@ def parts_main(spec, args, log):
         log(f"validation {pname}: {len(lens):,} sequences, {int(lens.sum()):,} tokens -> {prefix}")
 
     # Check every prefix as the trainer reads it, and count tokens and weights per part.
+    allow_nc = (subset_mode == "index")
     totals = {"tokens": 0, "supervised": 0, "weight": 0.0}
     for pname, ds, prefix in prefixes:
-        code, lengths = check_prefix(prefix)
+        code, lengths = check_prefix(prefix, allow_noncontiguous=allow_nc)
         stored = os.path.exists(prefix + ".loss_weights.idx")
         wsum, wcount = weight_stats(prefix, stored)
         rp = report["parts"][pname]
@@ -620,7 +755,7 @@ def parts_main(spec, args, log):
     report["glob"] = "*__p[0-9][0-9]"
     with open(os.path.join(out, "mix.json"), "w") as f:
         json.dump(report, f, indent=1, default=str)
-    log(f"mix written to {out} (glob '*__p[0-9][0-9]', validation {vdir}); report {out}/mix.json")
+    log(f"mix written to {out} (glob '*__p[0-9][0-9]', subset_mode={subset_mode}, validation {vdir}); report {out}/mix.json")
 
 
 def main():
@@ -628,7 +763,13 @@ def main():
     ap.add_argument("spec")
     ap.add_argument("out_root")
     ap.add_argument("--dry-run", action="store_true", help="select and report, write nothing")
-    ap.add_argument("--workers", type=int, default=64, help="parallel copy processes per subset")
+    ap.add_argument("--workers", type=int, default=64, help="parallel copy processes per subset (subset_mode=copy)")
+    mode_group = ap.add_mutually_exclusive_group()
+    mode_group.add_argument("--subset-mode", choices=("copy", "index"), default=None,
+                            help="how to materialize subsets: 'copy' writes compact .bin files (default), "
+                                 "'index' writes zero-copy .idx views with symlinked .bin (overrides spec subset_mode)")
+    mode_group.add_argument("--zero-copy", action="store_const", const="index", dest="subset_mode",
+                            help="shorthand for --subset-mode index (zero-copy .idx views, 0 B copied)")
     args = ap.parse_args()
     spec = yaml.safe_load(open(args.spec))
     log = lambda m: print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)

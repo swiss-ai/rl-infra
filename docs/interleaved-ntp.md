@@ -64,7 +64,10 @@ trainer trains whole output frames and `<|wait|>`).
 
 A `parts` spec (`shared/sft/mixes/minichonk-ntp-r0.yaml`) sizes everything from the reference part (traces, read
 whole): `ratio: r` gives a part r times its tokens, spread over the part's datasets by `share` (default: their sizes);
-a dataset asked for more than it has is read in whole passes plus a random subset. `loss_weight: w` multiplies every
+a dataset asked for more than it has is read in whole passes plus a random subset. By default (`subset_mode: copy`)
+subsets write compact contiguous `.bin` files; pass `ZERO_COPY=1` to `mix.sh` (or `--zero-copy` / `subset_mode: index`)
+to write zero-copy `.idx` views with symlinked `.bin` files instead (0 bytes copied, seconds to build; see
+`shared/sft/mixes/README.md`). `loss_weight: w` multiplies every
 training weight of the part (stored weights are scaled into new files; datasets without stored weights get the
 trainer's masking written out times w). The trainer's loss is `sum(w x CE) / count(w > 0)` per batch, so w is the
 part's relative weight per supervised token. `mix.json` reports per part the tokens, supervised tokens and the share

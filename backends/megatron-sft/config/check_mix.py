@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Check an SFT/NTP mix folder as the Apertus SFT trainer will read it, before a run is submitted.
 
-For every training prefix (the task's glob) and every validation prefix (validation/): non-empty, positive sequence
-lengths, one sequence per document, integer token dtype, float32/float64 weight dtype, .bin sizes and contiguous
-pointers matching the index, token ids inside the vocabulary, weights (when stored) matching lengths/docs, finite,
-non-negative, and float32-representable; sequences longer than --seq-len (the trainer keeps only their prefix). On a
-sample of sequences per prefix, the Apertus 2 framing: every sequence starts with <s>; a document message is exactly
-`<s> <|in|> document <|hdr|> payload <|/in|>` with no control inside the payload and weight only on the payload;
-elsewhere (traces, SFT) weight sits only on output frames and <|wait|> (exact boolean toggle matching
-apertus_sft_dataset._output_mask), and every sequence has shifted supervision inside seq_len. Prints a table per part
-(mix.json of a parts mix) and exits 1 on any error.
+For every training prefix (the task's glob and depth) and every validation prefix (validation/): non-empty, positive
+sequence lengths, one sequence per document, integer token dtype, float32/float64 weight dtype, .bin sizes and pointers
+matching the index (both compact contiguous .bin files and Megatron-valid zero-copy subset .idx views), token ids
+inside the vocabulary, weights (when stored) matching lengths/docs, finite, non-negative, and float32-representable;
+sequences longer than --seq-len (the trainer keeps only their prefix). On a sample of sequences per prefix, the Apertus
+2 framing: every sequence starts with <s>; a document message is exactly `<s> <|in|> document <|hdr|> payload <|/in|>`
+with no control inside the payload and weight only on the payload; elsewhere (traces, SFT) weight sits only on output
+frames and <|wait|> (exact boolean toggle matching apertus_sft_dataset._output_mask), and every sequence has shifted
+supervision inside seq_len. Prints a table per part (mix.json of a parts mix) and exits 1 on any error.
 Called by check.sh (a one-node job); interleaved NTP rounds, docs/interleaved-ntp.md.
-  python3 check_mix.py <mix folder> [--glob '*__p[0-9][0-9]'] [--seq-len 16384] [--sample 200]
+  python3 check_mix.py <mix folder> [--glob '*__p[0-9][0-9]'] [--depth 1] [--seq-len 16384] [--sample 200]
 """
 import argparse
+import fnmatch
 import glob
 import json
 import os
@@ -62,8 +63,57 @@ def output_weights(t, out_id, out_end_id, wait_id):
     return (last_out > last_end_before) | (t == wait_id)
 
 
-def check_prefix(prefix, seq_len, sample, rng, errors, header_ids, ids, vocab, is_valid=False):
-    name = os.path.basename(prefix)
+def validate_pointers(lengths, pointers, item, bin_size, name, label, errors):
+    """Validate contiguous or zero-copy non-contiguous Megatron index pointers against .bin size."""
+    expected_ptrs = np.zeros(len(lengths), dtype=np.int64)
+    if len(lengths) > 1:
+        np.cumsum(lengths[:-1].astype(np.int64) * item, out=expected_ptrs[1:])
+    expected_bytes = int(lengths.astype(np.int64).sum()) * item
+    if np.array_equal(pointers, expected_ptrs) and bin_size == expected_bytes:
+        return True, "contiguous"
+    if (pointers < 0).any():
+        errors.append(f"{name}: {label}has negative pointer(s)")
+        return False, None
+    if (pointers % item != 0).any():
+        errors.append(f"{name}: {label}has unaligned pointer(s)")
+        return False, None
+    if len(lengths) > 1 and (pointers[1:] < pointers[:-1] + lengths[:-1].astype(np.int64) * item).any():
+        errors.append(f"{name}: {label}has overlapping or unsorted pointers")
+        return False, None
+    end = int(pointers[-1]) + int(lengths[-1]) * item
+    if end > bin_size:
+        errors.append(f"{name}: {label}.bin has {bin_size} bytes, index reaches {end}")
+        return False, None
+    return True, "zero-copy"
+
+
+def discover_prefixes(root, pattern, depth):
+    """Match train.sbatch's `find -L <root> -maxdepth <depth> -type f -name <pattern>.bin`."""
+    assert depth >= 1, f"depth must be >= 1, got {depth}"
+    if depth == 1:
+        return sorted(
+            p[:-4] for p in glob.glob(os.path.join(root, pattern + ".bin"))
+            if os.path.isfile(p) and not p.endswith(".loss_weights.bin")
+        )
+    found = set()
+    root_norm = os.path.normpath(root)
+    for dirpath, dirnames, filenames in os.walk(root_norm, followlinks=True):
+        rel = os.path.relpath(dirpath, root_norm)
+        cur_depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if cur_depth >= depth - 1:
+            dirnames[:] = []
+        for fname in filenames:
+            if fname.endswith(".loss_weights.bin"):
+                continue
+            if fnmatch.fnmatch(fname, pattern + ".bin"):
+                full = os.path.join(dirpath, fname)
+                if os.path.isfile(full):
+                    found.add(full[:-4])
+    return sorted(found)
+
+
+def check_prefix(prefix, seq_len, sample, rng, errors, header_ids, ids, vocab, is_valid=False, display_name=None):
+    name = display_name or os.path.basename(prefix)
     code, lengths, pointers, docs = read_index(prefix + ".idx")
     tok_dtype = DTYPES[code]
     item = np.dtype(tok_dtype).itemsize
@@ -79,14 +129,11 @@ def check_prefix(prefix, seq_len, sample, rng, errors, header_ids, ids, vocab, i
         return info
     if not np.array_equal(docs, np.arange(len(lengths) + 1)):
         errors.append(f"{name}: not one sequence per document")
-    expected_ptrs = np.zeros(len(lengths), dtype=np.int64)
-    if len(lengths) > 1:
-        np.cumsum(lengths[:-1].astype(np.int64) * item, out=expected_ptrs[1:])
-    if not np.array_equal(pointers, expected_ptrs):
-        errors.append(f"{name}: non-contiguous pointers")
-    if os.path.getsize(os.path.realpath(prefix + ".bin")) != info["tokens"] * item:
-        errors.append(f"{name}: .bin size does not match the index")
+    bin_size = os.path.getsize(os.path.realpath(prefix + ".bin"))
+    ok_ptrs, layout = validate_pointers(lengths, pointers, item, bin_size, name, "", errors)
+    if not ok_ptrs:
         return info
+    info["layout"] = layout
     long = int((lengths > seq_len).sum()) if seq_len else 0
     if long:
         info["longer_than_seq_len"] = long
@@ -111,14 +158,9 @@ def check_prefix(prefix, seq_len, sample, rng, errors, header_ids, ids, vocab, i
             errors.append(f"{name}: weight document indices differ from token document indices")
             return info
         wi = np.dtype(wdtype).itemsize
-        expected_wptrs = np.zeros(len(wlengths), dtype=np.int64)
-        if len(wlengths) > 1:
-            np.cumsum(wlengths[:-1].astype(np.int64) * wi, out=expected_wptrs[1:])
-        if not np.array_equal(wpointers, expected_wptrs):
-            errors.append(f"{name}: weight pointers are non-contiguous")
-            return info
-        if os.path.getsize(os.path.realpath(prefix + ".loss_weights.bin")) != info["tokens"] * wi:
-            errors.append(f"{name}: weight .bin size does not match the index")
+        wbin_size = os.path.getsize(os.path.realpath(prefix + ".loss_weights.bin"))
+        ok_wptrs, _ = validate_pointers(wlengths, wpointers, wi, wbin_size, name, "weight ", errors)
+        if not ok_wptrs:
             return info
         weights = np.memmap(os.path.realpath(prefix + ".loss_weights.bin"), dtype=wdtype, mode="r")
     info["weights"] = "stored" if stored else "derived"
@@ -176,6 +218,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mix")
     ap.add_argument("--glob", default=None, help="training prefixes (default: mix.json's, else *__p[0-9])")
+    ap.add_argument("--depth", type=int, default=1, help="directory depth for training prefixes (default: 1)")
     ap.add_argument("--seq-len", type=int, default=16384)
     ap.add_argument("--sample", type=int, default=200)
     ap.add_argument("--header-ids", default=None, help="token ids of the word `document` (default: from the documents' "
@@ -183,6 +226,7 @@ def main():
     ap.add_argument("--tokenizer", default=os.environ.get("TOKENIZER_MODEL", ""), help="Apertus_2_instruct directory")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
+    assert args.depth >= 1, f"--depth must be >= 1, got {args.depth}"
     report = {}
     if os.path.exists(os.path.join(args.mix, "mix.json")):
         with open(os.path.join(args.mix, "mix.json")) as f:
@@ -219,21 +263,23 @@ def main():
     rng = np.random.default_rng(args.seed)
     errors = []
     rows = []
-    train = sorted(p[:-4] for p in glob.glob(os.path.join(args.mix, pattern + ".bin"))
-                   if not p.endswith(".loss_weights.bin"))
+    train = discover_prefixes(args.mix, pattern, args.depth)
     valid = sorted(p[:-4] for p in glob.glob(os.path.join(args.mix, "validation", "*.bin"))
-                   if not p.endswith(".loss_weights.bin"))
+                   if os.path.isfile(p) and not p.endswith(".loss_weights.bin"))
     if not train:
-        errors.append(f"no training prefix {pattern}.bin under {args.mix}")
+        errors.append(f"no training prefix {pattern}.bin under {args.mix} (depth {args.depth})")
     for split, prefixes in (("train", train), ("validation", valid)):
         for p in prefixes:
+            dname = os.path.relpath(p, args.mix) if (split == "train" and args.depth > 1) else os.path.basename(p)
             info = check_prefix(p, args.seq_len, args.sample, rng, errors, header_ids, ids, vocab,
-                                is_valid=(split == "validation"))
-            rows.append((split, os.path.basename(p), info))
+                                is_valid=(split == "validation"), display_name=dname)
+            rows.append((split, dname, info))
     width = max([len(r[1]) for r in rows] + [10])
     print(f"{'split':<10} {'prefix':<{width}} {'sequences':>11} {'tokens':>15} {'weights':>8} {'kind':<22} mean w")
     for split, name, info in rows:
         notes = []
+        if info.get("layout") == "zero-copy":
+            notes.append("zero-copy")
         if info.get("longer_than_seq_len"):
             notes.append(f"{info['longer_than_seq_len']} longer than {args.seq_len}")
         if info.get("zero_weight_in_seq_len"):
