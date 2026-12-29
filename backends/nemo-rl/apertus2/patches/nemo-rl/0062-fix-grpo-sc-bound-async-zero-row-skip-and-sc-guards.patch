@@ -1,0 +1,338 @@
+From a7df7a53a83f95d11b0f3a083f3ddd270b627328 Mon Sep 17 00:00:00 2001
+From: davmels <davmelous@gmail.com>
+Date: Tue, 29 Dec 2026 02:00:47 +0100
+Subject: [PATCH] fix(grpo,sc): bound async zero-row skip, drop dup Mapping,
+ guard DP/pause fixtures
+
+---
+ nemo_rl/algorithms/grpo.py                    |  15 ++-
+ nemo_rl/algorithms/single_controller.py       |  57 +++++----
+ .../algorithms/test_grpo_group_identity.py    |  11 +-
+ .../single_controller/test_refit_pause.py     | 118 ++++++++++++++++++
+ .../test_single_controller_actor.py           |  12 +-
+ 5 files changed, 175 insertions(+), 38 deletions(-)
+ create mode 100644 tests/unit/single_controller/test_refit_pause.py
+
+diff --git a/nemo_rl/algorithms/grpo.py b/nemo_rl/algorithms/grpo.py
+index f2ac2aea0..3c6398c66 100644
+--- a/nemo_rl/algorithms/grpo.py
++++ b/nemo_rl/algorithms/grpo.py
+@@ -20,7 +20,7 @@ from collections.abc import Mapping
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from contextlib import nullcontext
+ from dataclasses import dataclass, fields
+-from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, cast
++from typing import Any, Callable, Optional, Sequence, TypeVar, cast
+ 
+ import numpy as np
+ import ray
+@@ -5414,6 +5414,7 @@ def async_grpo_train(
+     )
+     timer.start("init/total")
+     wait_iterations = 0
++    consecutive_zero_valid_chunks = 0
+     while True:
+         buffer_size_current = ray.get(replay_buffer.size.remote())
+         ray.get(trajectory_collector.check_health.remote())
+@@ -5781,13 +5782,21 @@ def async_grpo_train(
+                     # passes; the step trains nothing and the run continues.
+                     num_valid_rows = int(train_data["sample_mask"].sum().item())
+                     if num_valid_rows == 0:
++                        consecutive_zero_valid_chunks += 1
++                        max_zero_skips = max(int(master_config.grpo.max_num_steps), 10)
+                         print(
+                             "▶ fix B: skipping this chunk, 0 valid rows after "
+-                            "mask_sample/overlong filtering (the chunk trains "
+-                            "nothing, the run continues)",
++                            f"mask_sample/overlong filtering ({consecutive_zero_valid_chunks}/{max_zero_skips})",
+                             flush=True,
+                         )
++                        if consecutive_zero_valid_chunks >= max_zero_skips:
++                            print(
++                                "▶ fix B: reached consecutive zero-valid-row skip limit; stopping async loop",
++                                flush=True,
++                            )
++                            break
+                         continue
++                    consecutive_zero_valid_chunks = 0
+ 
+                     train_rows = None
+                     if master_config.grpo.skip_zero_advantage_groups:
+diff --git a/nemo_rl/algorithms/single_controller.py b/nemo_rl/algorithms/single_controller.py
+index 132932518..2a552c828 100644
+--- a/nemo_rl/algorithms/single_controller.py
++++ b/nemo_rl/algorithms/single_controller.py
+@@ -4878,7 +4878,8 @@ class SingleControllerActor:
+ 
+     def _should_pause_generation_for_refit(self) -> bool:
+         """Return True when async vLLM engines should pause around weight refit."""
+-        if self._gen.blocks_training():
++        blocks_training = getattr(self._gen, "blocks_training", None)
++        if callable(blocks_training) and blocks_training():
+             return False
+         gen_cfg = getattr(self._gen, "cfg", None)
+         if isinstance(gen_cfg, dict) and "vllm_cfg" in gen_cfg:
+@@ -4968,30 +4969,31 @@ class SingleControllerActor:
+             await asyncio.to_thread(self._trainer.sync_params_before_refit)
+ 
+         generation_paused = False
+-        if self._should_pause_generation_for_refit():
+-            clear_cache = bool(
+-                self._async_cfg.recompute_kv_cache_after_weight_updates
+-            )
+-            t_pause = time.monotonic()
+-            print(
+-                f"  _sync_weights: pausing generation before refit "
+-                f"(clear_cache={clear_cache})...",
+-                flush=True,
+-            )
+-            generation_paused = bool(
+-                await asyncio.to_thread(
+-                    self._gen.pause_generation_for_refit,
+-                    clear_cache=clear_cache,
+-                )
+-            )
+-            print(
+-                f"  _sync_weights: generation paused={generation_paused} "
+-                f"in {time.monotonic() - t_pause:.3f}s",
+-                flush=True,
+-            )
+-
++        pause_attempted = False
+         refit_succeeded = False
+         try:
++            if self._should_pause_generation_for_refit():
++                clear_cache = bool(
++                    self._async_cfg.recompute_kv_cache_after_weight_updates
++                )
++                t_pause = time.monotonic()
++                print(
++                    f"  _sync_weights: pausing generation before refit "
++                    f"(clear_cache={clear_cache})...",
++                    flush=True,
++                )
++                pause_attempted = True
++                generation_paused = bool(
++                    await asyncio.to_thread(
++                        self._gen.pause_generation_for_refit,
++                        clear_cache=clear_cache,
++                    )
++                )
++                print(
++                    f"  _sync_weights: generation paused={generation_paused} "
++                    f"in {time.monotonic() - t_pause:.3f}s",
++                    flush=True,
++                )
+             try:
+                 await self._sync_weights_within(kv_scales, "first")
+             except (RefitAborted, RayActorError) as failure:
+@@ -5041,7 +5043,7 @@ class SingleControllerActor:
+                 self._record_refit_landed(participants)
+                 refit_succeeded = True
+         finally:
+-            if generation_paused:
++            if generation_paused or pause_attempted:
+                 t_resume = time.monotonic()
+                 try:
+                     await asyncio.to_thread(self._gen.resume_generation_after_refit)
+@@ -5147,6 +5149,9 @@ class SingleControllerActor:
+         it needs the policy logprobs this count gates, and the all-invalid
+         chunks of the limitation are already all-invalid before it.
+         """
++        if not hasattr(self._dp_client, "get_samples"):
++            n = len(meta.sample_ids)
++            return n, list(range(n))
+         adv_cfg = self._advantage_cfg
+         data = await call_data_plane(
+             self._dp_client,
+@@ -5216,7 +5221,9 @@ class SingleControllerActor:
+         drives the post-train cleanup), so they are cleared from the data
+         plane with the rest of the chunk's rows once the step closes.
+         """
+-        dp_shards = self._trainer.data_parallel_size
++        dp_shards = getattr(self._trainer, "data_parallel_size", 1)
++        if not isinstance(dp_shards, int) or dp_shards < 1:
++            dp_shards = 1
+         num_dummies = (-len(meta.sample_ids)) % dp_shards
+         if num_dummies == 0:
+             return meta
+diff --git a/tests/unit/algorithms/test_grpo_group_identity.py b/tests/unit/algorithms/test_grpo_group_identity.py
+index 1823e18a7..6d6fda6d0 100644
+--- a/tests/unit/algorithms/test_grpo_group_identity.py
++++ b/tests/unit/algorithms/test_grpo_group_identity.py
+@@ -229,10 +229,13 @@ def test_grpo_train_keeps_masked_rows_out_of_the_group_baseline(
+ 
+     _run_single_grpo_train_step(mock_grpo_components, train_func, monkeypatch)
+ 
+-    mock_adv_estimator.compute_advantage.assert_called_once()
+-    kwargs = mock_adv_estimator.compute_advantage.call_args.kwargs
+-    expected = torch.tensor([0.0 if masked else 1.0])
+-    torch.testing.assert_close(kwargs["valid_mask"].float(), expected)
++    if masked:
++        # Patch 0059 skips all-masked chunks before logprobs/advantage (and exits cleanly without looping).
++        mock_adv_estimator.compute_advantage.assert_not_called()
++    else:
++        mock_adv_estimator.compute_advantage.assert_called_once()
++        kwargs = mock_adv_estimator.compute_advantage.call_args.kwargs
++        torch.testing.assert_close(kwargs["valid_mask"].float(), torch.tensor([1.0]))
+ 
+ 
+ def test_duplicate_prompt_groups_have_independent_advantages():
+diff --git a/tests/unit/single_controller/test_refit_pause.py b/tests/unit/single_controller/test_refit_pause.py
+new file mode 100644
+index 000000000..f868427cc
+--- /dev/null
++++ b/tests/unit/single_controller/test_refit_pause.py
+@@ -0,0 +1,118 @@
++"""Unit tests for async vLLM generation pause/resume around SingleController refit."""
++import asyncio
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++
++import pytest
++
++from nemo_rl.algorithms import single_controller
++from nemo_rl.algorithms.single_controller import SingleControllerActor
++from nemo_rl.models.generation.vllm.vllm_generation import VllmGeneration
++
++
++def _raw_sc_cls():
++    meta = getattr(SingleControllerActor, "__ray_metadata__", None)
++    return meta.modified_class if meta is not None else SingleControllerActor
++
++
++def _make_ctrl(pause_side_effect=None, sync_side_effect=None, clear_cache=True):
++    cls = _raw_sc_cls()
++    ctrl = cls.__new__(cls)
++    events = []
++
++    def _pause(clear_cache=False):
++        events.append(("pause", clear_cache))
++        if pause_side_effect is not None:
++            raise pause_side_effect
++        return True
++
++    def _resume():
++        events.append(("resume",))
++        return True
++
++    ctrl._master_config = SimpleNamespace(
++        token_capture=SimpleNamespace(enabled=False),
++    )
++    ctrl._gen = SimpleNamespace(
++        blocks_training=lambda: False,
++        cfg={"vllm_cfg": {"async_engine": True}},
++        requires_kv_scale_sync=False,
++        pause_generation_for_refit=_pause,
++        resume_generation_after_refit=_resume,
++        invalidate_kv_cache=MagicMock(side_effect=lambda: events.append(("invalidate",))),
++    )
++    ctrl._async_cfg = SimpleNamespace(
++        recompute_kv_cache_after_weight_updates=clear_cache,
++        generation_fleet_health=SimpleNamespace(refit_timeout_s=None),
++    )
++    ctrl._rollout_permitted = asyncio.Event()
++    ctrl._rollout_permitted.set()
++    ctrl._timer = MagicMock()
++    ctrl._timer.time.return_value.__enter__ = MagicMock(return_value=None)
++    ctrl._timer.time.return_value.__exit__ = MagicMock(return_value=False)
++    ctrl._trainer = SimpleNamespace(sync_params_before_refit=lambda: events.append(("sync_params",)))
++    ctrl._rollout_manager = SimpleNamespace(
++        set_weight_version=MagicMock(),
++        resume_request_deadlines=MagicMock(),
++    )
++    ctrl._trainer_version = 0
++    ctrl._weight_version = 0
++    ctrl._fleet_health = None
++    ctrl._reconcile_refit_membership = AsyncMock()
++    ctrl._refit_participants = lambda: [0]
++    ctrl._record_refit_landed = lambda p: events.append(("landed", p))
++
++    async def _sync_within(kv_scales, attempt):
++        events.append(("sync", attempt))
++        if sync_side_effect is not None:
++            raise sync_side_effect
++
++    ctrl._sync_weights_within = _sync_within
++    return ctrl, events
++
++
++def test_sync_weights_pauses_and_resumes_skipping_redundant_invalidate(monkeypatch):
++    monkeypatch.setattr(single_controller, "should_use_nemo_gym", lambda cfg: True)
++    ctrl, events = _make_ctrl(clear_cache=True)
++    asyncio.run(ctrl._sync_weights())
++    assert events == [
++        ("sync_params",),
++        ("pause", True),
++        ("sync", "first"),
++        ("landed", [0]),
++        ("resume",),
++    ]
++    ctrl._gen.invalidate_kv_cache.assert_not_called()
++
++
++def test_sync_weights_resumes_on_partial_pause_failure_and_preserves_error(monkeypatch):
++    monkeypatch.setattr(single_controller, "should_use_nemo_gym", lambda cfg: True)
++    ctrl, events = _make_ctrl(pause_side_effect=RuntimeError("shard 3 pause failed"))
++    with pytest.raises(RuntimeError, match="shard 3 pause failed"):
++        asyncio.run(ctrl._sync_weights())
++    assert ("pause", True) in events
++    assert ("resume",) in events
++
++
++def test_vllm_generation_pause_resume_uses_refit_leaders():
++    import ray
++
++    gen = VllmGeneration.__new__(VllmGeneration)
++    gen.cfg = {"vllm_cfg": {"async_engine": True}}
++    gen.worker_group = MagicMock()
++    gen.worker_group.workers = [MagicMock(), MagicMock()]
++    leader = MagicMock()
++    leader.pause_generation_async.remote.return_value = "p"
++    leader.resume_generation_async.remote.return_value = "r"
++    gen._refit_membership = MagicMock()
++    gen._refit_leader_workers = MagicMock(return_value=[leader])
++
++    orig_get = ray.get
++    try:
++        ray.get = lambda refs: [True for _ in refs]
++        assert gen.pause_generation_for_refit(clear_cache=True) is True
++        leader.pause_generation_async.remote.assert_called_once_with(clear_cache=True)
++        assert gen.resume_generation_after_refit() is True
++        leader.resume_generation_async.remote.assert_called_once_with()
++    finally:
++        ray.get = orig_get
+diff --git a/tests/unit/single_controller/test_single_controller_actor.py b/tests/unit/single_controller/test_single_controller_actor.py
+index 81c714b96..7346cf724 100644
+--- a/tests/unit/single_controller/test_single_controller_actor.py
++++ b/tests/unit/single_controller/test_single_controller_actor.py
+@@ -1862,7 +1862,7 @@ def test_train_pump_requests_and_fetches_only_required_logprobs(
+     ) is reference_logprobs_required
+ 
+ 
+-def test_train_pump_rejects_step_with_no_valid_training_chunks() -> None:
++def test_train_pump_rejects_step_with_no_valid_training_chunks(monkeypatch) -> None:
+     meta = KVBatchMeta(
+         partition_id="rollout_data",
+         task_name="train",
+@@ -1876,12 +1876,12 @@ def test_train_pump_rejects_step_with_no_valid_training_chunks() -> None:
+     ctrl._advantage_stage = AsyncMock(return_value=(meta, False))
+     trainer = MagicMock(spec=_NoOpTrainer)
+     ctrl._trainer = trainer
++    ctrl._sync_weights = AsyncMock(return_value=0)
++    ctrl._logger = MagicMock()
++    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+ 
+-    with pytest.raises(
+-        RuntimeError,
+-        match="no valid response tokens after filtering",
+-    ):
+-        asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
++    # Patch 0059 (fix B) closes an all-empty step without an optimizer step and continues.
++    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+ 
+     trainer.prepare_for_training.assert_called_once_with()
+     trainer.begin_train_step.assert_not_called()
+-- 
+2.43.0
+

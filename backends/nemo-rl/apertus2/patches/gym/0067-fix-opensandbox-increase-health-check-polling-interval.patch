@@ -1,0 +1,134 @@
+diff --git a/nemo_gym/sandbox/providers/opensandbox/provider.py b/nemo_gym/sandbox/providers/opensandbox/provider.py
+index 767911e..fe6bc64 100644
+--- a/nemo_gym/sandbox/providers/opensandbox/provider.py
++++ b/nemo_gym/sandbox/providers/opensandbox/provider.py
+@@ -18,6 +18,7 @@ import asyncio
+ import hashlib
+ import ipaddress
+ import logging
++import random
+ import re
+ import shlex
+ from collections.abc import Mapping
+@@ -626,6 +627,8 @@ class OpenSandboxCreateConfig:
+     retry_max_delay_s: float = 60.0
+     image_pull_policy: str | None = DEFAULT_IMAGE_PULL_POLICY
+     skip_health_check: bool = False
++    health_check_poll_s: float = 3.0
++    health_check_poll_jitter: float = 0.25
+     connect_attempt_timeout_s: float = 30.0
+     connect_poll_s: float = 2.0
+ 
+@@ -644,6 +647,10 @@ class OpenSandboxCreateConfig:
+             raise ValueError("create.retry_max_delay_s must be >= 0")
+         if self.connect_attempt_timeout_s <= 0:
+             raise ValueError("create.connect_attempt_timeout_s must be > 0")
++        if self.health_check_poll_s <= 0:
++            raise ValueError("create.health_check_poll_s must be > 0")
++        if not 0.0 <= self.health_check_poll_jitter < 1.0:
++            raise ValueError("create.health_check_poll_jitter must be in [0, 1)")
+         if self.connect_poll_s <= 0:
+             raise ValueError("create.connect_poll_s must be > 0")
+ 
+@@ -1183,6 +1190,7 @@ class OpenSandboxProvider:
+                 sandbox_id,
+                 connection_config=self._connection_config(request_timeout_s=timeout_s),
+                 connect_timeout=timedelta(seconds=timeout_s),
++                health_check_polling_interval=self._health_check_polling_interval(),
+                 skip_health_check=self._create.skip_health_check,
+             ),
+             timeout=timeout_s,
+@@ -1378,6 +1386,13 @@ class OpenSandboxProvider:
+                 e,
+             )
+ 
++    def _health_check_polling_interval(self) -> timedelta:
++        base_s = self._create.health_check_poll_s
++        jitter = self._create.health_check_poll_jitter
++        if jitter > 0:
++            base_s *= random.uniform(1.0 - jitter, 1.0 + jitter)
++        return timedelta(seconds=base_s)
++
+     async def _connect_after_create(self, handle: SandboxHandle, spec: SandboxSpec) -> SandboxHandle:
+         """Reconnect after SDK create so follow-up calls use a fresh SDK handle."""
+         timeout_s = spec.ready_timeout_s
+@@ -1407,6 +1422,7 @@ class OpenSandboxProvider:
+                         handle.sandbox_id,
+                         connection_config=self._connection_config(),
+                         connect_timeout=timedelta(seconds=attempt_timeout_s),
++                        health_check_polling_interval=self._health_check_polling_interval(),
+                         skip_health_check=self._create.skip_health_check,
+                     ),
+                     timeout=attempt_timeout_s,
+@@ -1470,6 +1486,7 @@ class OpenSandboxProvider:
+             "resource": _resource_map(limits),
+             "extensions": self._resolve_extensions(options.extensions),
+             "connection_config": self._connection_config(request_timeout_s=self._create.request_timeout_s),
++            "health_check_polling_interval": self._health_check_polling_interval(),
+         }
+         if requests is not None:
+             kwargs["resource_requests"] = _resource_map(requests)
+diff --git a/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml b/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+index 02c2e1b..57f3419 100644
+--- a/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
++++ b/nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+@@ -51,6 +51,10 @@ sandbox:
+       # Skipping the check lets the first command race a pod whose exec daemon
+       # is not listening yet, which returns a 502 and kills the rollout.
+       skip_health_check: false
++      # SDK defaults to 200ms with no jitter (5 GET /ping/s per pending pod),
++      # which saturates OpenSandbox / ingress above 2K concurrent sandboxes.
++      health_check_poll_s: 3.0
++      health_check_poll_jitter: 0.25
+       retries: 10
+       # Total seconds for all attempts of one create: no new attempt starts after it (the one in flight
+       # finishes). An attempt can wait the server's pod-ready limit (e.g. 600 s while an image pull hangs),
+diff --git a/tests/unit_tests/test_opensandbox_provider.py b/tests/unit_tests/test_opensandbox_provider.py
+index bbcf75c..17659fc 100644
+--- a/tests/unit_tests/test_opensandbox_provider.py
++++ b/tests/unit_tests/test_opensandbox_provider.py
+@@ -1886,6 +1886,44 @@ async def test_connect_honours_skip_health_check_opt_out(fake_opensandbox_sdk: N
+     assert FakeSandbox.connected_kwargs["skip_health_check"] is True
+ 
+ 
++def test_health_check_poll_config_validation() -> None:
++    with pytest.raises(ValueError, match="health_check_poll_s"):
++        opensandbox_provider.OpenSandboxCreateConfig(health_check_poll_s=0)
++    with pytest.raises(ValueError, match="health_check_poll_jitter"):
++        opensandbox_provider.OpenSandboxCreateConfig(health_check_poll_jitter=-0.1)
++    with pytest.raises(ValueError, match="health_check_poll_jitter"):
++        opensandbox_provider.OpenSandboxCreateConfig(health_check_poll_jitter=1.0)
++
++
++async def test_create_and_connect_pass_jittered_health_check_polling_interval(
++    fake_opensandbox_sdk: None,
++) -> None:
++    provider = opensandbox_provider.OpenSandboxProvider(
++        create={"health_check_poll_s": 4.0, "health_check_poll_jitter": 0.25},
++        probe={"command": None},
++    )
++
++    await provider.create(opensandbox_provider.SandboxSpec(image="img:1"))
++    create_interval = FakeSandbox.created_kwargs["health_check_polling_interval"]
++    assert 3.0 <= create_interval.total_seconds() <= 5.0
++
++    await provider.connect({"sandbox_id": "sandbox-9"})
++    connect_interval = FakeSandbox.connected_kwargs["health_check_polling_interval"]
++    assert 3.0 <= connect_interval.total_seconds() <= 5.0
++
++
++async def test_create_passes_exact_health_check_polling_interval_without_jitter(
++    fake_opensandbox_sdk: None,
++) -> None:
++    provider = opensandbox_provider.OpenSandboxProvider(
++        create={"health_check_poll_s": 3.5, "health_check_poll_jitter": 0.0},
++        probe={"command": None},
++    )
++
++    await provider.create(opensandbox_provider.SandboxSpec(image="img:1"))
++    assert FakeSandbox.created_kwargs["health_check_polling_interval"] == timedelta(seconds=3.5)
++
++
+ @pytest.mark.asyncio
+ async def test_exec_retries_backend_connect_502_despite_zero_command_retries(
+     monkeypatch: pytest.MonkeyPatch,

@@ -1,0 +1,57 @@
+# Task overlay: GitHub Copilot CLI (github/copilot-cli, proprietary; NOT open source — we do NOT
+# modify, adapt, translate, fork, vendor or redistribute it modified/standalone; notices retained;
+# no GitHub trademarks used) instead of Terminus-2, inside the task sandbox (run-agent-v.sh
+# AGENT=copilot, always together with tunnel-sc.yaml). Copilot CLI calls the model through the
+# per-sandbox reverse tunnel, sandbox 127.0.0.1:8000 -> policy_model (Gym patches 0016+0017),
+# like hermes-sc.yaml.
+#
+# Gym patch 0055 (CopilotCliNemoGym, custom_agents/copilot_cli_nemo_gym.py):
+#   - install: the agent-image-volumes OCI image (rl-registry rl-tools/copilot, built from the
+#     official x86_64 release asset fetch-copilot.sh used to fetch — now on the agent-image-volumes
+#     branch; the binary is UNMODIFIED — proprietary, we do not modify/vendor it) is mounted into
+#     every sandbox at /opt/rl-tools/copilot/<version>/ (Gym patch 0049's mounted mode, the
+#     Breithorn read-only image volume); the adapter only checks the mounted binary.
+#   - BYOK: COPILOT_PROVIDER_TYPE=openai, COPILOT_PROVIDER_BASE_URL at the tunnelled policy_model
+#     (base-url ALWAYS set: --model without base-url silently substitutes the subscription model,
+#     issue #5343), COPILOT_MODEL=policy, NO API key (our endpoint needs none),
+#     COPILOT_PROVIDER_WIRE_API=completions. Whether GitHub auth (/login, GH_TOKEN/GITHUB_TOKEN,
+#     COPILOT_CONNECTION_TOKEN) or an active Copilot subscription + Copilot Requests is required
+#     in pure-BYOK mode is UNVERIFIED; check_model_credentials is a no-op (as HermesNemoGym).
+#   - capture: token-capture fit for Copilot is UNVERIFIED (extra calls / history rewrites /
+#     retries / title calls can break lineage; harbor masking applies).
+#
+# Env (run-agent-v.sh exports them when set):
+#   COPILOT_VERSION      default 1.0.121; another version needs a new image in rl-tools/copilot
+#   COPILOT_TIMEOUT_SEC  default 1740 (run-cv.yaml): Copilot CLI is ended with exit 124 before
+#                        the agent cap
+env:
+  nemo_gym:
+    harbor_agent:
+      responses_api_agents:
+        harbor_agent:
+          harbor_agent_name: null
+          harbor_agent_import_path: "responses_api_agents.harbor_agent.custom_agents.copilot_cli_nemo_gym:CopilotCliNemoGym"
+          # the tunnel's sandbox end (tunnel-sc.yaml pod_port); harbor_agent appends /ng-rollout/<id>/...
+          harbor_model_base_url: http://127.0.0.1:8000
+          harbor_agent_kwargs:
+            version: ${oc.env:COPILOT_VERSION,1.0.121}
+            # the agent-image-volumes OCI image mounted into every sandbox (Gym patch 0049's
+            # mounted mode, /opt/rl-tools/<name>/<version>/<binary>); nothing is uploaded
+            copilot_install: mounted
+            copilot_bin: /opt/rl-tools/copilot/${oc.env:COPILOT_VERSION,1.0.121}/copilot
+            # oc.decode: oc.env returns strings
+            copilot_timeout_sec: ${oc.decode:${oc.env:COPILOT_TIMEOUT_SEC,1740}}
+            model_info:
+              max_input_tokens: ${policy.max_total_sequence_length}
+              max_output_tokens: ${policy.generation.max_new_tokens}
+            # deep-merged last into Copilot CLI's settings
+            copilot_config: {}
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          # REQUIRED: Copilot CLI sends no temperature or top_p; NeMo-RL's HTTP server asserts the train profile
+          # (vllm_worker_async.py). Gym applies these last to every engine request.
+          sampling_overrides:
+            temperature: ${policy.generation.temperature}
+            top_p: ${policy.generation.top_p}
+            max_tokens: ${policy.generation.max_new_tokens}

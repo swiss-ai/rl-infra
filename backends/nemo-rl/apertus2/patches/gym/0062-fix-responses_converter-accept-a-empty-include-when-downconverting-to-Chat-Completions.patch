@@ -1,0 +1,33 @@
+diff --git a/nemo_gym/responses_converter.py b/nemo_gym/responses_converter.py
+index 6862a1b80..4586f113d 100644
+--- a/nemo_gym/responses_converter.py
++++ b/nemo_gym/responses_converter.py
+@@ -169,6 +169,8 @@ class ResponsesConverter(BaseModel):
+         responses_create_params: NeMoGymResponseCreateParamsNonStreaming,
+     ) -> NeMoGymChatCompletionCreateParamsNonStreaming:
+         responses_create_params = responses_create_params.model_dump(exclude_none=True, exclude_unset=True)
++        if responses_create_params.get("include") == []:
++            del responses_create_params["include"]
+ 
+         unsupported_fields = sorted(
+             {
+diff --git a/tests/unit_tests/test_responses_converter.py b/tests/unit_tests/test_responses_converter.py
+index 7e101b7f4..535587916 100644
+--- a/tests/unit_tests/test_responses_converter.py
++++ b/tests/unit_tests/test_responses_converter.py
+@@ -1639,6 +1639,15 @@ def test_downconverting_present_responses_only_fields_fails_explicitly(
+         converter.responses_to_chat_completion_create_params(params)
+ 
+ 
++def test_downconverting_treats_empty_include_as_absent(converter: ResponsesConverter):
++    params = NeMoGymResponseCreateParamsNonStreaming(input="hi", include=[])
++
++    chat_params = converter.responses_to_chat_completion_create_params(params)
++
++    assert "include" not in chat_params.model_dump(exclude_unset=True)
++    assert chat_params.messages == [{"content": [{"text": "hi", "type": "text"}], "role": "user"}]
++
++
+ def test_downconverting_null_responses_only_fields_treats_them_as_absent(converter: ResponsesConverter):
+     params = NeMoGymResponseCreateParamsNonStreaming(
+         input="hi",

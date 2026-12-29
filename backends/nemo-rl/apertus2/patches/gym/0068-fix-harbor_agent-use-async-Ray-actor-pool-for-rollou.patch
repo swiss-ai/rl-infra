@@ -1,0 +1,290 @@
+From 29065a106a322c9e2f9e171833d524c0c365820d Mon Sep 17 00:00:00 2001
+From: Konstantinos Pitas <cwstas2007@hotmail.com>
+Date: Tue, 22 Dec 2026 12:41:27 +0100
+Subject: [PATCH] fix(harbor_agent): use async Ray actor pool for rollout
+ dispatch
+
+---
+ responses_api_agents/harbor_agent/app.py      | 91 +++++++++++++++---
+ .../configs/harbor_agent_opensandbox.yaml     |  4 +
+ .../harbor_agent_opensandbox_training.yaml    |  4 +
+ .../harbor_agent/tests/test_app.py            | 96 +++++++++++++++++++
+ 4 files changed, 182 insertions(+), 13 deletions(-)
+
+diff --git a/responses_api_agents/harbor_agent/app.py b/responses_api_agents/harbor_agent/app.py
+index c270a6fd..5bb03c23 100644
+--- a/responses_api_agents/harbor_agent/app.py
++++ b/responses_api_agents/harbor_agent/app.py
+@@ -14,6 +14,7 @@
+ # limitations under the License.
+ import asyncio
+ import json
++import math
+ import re
+ import sys
+ from asyncio import Semaphore
+@@ -26,7 +27,7 @@ from uuid import uuid4
+ import ray
+ from fastapi import Body, FastAPI
+ from omegaconf import OmegaConf
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, PrivateAttr
+ 
+ from nemo_gym.base_resources_server import (
+     BaseRunRequest,
+@@ -69,6 +70,16 @@ class HarborAgentConfig(BaseResponsesAPIAgentConfig):
+     # value runs far more of them than Ray's default of 1 CPU/task, which caps
+     # concurrency at the driver's CPU count.
+     harbor_ray_task_num_cpus: Optional[float] = None
++    # Async Ray actor pool for Harbor trials. When > 0, rollouts are multiplexed
++    # across a fixed pool of long-lived async HarborRunnerActor processes instead
++    # of spawning 1 synchronous Ray task/process per concurrent rollout.
++    harbor_ray_actor_max_concurrency: int = 0
++    # Explicit number of HarborRunnerActor instances in the pool. When None and
++    # harbor_ray_actor_max_concurrency > 0, auto-sizes to
++    # ceil(concurrency / harbor_ray_actor_max_concurrency).
++    harbor_ray_num_actors: Optional[int] = None
++    # CPUs reserved per HarborRunnerActor process.
++    harbor_ray_actor_num_cpus: float = 1.0
+ 
+     # --- Harbor agent settings ---
+     # Name of a built-in Harbor agent (e.g. "terminus-2", "claude-code", "aider").
+@@ -263,6 +274,19 @@ def runner_ray_remote(runner: Callable, params: dict[str, Any]) -> Any:
+     return runner(**params)
+ 
+ 
++@ray.remote(
++    scheduling_strategy="SPREAD",
++    runtime_env={
++        "py_executable": sys.executable,
++    },
++)
++class HarborRunnerActor:
++    """Long-lived async Ray actor that multiplexes Harbor trials on one event loop."""
++
++    async def run(self, job_config_dict: dict) -> str:
++        return await run_harbor_job(job_config_dict)
++
++
+ _RAY_TASK_RUNTIME_ENV: Optional[dict[str, Any]] = None
+ 
+ 
+@@ -295,9 +319,61 @@ class HarborAgent(SimpleResponsesAPIAgent):
+     config: HarborAgentConfig
+     sem: Semaphore = None
+     model_config = ConfigDict(arbitrary_types_allowed=True)
++    _actor_pool: Optional[list[Any]] = PrivateAttr(default=None)
++    _actor_inflight: list[int] = PrivateAttr(default_factory=list)
++    _actor_pool_lock: Optional[asyncio.Lock] = PrivateAttr(default=None)
+ 
+     def model_post_init(self, __context: Any) -> None:
+         self.sem = Semaphore(self.config.concurrency)
++        self._actor_pool = None
++        self._actor_inflight = []
++        self._actor_pool_lock = None
++
++    async def _ensure_actor_pool(self) -> list[Any]:
++        if self._actor_pool is not None:
++            return self._actor_pool
++        if self._actor_pool_lock is None:
++            self._actor_pool_lock = asyncio.Lock()
++        async with self._actor_pool_lock:
++            if self._actor_pool is not None:
++                return self._actor_pool
++            max_conc = self.config.harbor_ray_actor_max_concurrency
++            num_actors = self.config.harbor_ray_num_actors or max(
++                1, math.ceil(self.config.concurrency / max_conc)
++            )
++            actor_cls = HarborRunnerActor.options(
++                runtime_env=_ray_task_runtime_env(),
++                num_cpus=self.config.harbor_ray_actor_num_cpus,
++                max_concurrency=max_conc,
++                max_restarts=-1,
++                max_task_retries=0,
++            )
++            self._actor_pool = [actor_cls.remote() for _ in range(num_actors)]
++            self._actor_inflight = [0] * num_actors
++            return self._actor_pool
++
++    async def _run_on_ray(self, job_config_dict: dict) -> str:
++        if self.config.harbor_ray_actor_max_concurrency > 0:
++            pool = await self._ensure_actor_pool()
++            idx = min(range(len(pool)), key=lambda i: self._actor_inflight[i])
++            self._actor_inflight[idx] += 1
++            try:
++                return await pool[idx].run.remote(job_config_dict)
++            finally:
++                self._actor_inflight[idx] -= 1
++
++        params = dict(
++            job_config_dict=job_config_dict,
++        )
++        runner_options: dict[str, Any] = {"runtime_env": _ray_task_runtime_env()}
++        if self.config.harbor_ray_task_num_cpus is not None:
++            runner_options["num_cpus"] = self.config.harbor_ray_task_num_cpus
++        runner = runner_ray_remote.options(**runner_options)
++        future = runner.remote(_run_harbor_job_sync, params)
++        # Await the ObjectRef directly; to_thread(ray.get, ...) would pin
++        # one executor thread per in-flight trial, so completed trials
++        # would queue behind long-running ones.
++        return await future
+ 
+     def setup_webserver(self) -> FastAPI:
+         app = FastAPI()
+@@ -349,18 +425,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
+ 
+             run_error: Optional[Exception] = None
+             try:
+-                params = dict(
+-                    job_config_dict=job_config_dict,
+-                )
+-                runner_options: dict[str, Any] = {"runtime_env": _ray_task_runtime_env()}
+-                if self.config.harbor_ray_task_num_cpus is not None:
+-                    runner_options["num_cpus"] = self.config.harbor_ray_task_num_cpus
+-                runner = runner_ray_remote.options(**runner_options)
+-                future = runner.remote(_run_harbor_job_sync, params)
+-                # Await the ObjectRef directly; to_thread(ray.get, ...) would pin
+-                # one executor thread per in-flight trial, so completed trials
+-                # would queue behind long-running ones.
+-                trial_dir_path = await future
++                trial_dir_path = await self._run_on_ray(job_config_dict)
+                 trial_dir = Path(trial_dir_path)
+ 
+                 def _read_trial_files():
+diff --git a/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox.yaml b/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox.yaml
+index 42458049..3b07ac2e 100644
+--- a/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox.yaml
++++ b/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox.yaml
+@@ -26,6 +26,10 @@ harbor_agent:
+       # Jobs are I/O-bound, so reserve a fraction of a CPU each; Ray's default
+       # of 1 CPU/task would cap them at the driver's CPU count.
+       harbor_ray_task_num_cpus: 0.25
++      # Multiplex up to 64 I/O-bound trials per async Ray actor instead of
++      # spawning 1 Python worker process per concurrent rollout.
++      harbor_ray_actor_max_concurrency: 64
++      harbor_ray_actor_num_cpus: 1.0
+ 
+       harbor_datasets:
+         terminal_bench:
+diff --git a/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml b/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml
+index a046df9e..0c3b9860 100644
+--- a/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml
++++ b/responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml
+@@ -28,6 +28,10 @@ harbor_agent:
+       # Jobs are I/O-bound, so reserve a fraction of a CPU each; Ray's default
+       # of 1 CPU/task would cap them at the driver's CPU count.
+       harbor_ray_task_num_cpus: 0.25
++      # Multiplex up to 64 I/O-bound trials per async Ray actor instead of
++      # spawning 1 Python worker process per concurrent rollout.
++      harbor_ray_actor_max_concurrency: 64
++      harbor_ray_actor_num_cpus: 1.0
+ 
+       # Filled in by the trainer: `<alias>: {local_dataset_path: ...}`, where
+       # <alias> is the left half of every row's `<alias>::<task_name>` id.
+diff --git a/responses_api_agents/harbor_agent/tests/test_app.py b/responses_api_agents/harbor_agent/tests/test_app.py
+index 7f4e5ee7..cec759ba 100644
+--- a/responses_api_agents/harbor_agent/tests/test_app.py
++++ b/responses_api_agents/harbor_agent/tests/test_app.py
+@@ -1453,3 +1453,99 @@ class TestAgentOptionsSchema:
+             },
+         )
+         AgentFactory.run_preflight(config, skip_credential_checks=True)
++
++
++class TestAsyncActorPool:
++    def test_actor_pool_autosize_and_least_loaded_routing(self):
++        import asyncio
++        agent = _make_server(
++            concurrency=130,
++            harbor_ray_actor_max_concurrency=64,
++            harbor_ray_actor_num_cpus=1.0,
++        )
++
++        created_actors = []
++        started = asyncio.Event()
++        release = asyncio.Event()
++        calls_per_actor = []
++
++        def _make_actor():
++            idx = len(created_actors)
++            calls_per_actor.append(0)
++            actor = MagicMock()
++
++            def _remote(job_cfg):
++                calls_per_actor[idx] += 1
++
++                async def _coro():
++                    if sum(calls_per_actor) >= 6:
++                        started.set()
++                    await release.wait()
++                    return f"/tmp/trial_{idx}_{job_cfg['id']}"
++
++                return _coro()
++
++            actor.run.remote.side_effect = _remote
++            created_actors.append(actor)
++            return actor
++
++        async def _run():
++            with (
++                patch("responses_api_agents.harbor_agent.app._ray_task_runtime_env", return_value={"py_executable": "py"}),
++                patch("responses_api_agents.harbor_agent.app.HarborRunnerActor") as mock_actor_cls,
++            ):
++                mock_actor_cls.options.return_value.remote.side_effect = _make_actor
++                tasks = [asyncio.create_task(agent._run_on_ray({"id": i})) for i in range(6)]
++                await asyncio.wait_for(started.wait(), timeout=2.0)
++                assert len(created_actors) == 3
++                assert agent._actor_inflight == [2, 2, 2]
++                release.set()
++                results = await asyncio.gather(*tasks)
++                assert len(results) == 6
++                assert agent._actor_inflight == [0, 0, 0]
++                mock_actor_cls.options.assert_called_once_with(
++                    runtime_env={"py_executable": "py"},
++                    num_cpus=1.0,
++                    max_concurrency=64,
++                    max_restarts=-1,
++                    max_task_retries=0,
++                )
++
++        asyncio.run(_run())
++
++    def test_actor_pool_explicit_num_actors_and_error_decrements_inflight(self):
++        import asyncio
++        agent = _make_server(
++            concurrency=100,
++            harbor_ray_actor_max_concurrency=50,
++            harbor_ray_num_actors=4,
++            harbor_ray_actor_num_cpus=0.5,
++        )
++
++        def _make_failing_actor():
++            actor = MagicMock()
++
++            def _remote(job_cfg):
++                async def _coro():
++                    raise RuntimeError("boom")
++
++                return _coro()
++
++            actor.run.remote.side_effect = _remote
++            return actor
++
++        async def _run():
++            with (
++                patch("responses_api_agents.harbor_agent.app._ray_task_runtime_env", return_value={"py_executable": "py"}),
++                patch("responses_api_agents.harbor_agent.app.HarborRunnerActor") as mock_actor_cls,
++            ):
++                mock_actor_cls.options.return_value.remote.side_effect = _make_failing_actor
++                try:
++                    await agent._run_on_ray({"id": 0})
++                    assert False, "expected RuntimeError"
++                except RuntimeError as e:
++                    assert str(e) == "boom"
++                assert len(agent._actor_pool) == 4
++                assert agent._actor_inflight == [0, 0, 0, 0]
++
++        asyncio.run(_run())
+-- 
+2.43.0
+

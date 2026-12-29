@@ -26,9 +26,28 @@ git -C "${GYM_DIR}" remote set-url --push origin no_push
 
 # Our Gym patches go on the working tree (HEAD stays at the pin, so the check above holds). When
 # they changed, the tree goes back to the pin first: new files of an older version would block them.
+# Always apply: the stamp can lie (a partially-modified tree with a valid-looking stamp --
+# run 110841: the 0060/0061 content present, the 0059 files absent, the stamp matching).
+# The forced checkout+clean+re-apply is idempotent and cheap (~seconds); the no-op path
+# saved nothing worth the risk of a silently stale tree.
 stamp="$(cat "${APERTUS2_DIR}"/patches/gym/*.patch | git hash-object --stdin)"
+added="$(cat "${APERTUS2_DIR}"/patches/gym/*.patch | git -C "${GYM_DIR}" apply --summary 2>/dev/null | awk '$1 == "create" {print $4}' | sort -u)"
+needs_apply=0
 if [[ "$(cat "${GYM_DIR}/.git/rl-infra-patches" 2>/dev/null)" != "${stamp}" ]]; then
+    needs_apply=1
+else
+    # Verify every patch-created file still exists (catches partial scratch purge / stale stamp
+    # without clobbering a live running job's tree when everything is intact).
+    for f in ${added}; do
+        if [[ ! -e "${GYM_DIR}/${f}" ]]; then
+            needs_apply=1
+            break
+        fi
+    done
+fi
+if (( needs_apply )); then
     git -C "${GYM_DIR}" checkout --quiet --force "${GYM_COMMIT}"
+    [[ -z "${added}" ]] || git -C "${GYM_DIR}" clean -fdxq -- ${added}
     git -C "${GYM_DIR}" clean -fdxq resources_servers/rubric_judge resources_servers/code_gen/opensandbox_pods.py \
         responses_api_agents/harbor_agent/configs/harbor_agent_opensandbox_training.yaml \
         responses_api_agents/harbor_agent/overrides.txt

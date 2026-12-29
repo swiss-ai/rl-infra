@@ -1,0 +1,146 @@
+diff --git a/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
+index 9fef89d..eb56787 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/copilot_cli_nemo_gym.py
+@@ -50,6 +50,7 @@ from harbor.environments.base import BaseEnvironment
+ from harbor.models.agent.context import AgentContext
+ 
+ from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    CPU_AFFINITY_PREFIX,
+     PIPEFAIL_IF_SUPPORTED,
+     TIMEOUT_KILL_AFTER_SEC,
+     ExecInput,
+@@ -179,6 +180,9 @@ class CopilotCliNemoGym(CopilotCli):
+             "COPILOT_PROVIDER_BASE_URL": self._api_base,
+             "COPILOT_MODEL": MODEL_ID,
+             "COPILOT_PROVIDER_WIRE_API": "completions",
++            # Cap V8 heap and libuv thread pool against host-wide gVisor /proc/meminfo and nproc.
++            "NODE_OPTIONS": "--max-old-space-size=512",
++            "UV_THREADPOOL_SIZE": "2",
+         }
+         if self._api_key:  # omit COPILOT_PROVIDER_API_KEY if no auth
+             env["COPILOT_PROVIDER_API_KEY"] = self._api_key
+@@ -196,7 +200,7 @@ class CopilotCliNemoGym(CopilotCli):
+             argv += ["timeout", "-k", str(TIMEOUT_KILL_AFTER_SEC), str(self._timeout_sec)]
+         argv += [self._copilot_bin, "--prompt", instruction, "--yolo"]
+         cli = shlex.join(argv)
+-        command = f"mkdir -p {home} && {cli} 2>&1"
++        command = f"{CPU_AFFINITY_PREFIX}mkdir -p {home} && {cli} 2>&1"
+         return [ExecInput(command=command, env=self.copilot_env())]
+ 
+     @with_prompt_template
+diff --git a/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
+index b97320d..5e7ef2a 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/hermes_nemo_gym.py
+@@ -66,6 +66,7 @@ from harbor.environments.base import BaseEnvironment
+ from harbor.models.agent.context import AgentContext
+ 
+ from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    CPU_AFFINITY_PREFIX,
+     PIPEFAIL_IF_SUPPORTED,
+     TIMEOUT_KILL_AFTER_SEC,
+     ExecInput,
+@@ -320,7 +321,7 @@ class HermesNemoGym(Hermes):
+         copy = (
+             f"mkdir -p {shlex.quote(LOG_COPY_DIR)}; cp -p {home}/logs/*.log {shlex.quote(LOG_COPY_DIR)}/ 2>/dev/null"
+         )
+-        command = PIPEFAIL_IF_SUPPORTED + " && ".join([*steps, run]) + f"; rc=$?; {copy}; exit $rc"
++        command = PIPEFAIL_IF_SUPPORTED + CPU_AFFINITY_PREFIX + " && ".join([*steps, run]) + f"; rc=$?; {copy}; exit $rc"
+         if self._workdir:
+             # Hermes's cwd is in its system prompt; tasks may expect the agent to create it. If that fails,
+             # Hermes still runs in the exec's cwd.
+diff --git a/responses_api_agents/harbor_agent/custom_agents/pi_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/pi_nemo_gym.py
+index e2d1c11..6e4718f 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/pi_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/pi_nemo_gym.py
+@@ -61,6 +61,7 @@ from harbor.environments.base import BaseEnvironment
+ from harbor.models.agent.context import AgentContext
+ 
+ from responses_api_agents.harbor_agent.custom_agents.installed_compat import (
++    CPU_AFFINITY_PREFIX,
+     PIPEFAIL_IF_SUPPORTED,
+     TIMEOUT_KILL_AFTER_SEC,
+     ExecInput,
+@@ -314,6 +315,13 @@ class PiNemoGym(Pi):
+             "PI_SKIP_VERSION_CHECK": "1",
+             # anything but 1/true/yes is off (core/telemetry.ts:8-13)
+             "PI_TELEMETRY": "0",
++            # Cap Bun/JavaScriptCore heap and runtime thread pools against host-wide gVisor
++            # /proc/meminfo and nproc values (same caps as OpenCode).
++            "BUN_OPTIONS": "--smol",
++            "JSC_forceRAMSize": "134217728",
++            "JSC_gcMaxHeapSize": "268435456",
++            "UV_THREADPOOL_SIZE": "2",
++            "RAYON_NUM_THREADS": "2",
+             API_KEY_ENV: self._api_key,
+         }
+ 
+@@ -371,7 +379,7 @@ class PiNemoGym(Pi):
+         # from timeout) instead of tee's. In --mode json pi exits 0 also after an error; pi_end_flags reads
+         # the events.
+         run = f"{shlex.join(argv)} 2>&1 </dev/null | tee {shlex.quote(LOG_FILE)}"
+-        command = PIPEFAIL_IF_SUPPORTED + " && ".join([*steps, run])
++        command = PIPEFAIL_IF_SUPPORTED + CPU_AFFINITY_PREFIX + " && ".join([*steps, run])
+         if self._workdir:
+             # pi's cwd is its project (and in its system prompt); tasks may expect the agent to create it.
+             # If that fails, pi still runs in the exec's cwd.
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
+index eec20a6..881fd28 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_copilot_cli_nemo_gym.py
+@@ -162,6 +162,8 @@ def test_byok_env_points_copilot_cli_at_policy_model(tmp_path: Path) -> None:
+     for key in ("COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_TYPE", "COPILOT_MODEL"):
+         assert key in env
+     assert "GH_TOKEN" not in env and "GITHUB_TOKEN" not in env and "COPILOT_CONNECTION_TOKEN" not in env
++    assert env["NODE_OPTIONS"] == "--max-old-space-size=512"
++    assert env["UV_THREADPOOL_SIZE"] == "2"
+ 
+ 
+ def test_byok_default_policy_model_base_url_constant() -> None:
+@@ -190,6 +192,7 @@ def test_create_run_agent_commands_carries_byok_env_not_executed(tmp_path: Path)
+     assert cmd.env["COPILOT_PROVIDER_BASE_URL"] == API_BASE
+     # the instruction goes through the query file (printf > file; the CLI reads the file), not the argv
+     assert "--prompt" in cmd.command and "fix it" in cmd.command
++    assert cmd.command.startswith(mod.CPU_AFFINITY_PREFIX)
+     assert "--yolo" in cmd.command  # headless
+ 
+ 
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
+index 0af72e8..2427d5f 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_hermes_nemo_gym.py
+@@ -152,7 +152,7 @@ def test_max_turns_counts_the_summary_call(tmp_path: Path, max_turns, flag) -> N
+ 
+ def test_run_command(tmp_path: Path) -> None:
+     cmd = _command(_agent(tmp_path, max_turns=50), "fix 'it'")
+-    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED)
++    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED + mod.CPU_AFFINITY_PREFIX)
+     run, after = cmd.command.split(" && ")[-1].split("; rc=$?; ")
+     assert run == (
+         f"{mod.HERMES_BIN} --yolo chat --query-file {mod.HERMES_HOME}/{mod.QUERY_FILE_NAME} -Q --format stream-json "
+diff --git a/responses_api_agents/harbor_agent/custom_agents/test_pi_nemo_gym.py b/responses_api_agents/harbor_agent/custom_agents/test_pi_nemo_gym.py
+index 088128c..961d272 100644
+--- a/responses_api_agents/harbor_agent/custom_agents/test_pi_nemo_gym.py
++++ b/responses_api_agents/harbor_agent/custom_agents/test_pi_nemo_gym.py
+@@ -208,7 +208,7 @@ console.log(results.join(" "));
+ 
+ def test_run_command(tmp_path: Path) -> None:
+     cmd = _command(_agent(tmp_path, max_turns=50), "fix 'it'")
+-    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED)
++    assert cmd.command.startswith(mod.PIPEFAIL_IF_SUPPORTED + mod.CPU_AFFINITY_PREFIX)
+     argv_part = cmd.command.split(" && ")[-1]
+     assert argv_part == (
+         f"{mod.PI_BIN} --print --mode json --offline --no-extensions --no-mcp --no-skills --no-prompt-templates "
+@@ -225,6 +225,11 @@ def test_env(tmp_path: Path) -> None:
+         "PI_OFFLINE": "1",
+         "PI_SKIP_VERSION_CHECK": "1",
+         "PI_TELEMETRY": "0",
++        "BUN_OPTIONS": "--smol",
++        "JSC_forceRAMSize": "134217728",
++        "JSC_gcMaxHeapSize": "268435456",
++        "UV_THREADPOOL_SIZE": "2",
++        "RAYON_NUM_THREADS": "2",
+         mod.API_KEY_ENV: "secret",
+     }
+ 
