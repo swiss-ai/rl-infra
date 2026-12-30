@@ -1,0 +1,12 @@
+# <loss name> <prefix relative to VALID_ROOT>; one validation set per line, reported as validation-<loss name>.
+chat chat
+code code
+factuality factuality
+if instruction_following
+lean lean
+medical medical
+perturbed perturbed
+safety safety
+stem stem
+tools tool_use
+search web_search

@@ -34,6 +34,7 @@ import sys
 
 import numpy as np
 
+# --- Read Megatron index metadata and document lengths ---
 _INDEX_HEADER = b"MMIDIDX\x00\x00"
 
 
@@ -54,7 +55,7 @@ def read_sequence_lengths(prefix):
             raise SystemExit(f"ERROR: {path} is truncated")
         if version != 1:
             raise SystemExit(f"ERROR: {path} is index version {version}, expected 1")
-        # --ap-sft wants one sequence per conversation, i.e. document_indices == arange(n+1).
+        # --ap-sft requires one sequence per conversation.
         if documents != count + 1:
             raise SystemExit(
                 f"ERROR: {path} holds {documents - 1} documents for {count} sequences; "
@@ -76,6 +77,7 @@ def read_sequence_lengths(prefix):
     return np.asarray(lengths)
 
 
+# --- Reproduce the trainer's BFD packing count ---
 def bfd_bin_count(packing_lengths, order, capacity, max_docs_per_bin):
     """Number of BFD bins. Transcribed from _build_sample_idx_bfd_python in gpt_dataset.py;
     only the bin count is kept, the document reordering is not needed here."""
@@ -129,8 +131,7 @@ def pack_dataset(prefix, seq_len, cp, sp, seed, strategy, pack_samples, max_docs
     if (raw <= 0).any():
         raise SystemExit(f"ERROR: {prefix} has empty conversations, which --ap-sft rejects")
 
-    # Megatron floors both at 1 before use (pretrain_gpt sets sequence_parallel_size to
-    # TP * sequence_parallel, hence 0 when SP is off), so accept 0 here too.
+    # Megatron treats disabled context/sequence parallelism as size 1.
     cp, sp = max(1, cp), max(1, sp)
     left, right = (2 * cp if cp > 1 else 1), cp * sp
     granularity = left // math.gcd(left, right) * right
@@ -166,6 +167,7 @@ def pack_dataset(prefix, seq_len, cp, sp, seed, strategy, pack_samples, max_docs
     }
 
 
+# --- Compare the packing copy with cached trainer indices ---
 def whole_split(split_matrix):
     """True when the training split covers the whole dataset, which is all this tool models.
     A description records None when --train-data-path spoofed the split, or [[0.0, 1.0], ...]
@@ -238,6 +240,7 @@ def check_cached(cache_dir):
     return 0
 
 
+# --- Parse inputs, count packs, and report the iteration budget ---
 def main():
     cache_default = os.environ.get("DATASET_CACHE_DIR") or os.path.join(
         os.environ.get("CACHE_DIR")
@@ -245,6 +248,8 @@ def main():
                         "apertus-2-sft-cache"),
         "dataset",
     )
+
+    # Parse options and handle cached-index verification.
     parser = argparse.ArgumentParser(
         description="Derive SFT train_iters from the dataset index, without running a job. "
                     "Defaults match sft-chonk.sh and sft-kda-9.3b.sh; the 1.5B script "
@@ -283,6 +288,8 @@ def main():
         if args.data or args.data_root:
             parser.error("--check takes no dataset; it reads the cached indices")
         return check_cached(args.check)
+
+    # Resolve dataset prefixes and validate packing settings.
     prefixes = list(args.data)
     if args.data_root:
         found = sorted(
@@ -302,15 +309,14 @@ def main():
                         ("--seq-per-rank", args.seq_per_rank)):
         if value < 0:
             parser.error(f"{name} must be nonnegative")
-    # CP is derived the way sft-chonk.sh derives it, so preflighting a long-sequence run does
-    # not silently use granularity 1: CP changes the packing-length rounding.
+    # Derive CP like the launch script; CP affects packing-length alignment.
     if args.cp is None:
         args.cp = max(1, args.seq_len // args.seq_per_rank) if args.seq_per_rank else 1
     elif args.cp < 1:
         parser.error("--cp must be positive")
 
-    # One ApertusSFTDataset per prefix; a blend with no requested size is exhaustive, so its
-    # length is the sum of the per-prefix pack counts (blended_dataset.py: size = sum(weights)).
+    # Count packs and derive the exact training iteration budget.
+    # Each prefix is packed independently; an exhaustive blend sums their pack counts.
     per_dataset = [
         (prefix, pack_dataset(prefix, args.seq_len, args.cp, args.sp, args.seed,
                               args.packing_strategy, not args.no_pack_samples,
@@ -326,9 +332,10 @@ def main():
     stats["utilization"] = (
         100.0 * (physical - stats["padding"]) / physical if physical else 0.0
     )
-    iters_per_epoch = -(-stats["packs"] // args.gbs)   # exact; math.ceil would go through float
+    iters_per_epoch = -(-stats["packs"] // args.gbs)   # Integer ceil avoids float rounding.
     train_iters = args.epochs * iters_per_epoch
 
+    # Print the detailed report or the machine-readable iteration total.
     if args.quiet:
         print(train_iters)
         return 0
