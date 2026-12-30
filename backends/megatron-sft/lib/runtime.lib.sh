@@ -173,6 +173,13 @@ print_run_summary() {
     echo "DATA:      ${#DATA_PATH_LIST[@]} prefix(es) under $SFT_DATA_ROOT (glob ${SFT_DATA_GLOB}, depth ${SFT_DATA_DEPTH})"
     echo "LOSSMASK:  $LOSS_MASK"
     echo "VALIDATE:  $(describe_validation)"
+    local lr_extra=""
+    if [ "${LR_SCHEDULE:-cosine}" = WSD ] && [ -n "${LR_WSD_DECAY_ITERS:-}" ]; then
+        lr_extra+=", WSD ${LR_WSD_DECAY_STYLE:-cosine} ${LR_WSD_DECAY_ITERS} iters"
+    fi
+    [ "${OVERRIDE_OPT_PARAM_SCHEDULER:-0}" != 1 ] || lr_extra+=", override-scheduler"
+    echo "LR:        ${LR_SCHEDULE:-cosine}: LR $LR, matrices $MLR, gains $GAINS_LR, min $MIN_LR${ROUTER_LR:+, router $ROUTER_LR}, warm-up $LR_WARMUP_FRACTION${lr_extra}"
+    [ "${EVAL_ONLY:-0}" = 0 ] || echo "EVAL_ONLY: validation once, no training"
     echo "LOAD:      $RESUME_FROM"
     [ "$NO_SAVE" = 0 ] || echo "SAVE:      off (NO_SAVE=1)"
     echo "PARALLEL:  ${SLURM_NNODES:-${NODES:-?}} nodes (${SLURM_NTASKS:-$GPUS} GPUs) | TP$TP PP$PP EP$EP CP$CP -> DP=$DP | MBS$MBS GBS$GBS x $EPOCHS epoch(s)"

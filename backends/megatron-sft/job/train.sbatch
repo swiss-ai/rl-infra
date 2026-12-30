@@ -9,8 +9,9 @@
 # Slurm training job for the megatron-sft backend, submitted by launch.sh.
 # Assembles Megatron-LM-MoE (--ap-sft) arguments from recipe model_args and job
 # env vars, prepares container deps (FLA, strtok shim, node-local JIT caches),
-# records run lineage, optionally launches hang diagnostics, and handles
-# checkpoint resume plus AUTO_REQUEUE job chaining.
+# records run lineage, optionally launches hang diagnostics, handles
+# checkpoint resume plus AUTO_REQUEUE job chaining, and supports LR schedules
+# (including WSD) and EVAL_ONLY validation runs.
 # shellcheck source-path=SCRIPTDIR
 
 set -euo pipefail
@@ -90,10 +91,16 @@ MAX_DOCS_PER_BIN=${MAX_DOCS_PER_BIN:-64}
 SAVE_INTERVAL=${SAVE_INTERVAL:-250}
 NO_SAVE=${NO_SAVE:-0}
 case "$NO_SAVE" in 0|1) ;; *) echo "ERROR: NO_SAVE must be 0 or 1 (got '$NO_SAVE')"; exit 1 ;; esac
-[ "$NO_SAVE" = 0 ] || [ "${AUTO_REQUEUE:-0}" = 0 ] || { echo "ERROR: NO_SAVE=1 leaves nothing to resume; do not combine it with AUTO_REQUEUE=1"; exit 1; }
 EXIT_DURATION_MINS=${EXIT_DURATION_MINS:-705}
 DIST_TIMEOUT_MIN=${DIST_TIMEOUT_MIN:-60}         # Covers the first dataset index build.
 configure_validation 0
+EVAL_ONLY=${EVAL_ONLY:-0}
+case "$EVAL_ONLY" in 0|1) ;; *) echo "ERROR: EVAL_ONLY must be 0 or 1 (got '$EVAL_ONLY')"; exit 1 ;; esac
+if [ "$EVAL_ONLY" = 1 ]; then
+    [ "$VALIDATION_MODE" != off ] || { echo "ERROR: EVAL_ONLY=1 needs validation sets (VALID_ROOT / VALID_DATA_PREFIXES or VALID_PCT)"; exit 1; }
+    NO_SAVE=1
+fi
+[ "$NO_SAVE" = 0 ] || [ "${AUTO_REQUEUE:-0}" = 0 ] || { echo "ERROR: NO_SAVE=1 (or EVAL_ONLY=1) leaves nothing to resume; do not combine it with AUTO_REQUEUE=1"; exit 1; }
 EXIT_ITERS=${EXIT_ITERS:-}
 [[ -z "$EXIT_ITERS" || "$EXIT_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: EXIT_ITERS must be a positive integer (got '$EXIT_ITERS')"; exit 1; }
 
@@ -113,6 +120,42 @@ QB_EMA=${QB_EMA:-0.9}
 LR_DECAY_ITERS=${LR_DECAY_ITERS:-}
 [[ -z "$LR_DECAY_ITERS" || "$LR_DECAY_ITERS" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: LR_DECAY_ITERS must be a positive integer (got '$LR_DECAY_ITERS')"; exit 1; }
 LR_WARMUP_FRACTION=${LR_WARMUP_FRACTION:-0.03}
+LR_SCHEDULE=${LR_SCHEDULE:-cosine}
+case "$LR_SCHEDULE" in cosine|constant|linear|inverse-square-root|WSD) ;;
+    *) echo "ERROR: LR_SCHEDULE must be cosine, constant, linear, inverse-square-root or WSD (got '$LR_SCHEDULE')"; exit 1 ;; esac
+LR_WSD_DECAY_STYLE=${LR_WSD_DECAY_STYLE:-}
+LR_WSD_DECAY_ITERS=${LR_WSD_DECAY_ITERS:-}
+LR_WSD_DECAY_FRACTION=${LR_WSD_DECAY_FRACTION:-}
+OVERRIDE_OPT_PARAM_SCHEDULER=${OVERRIDE_OPT_PARAM_SCHEDULER:-0}
+case "$OVERRIDE_OPT_PARAM_SCHEDULER" in
+    ""|0|false) OVERRIDE_OPT_PARAM_SCHEDULER=0 ;;
+    1|true)     OVERRIDE_OPT_PARAM_SCHEDULER=1 ;;
+    *) echo "ERROR: OVERRIDE_OPT_PARAM_SCHEDULER must be 0, 1, true or false (got '$OVERRIDE_OPT_PARAM_SCHEDULER')"; exit 1 ;;
+esac
+if [ "$LR_SCHEDULE" = WSD ]; then
+    LR_WSD_DECAY_STYLE=${LR_WSD_DECAY_STYLE:-cosine}
+    case "$LR_WSD_DECAY_STYLE" in cosine|linear|exponential|minus_sqrt) ;;
+        *) echo "ERROR: LR_WSD_DECAY_STYLE must be cosine, linear, exponential or minus_sqrt (got '$LR_WSD_DECAY_STYLE')"; exit 1 ;; esac
+    if [ -n "$LR_WSD_DECAY_ITERS" ] && [ -n "$LR_WSD_DECAY_FRACTION" ]; then
+        echo "ERROR: set either LR_WSD_DECAY_ITERS or LR_WSD_DECAY_FRACTION, not both"
+        exit 1
+    fi
+    [[ -z "$LR_WSD_DECAY_ITERS" || "$LR_WSD_DECAY_ITERS" =~ ^[1-9][0-9]*$ ]] \
+        || { echo "ERROR: LR_WSD_DECAY_ITERS must be a positive integer (got '$LR_WSD_DECAY_ITERS')"; exit 1; }
+    if [ -n "$LR_WSD_DECAY_FRACTION" ]; then
+        if ! [[ "$LR_WSD_DECAY_FRACTION" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ ]] \
+            || ! awk -v f="$LR_WSD_DECAY_FRACTION" 'BEGIN { exit !(f > 0 && f <= 1) }'; then
+            echo "ERROR: LR_WSD_DECAY_FRACTION must be in (0, 1] (got '$LR_WSD_DECAY_FRACTION')"
+            exit 1
+        fi
+        awk -v w="$LR_WARMUP_FRACTION" -v f="$LR_WSD_DECAY_FRACTION" 'BEGIN { exit !(w + f <= 1.0 + 1e-9) }' \
+            || { echo "ERROR: LR_WARMUP_FRACTION ($LR_WARMUP_FRACTION) + LR_WSD_DECAY_FRACTION ($LR_WSD_DECAY_FRACTION) > 1.0"; exit 1; }
+    fi
+    if [ "$EVAL_ONLY" = 0 ] && [ -z "$LR_WSD_DECAY_ITERS" ] && [ -z "$LR_WSD_DECAY_FRACTION" ]; then
+        echo "ERROR: LR_SCHEDULE=WSD requires LR_WSD_DECAY_ITERS (lr.wsd_decay_iters) or LR_WSD_DECAY_FRACTION (lr.wsd_decay_fraction)"
+        exit 1
+    fi
+fi
 
 HYPERSPHERE_PRESERVE_INIT=${HYPERSPHERE_PRESERVE_INIT:-1}
 MUON_LOG=${MUON_LOG:-0}                          # Extra logging may exceed TorchDynamo's recompile limit.
@@ -190,9 +233,14 @@ SEQUENCE_ARGS=(
 SFT_ARGS=(
     --ap-sft
     --calculate-per-token-loss          # required by --ap-sft
-    --ap-sft-epochs "$EPOCHS"
     --ap-sft-report-assistant-loss
 )
+# --ap-sft-epochs refuses --skip-train, so EVAL_ONLY runs one skipped iteration.
+if [ "$EVAL_ONLY" = 1 ]; then
+    SFT_ARGS+=(--train-iters 1)
+else
+    SFT_ARGS+=(--ap-sft-epochs "$EPOCHS")
+fi
 if [ "$PACK" = 1 ]; then
     SFT_ARGS+=(
         --ap-sft-pack-samples
@@ -225,6 +273,7 @@ TRAINING_ARGS=(
     --recompute-granularity selective
     --recompute-modules qkv_fine
 )
+[ "$EVAL_ONLY" = 0 ] || TRAINING_ARGS+=(--skip-train)
 
 REGULARIZATION_ARGS=(
     --attention-dropout 0.0
@@ -277,10 +326,11 @@ if [ -n "$QB_EMA" ]; then MODEL_ARGS+=(--moe-router-quantile-balancing-ema "$QB_
 LEARNING_RATE_ARGS=(
     --lr "$LR"
     --min-lr "$MIN_LR"
-    --lr-decay-style cosine
+    --lr-decay-style "$LR_SCHEDULE"
     --lr-warmup-fraction "$LR_WARMUP_FRACTION"
 )
 if [ -n "$LR_DECAY_ITERS" ]; then LEARNING_RATE_ARGS+=(--lr-decay-iters "$LR_DECAY_ITERS"); fi
+if [ "$OVERRIDE_OPT_PARAM_SCHEDULER" = 1 ]; then LEARNING_RATE_ARGS+=(--override-opt_param-scheduler); fi
 
 INITIALIZATION_ARGS=(
     --seed "$SEED"
@@ -323,7 +373,7 @@ TOKENIZER_ARGS=(
 )
 
 # --- Discover datasets and validate the optional manifest ---
-mapfile -t DATA_PATH_LIST < <(find -L "${SFT_DATA_ROOT%/}" -maxdepth "$SFT_DATA_DEPTH" -type f -name "${SFT_DATA_GLOB}.bin" | sed -E 's/\.bin$//' | LC_ALL=C sort -u)
+mapfile -t DATA_PATH_LIST < <(find -L "${SFT_DATA_ROOT%/}" -maxdepth "$SFT_DATA_DEPTH" -type f -name "${SFT_DATA_GLOB}.bin" ! -name '*.loss_weights.bin' | sed -E 's/\.bin$//' | LC_ALL=C sort -u)
 [ ${#DATA_PATH_LIST[@]} -gt 0 ] || { echo "ERROR: no ${SFT_DATA_GLOB}.bin under $SFT_DATA_ROOT"; exit 1; }
 for p in "${DATA_PATH_LIST[@]}"; do
     [ -f "$p.idx" ] || { echo "ERROR: $p.bin has no matching $p.idx"; exit 1; }
@@ -356,6 +406,65 @@ DATA_ARGS+=(
     --data-cache-path "$DATASET_CACHE_DIR"
     --num-workers "${NUM_WORKERS:-1}"
 )
+if [ "$LR_SCHEDULE" = WSD ] && [ "$EVAL_ONLY" = 0 ]; then
+    WSD_TOTAL_ITERS="${LR_DECAY_ITERS:-$TOTAL_ITERS}"
+    if [ -z "$LR_WSD_DECAY_ITERS" ]; then
+        if [ -z "$WSD_TOTAL_ITERS" ]; then
+            if [ "${VALID_PCT:-0}" != 0 ]; then
+                echo "WARNING: VALID_PCT=$VALID_PCT holds out validation data, but preflight.py packs 100% of each prefix; set TOTAL_ITERS or LR_WSD_DECAY_ITERS for exact WSD length"
+            fi
+            PREFLIGHT_ARGS=(
+                --seq-len "$SEQ_LEN" --gbs "$GBS" --epochs "$EPOCHS" --cp "$CP" --sp "$(( TP > 1 ? TP : 0 ))" --seed "$SEED"
+                --packing-strategy "$PACKING_STRATEGY" --max-docs-per-bin "$MAX_DOCS_PER_BIN" --quiet
+            )
+            [ "$PACK" = 1 ] || PREFLIGHT_ARGS+=(--no-pack-samples)
+            for _dp in "${DATA_PATH_LIST[@]}"; do PREFLIGHT_ARGS+=(--data "$_dp"); done
+            unset _dp
+            if python3 -c "import numpy" >/dev/null 2>&1; then
+                PREFLIGHT_OUT=$(python3 "$BACKEND_DIR/config/preflight.py" "${PREFLIGHT_ARGS[@]}" 2>&1) || {
+                    echo "ERROR: config/preflight.py failed while deriving lr.wsd_decay_fraction=$LR_WSD_DECAY_FRACTION:"
+                    echo "$PREFLIGHT_OUT"
+                    exit 1
+                }
+            elif [ -z "${DRY_RUN:-}" ]; then
+                PREFLIGHT_OUT=$(srun --nodes=1 --ntasks=1 --overlap --network=disable_rdzv_get --environment="$CONTAINER_ENV" \
+                    python3 "$BACKEND_DIR/config/preflight.py" "${PREFLIGHT_ARGS[@]}" 2>&1) || {
+                    echo "ERROR: in-container config/preflight.py failed while deriving lr.wsd_decay_fraction=$LR_WSD_DECAY_FRACTION:"
+                    echo "$PREFLIGHT_OUT"
+                    exit 1
+                }
+            else
+                echo "ERROR: host python3 lacks numpy; pass TOTAL_ITERS=<N> or LR_WSD_DECAY_ITERS=<N> for DRY_RUN with lr.wsd_decay_fraction"
+                exit 1
+            fi
+            WSD_TOTAL_ITERS=$(printf '%s\n' "$PREFLIGHT_OUT" | tail -n 1 | tr -d '[:space:]')
+            [[ "$WSD_TOTAL_ITERS" =~ ^[1-9][0-9]*$ ]] || {
+                echo "ERROR: unexpected output from config/preflight.py for lr.wsd_decay_fraction=$LR_WSD_DECAY_FRACTION: '$PREFLIGHT_OUT'"
+                exit 1
+            }
+        fi
+        LR_WSD_DECAY_ITERS=$(awk -v t="$WSD_TOTAL_ITERS" -v f="$LR_WSD_DECAY_FRACTION" 'BEGIN { n = int(t * f + 0.5); print (n < 1 ? 1 : n) }')
+        echo "wsd  derived --lr-wsd-decay-iters=$LR_WSD_DECAY_ITERS from fraction $LR_WSD_DECAY_FRACTION of $WSD_TOTAL_ITERS iters"
+        # Clear fraction so AUTO_REQUEUE=1 passes only the derived iters to successor jobs.
+        LR_WSD_DECAY_FRACTION=""
+        export LR_WSD_DECAY_ITERS LR_WSD_DECAY_FRACTION
+    fi
+    if [ -n "$WSD_TOTAL_ITERS" ]; then
+        [ "$LR_WSD_DECAY_ITERS" -le "$WSD_TOTAL_ITERS" ] || {
+            echo "ERROR: LR_WSD_DECAY_ITERS ($LR_WSD_DECAY_ITERS) exceeds decay horizon ($WSD_TOTAL_ITERS iters)"
+            exit 1
+        }
+        WSD_WARMUP_ITERS=$(awk -v t="$WSD_TOTAL_ITERS" -v w="$LR_WARMUP_FRACTION" 'BEGIN { print int(t * w + 0.5) }')
+        [ $(( WSD_WARMUP_ITERS + LR_WSD_DECAY_ITERS )) -le "$WSD_TOTAL_ITERS" ] || {
+            echo "ERROR: warmup ($WSD_WARMUP_ITERS iters) + LR_WSD_DECAY_ITERS ($LR_WSD_DECAY_ITERS) exceeds decay horizon ($WSD_TOTAL_ITERS iters)"
+            exit 1
+        }
+    fi
+    LEARNING_RATE_ARGS+=(
+        --lr-wsd-decay-style "$LR_WSD_DECAY_STYLE"
+        --lr-wsd-decay-iters "$LR_WSD_DECAY_ITERS"
+    )
+fi
 
 RUN_ARGS=(--load "$CKPT_DIR")
 [ "$BASE_CKPT_DIR" = none ] || RUN_ARGS+=(--exit-on-missing-checkpoint)
@@ -436,6 +545,11 @@ MEGATRON_ARGS+=(${SFT_EXTRA[@]+"${SFT_EXTRA[@]}"})
 install_python_deps() {
     local pkg=$1 marker=$1/.deps_installed_moe_v2 lock=$1/.install.lockdir install="pip install --quiet" waited=0
     mkdir -p "$pkg"
+    # Scratch purge can delete files not read for two weeks while leaving the marker intact.
+    if [ -f "$marker" ] && ! PYTHONPATH=$pkg python3 -c "import wandb, omegaconf" >/dev/null 2>&1; then
+        echo "install_python_deps: $pkg incomplete (scratch purge?), installing again" >&2
+        rm -f "$marker"
+    fi
     [ -f "$marker" ] && return 0
     while ! mkdir "$lock" 2>/dev/null; do
         [ -f "$marker" ] && return 0
@@ -506,6 +620,11 @@ if [ "$NO_SAVE" = 0 ]; then record_lineage; fi
 # shellcheck disable=SC2329
 install_fla() {
     local dst=$1 version=$2 gate=$3 tmp=$1.tmp.$$
+    # Scratch purge can keep fla/__init__.py while deleting submodules: reinstall unless layers import.
+    if [ -f "$dst/fla/__init__.py" ] && ! PYTHONPATH=$dst python3 -c "import fla.layers, fla.ops.kda" >/dev/null 2>&1; then
+        echo "install_fla: $dst incomplete (scratch purge?), installing again"
+        rm -rf "$dst"
+    fi
     if [ ! -f "$dst/fla/__init__.py" ]; then
         rm -rf "$tmp"
         pip install --quiet --no-deps --ignore-installed --target="$tmp" "flash-linear-attention==$version" "fla-core==$version" || return 1

@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # Validation helpers sourced by backends/megatron-sft/job/train.sbatch.
-#   configure_validation  parses VALIDATION_MODE, VALID_PCT, VALID_DATA_PREFIXES/NAMES/WEIGHTS,
-#                         EVAL_ITERS and EVAL_INTERVAL into validated settings and SPLIT.
+#   configure_validation  parses VALIDATION_MODE, VALID_ROOT/VALID_DATA_ROOT, VALID_PCT,
+#                         VALID_DATA_PREFIXES/NAMES/WEIGHTS, EVAL_ITERS and EVAL_INTERVAL
+#                         into validated settings and SPLIT.
 #   build_data_args       populates DATA_ARGS from DATA_PATH_LIST and the validation settings.
 #   describe_validation   formats the validation summary and per-set loss mapping for logs.
 [[ "${BASH_SOURCE[0]}" != "$0" ]] || { echo "ERROR: ${BASH_SOURCE[0]##*/} is sourced by train.sbatch, not run" >&2; exit 1; }
@@ -9,12 +10,26 @@
 # --- Resolve and validate validation settings ---
 # $1 = 1 disables validation regardless of env vars (e.g. kernel warm-up).
 configure_validation() {
-    local never=${1:-0} name
+    local never=${1:-0} name p
     VALID_PREFIXES=() VALID_NAMES=() VALID_WEIGHTS=()
     VALID_PCT=${VALID_PCT:-0}
+    VALID_ROOT=${VALID_ROOT:-${VALID_DATA_ROOT:-}}
     [[ "$VALID_PCT" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: VALID_PCT must be a number (got '$VALID_PCT')"; exit 1; }
     VALID_PCT=$(awk -v v="$VALID_PCT" 'BEGIN { printf "%g", v }')
     mapfile -t VALID_PREFIXES < <(grep -v '^[[:space:]]*$' <<< "${VALID_DATA_PREFIXES:-}" || true)
+
+    # Auto-discover named validation prefixes under VALID_ROOT when no explicit prefix list was given
+    # (e.g. validation.root: mix from a parts mix; delayed until job start so pipelined mix jobs work).
+    if [ "$never" != 1 ] && [ "${VALIDATION_MODE:-}" != off ] && (( ! ${#VALID_PREFIXES[@]} )) && [ -n "$VALID_ROOT" ]; then
+        [ -d "$VALID_ROOT" ] || { echo "ERROR: VALID_ROOT not found: $VALID_ROOT"; exit 1; }
+        mapfile -t VALID_PREFIXES < <(find -L "$VALID_ROOT" -maxdepth 1 -type f -name '*.bin' ! -name '*.loss_weights.bin' | sed -E 's/\.bin$//' | LC_ALL=C sort -u)
+        (( ${#VALID_PREFIXES[@]} )) || { echo "ERROR: no <name>.bin under VALID_ROOT=$VALID_ROOT"; exit 1; }
+        if [ -z "${VALID_DATA_NAMES:-}" ] && { [ -z "${VALIDATION_MODE:-}" ] || [ "$VALIDATION_MODE" = separate ]; }; then
+            for p in "${VALID_PREFIXES[@]}"; do
+                VALID_NAMES+=("$(basename "$p")")
+            done
+        fi
+    fi
 
     if [ "$never" = 1 ]; then
         VALIDATION_MODE=off
@@ -25,13 +40,17 @@ configure_validation() {
     fi
     case "$VALIDATION_MODE" in
         off)
-            VALID_PCT=0 VALID_PREFIXES=() ;;
+            VALID_PCT=0 VALID_PREFIXES=() VALID_NAMES=() ;;
         separate|pooled|sampled)
             (( ${#VALID_PREFIXES[@]} )) || [ "$VALID_PCT" != 0 ] \
-                || { echo "ERROR: VALIDATION_MODE=$VALIDATION_MODE needs VALID_DATA_PREFIXES or VALID_PCT"; exit 1; }
+                || { echo "ERROR: VALIDATION_MODE=$VALIDATION_MODE needs VALID_DATA_PREFIXES, VALID_ROOT or VALID_PCT"; exit 1; }
             ! (( ${#VALID_PREFIXES[@]} )) || [ "$VALID_PCT" = 0 ] \
-                || { echo "ERROR: set VALID_DATA_PREFIXES or VALID_PCT, not both"; exit 1; }
-            read -r -d '' -a VALID_NAMES <<< "${VALID_DATA_NAMES:-}" || true
+                || { echo "ERROR: set VALID_DATA_PREFIXES/VALID_ROOT or VALID_PCT, not both"; exit 1; }
+            if [ -n "${VALID_DATA_NAMES:-}" ]; then
+                read -r -d '' -a VALID_NAMES <<< "${VALID_DATA_NAMES}" || true
+            elif [ "$VALIDATION_MODE" != separate ]; then
+                VALID_NAMES=()
+            fi
             read -r -d '' -a VALID_WEIGHTS <<< "${VALID_DATA_WEIGHTS:-}" || true ;;
         *) echo "ERROR: VALIDATION_MODE must be separate, pooled, sampled or off (got '$VALIDATION_MODE')"; exit 1 ;;
     esac
@@ -68,6 +87,7 @@ configure_validation() {
 build_data_args() {
     local i p set_count=0
     if (( ${#VALID_PREFIXES[@]} )); then
+        [ ${#DATA_PATH_LIST[@]} -le 256 ] || { echo "ERROR: explicit validation sets take at most 256 training prefixes (--train-data-path)"; exit 1; }
         DATA_ARGS=(--train-data-path "${DATA_PATH_LIST[@]}" --valid-data-path)
         for i in "${!VALID_PREFIXES[@]}"; do
             p=${VALID_PREFIXES[i]}

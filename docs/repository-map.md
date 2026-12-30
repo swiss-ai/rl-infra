@@ -137,11 +137,12 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | File | Role | Purpose |
 |---|---|---|
 | `README.md` | doc | How the backend runs, recipe and task keys, validation, data, sites, debug runs |
-| `launch.sh` | run | Task and recipe keys to environment variables (layout, learning rates, data, validation, base checkpoint, trainer commit), debug settings, `sbatch job/train.sbatch` |
-| `job/train.sbatch` | run | The job: Apertus 2 SFT launcher (MD/Muon, cosine schedule, SFT packing and loss mask, separate validation, resume, auto-requeue) and layout/base-checkpoint checks |
+| `launch.sh` | run | Task and recipe keys to environment variables (layout, learning rates, WSD schedule, data, validation, EMA, base checkpoint, trainer commit), debug and `EVAL_ONLY` settings, `sbatch job/train.sbatch` |
+| `job/train.sbatch` | run | The job: Apertus 2 SFT launcher (MD/Muon, cosine/constant/WSD schedule with `wsd_decay_fraction`, SFT packing and loss mask, separate/mix validation, resume, auto-requeue, `EVAL_ONLY`) and layout/base-checkpoint checks |
 | `lib/validation.lib.sh`, `lib/runtime.lib.sh`, `lib/hang-catcher.sh` | run | Validation and `DATA_ARGS` helpers, multi-node libfabric `strtok` shim, node-local JIT cache seeding, run lineage, and opt-in hang catcher |
 | `setup/setup.sh` | run | Blobless clones of the trainer (Megatron-LM-MoE at the backend's or the recipe's commit) and the tokenizer |
 | `config/preflight.py` | check | Iteration total of a data folder without a job (`TOTAL_ITERS` for auto-requeue) |
+| `config/check.sh` | check | Setup check of a task: recipe, base checkpoint, data, mix report, validation and trainer commit, LR schedule, EMA, then `DRY_RUN`; `DEEP=1`: `check_mix.py` in a job |
 | `config/check_mix.py` | check | Checks a mix folder as the trainer reads it: index and sizes, weights, sequence lengths, and Apertus 2 message framing |
 | `env/stack.env`, `env/edf.toml` | run | The stack: commits, clone paths, image, outputs; the container |
 | `setup/mix.sh`, `setup/mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job; supports multi-part `parts:` mixes with per-part token budgets, loss weights, and named validation sets |
