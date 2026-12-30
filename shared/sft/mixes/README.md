@@ -26,8 +26,11 @@ Two JSON templates in this directory mirror the `chonk-sft-v0.4` rules as a star
 - [`template-v0.4-val-rules.json`](template-v0.4-val-rules.json): per-domain validation merge and subsampling rules
   (`all`, `proportional`, or `fixed`).
 
-`chonk-v0.2-minichonk.yaml` is a legacy MiniChonk mix config for `backends/megatron-sft/setup/mix.sh`; for new runs
-use `swiss-ai/sft-data-apertus2/scripts/mix/` with JSON/YAML rule files like the templates above.
+For lightweight multi-part SFT ablation mixes, [`backends/megatron-sft/setup/mix.sh`](../../../backends/megatron-sft/setup/mix.sh)
+also supports `parts:` + `validation:` YAML specs (for example [`lc5b-sft-20b-v04.yaml`](lc5b-sft-20b-v04.yaml)), which
+write per-part `validation/<part>.{bin,idx}` files for `validation.root: mix` (`chonk-v0.2-minichonk.yaml` is a legacy
+single-mix config for the same builder). For full production runs, use `swiss-ai/sft-data-apertus2/scripts/mix/` with
+JSON/YAML rule files like the templates above.
 
 ## Running the mix and validation builders
 

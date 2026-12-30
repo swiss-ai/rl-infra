@@ -114,7 +114,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `sft/chonk-v04-131k.yaml` | run | Chonk SFT v0.4 at 131K (`recipes/sft/chonk.yaml`, 96 nodes, GBS 48, 18,548 steps) with 11-domain separate validation |
 | `sft/chonk-v04-datasets.txt`, `chonk-v04-validation.txt` | run | Frozen dataset manifest and 11-domain validation set list for `sft/chonk-v04-131k.yaml` |
 | `sft/megachonk-v1-16k.yaml` | run | The MegaChonk SFT v1 run: one epoch of the chonk-sft-v0.3 mix at 16K (capstor copy), 1,890 steps on 64 nodes |
-| `sft/mixes/README.md` | doc | Per-run SFT mix and validation workflow (`sft-data-apertus2/scripts/mix/`) |
+| `sft/mixes/README.md` | doc | Per-run SFT mix and validation workflow (`sft-data-apertus2/scripts/mix/` and multi-part `mix.sh` ablation specs) |
 | `sft/mixes/chonk-v0.2-minichonk.yaml` | setup | Data-mix specification of MiniChonk's mix, built by `backends/megatron-sft/setup/mix.sh` |
 | `sft/mixes/template-v0.4-mix-rules.json`, `template-v0.4-val-rules.json` | setup | JSON rule templates mirroring `chonk-sft-v0.4` training mix and validation merging for `sft-data-apertus2/scripts/mix/` |
 
@@ -142,8 +142,9 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 | `lib/validation.lib.sh`, `lib/runtime.lib.sh`, `lib/hang-catcher.sh` | run | Validation and `DATA_ARGS` helpers, multi-node libfabric `strtok` shim, node-local JIT cache seeding, run lineage, and opt-in hang catcher |
 | `setup/setup.sh` | run | Blobless clones of the trainer (Megatron-LM-MoE at the backend's or the recipe's commit) and the tokenizer |
 | `config/preflight.py` | check | Iteration total of a data folder without a job (`TOTAL_ITERS` for auto-requeue) |
+| `config/check_mix.py` | check | Checks a mix folder as the trainer reads it: index and sizes, weights, sequence lengths, and Apertus 2 message framing |
 | `env/stack.env`, `env/edf.toml` | run | The stack: commits, clone paths, image, outputs; the container |
-| `setup/mix.sh`, `setup/mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job |
+| `setup/mix.sh`, `setup/mix.py` | setup | Builds an SFT data mix from a specification (`shared/sft/mixes/`) in a one-node job; supports multi-part `parts:` mixes with per-part token budgets, loss weights, and named validation sets |
 
 ## `backends/nemo-rl/` (launching NeMo-RL)
 
