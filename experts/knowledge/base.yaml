@@ -3,11 +3,13 @@
 # own (env.judge_pool). The rows and their shares of a step come from a mix in the store, a folder with a task.yaml
 # (in `defaults` here) that scripts/mix_task.py writes (README.md). Tier, time limit and context are set here;
 # experts/main.yaml sets the rest that every expert shares.
-#   bash run.sh knowledge        full run (W&B); DEBUG=1 for a short debug run, DRY_RUN=1 to see it first
+#   bash run.sh knowledge policy.generation.max_new_tokens=8192    full run (W&B); DEBUG=1 for a short debug run,
+#   DRY_RUN=1 to see it first. A dev/ variant is passed by path: bash run.sh experts/knowledge/dev/<file>.yaml ...
 # A variant goes to dev/ with `defaults: ../base.yaml` and what it changes, for example the task.yaml of another mix.
 #
 # Run 4 (the handover candidate, Dec 2026): its mix, built from the v0.3 probes (README.md), closed-book and the trap
 # types at mixed low/high levels as separate tasks per level (factuality-sft-data src.rl.levels).
+# Run 4b (the round-2 entry, its step 80) added the settings below: no think budget, truncated -1.5, keep_top_k 20.
 defaults: /capstor/store/cscs/swissai/infra01/datasets/factuality-expert/rl/mixes/run4/v1/task.yaml
 recipe: recipes/chonk-sftv02.yaml
 script: examples/nemo_gym/run_grpo_nemo_gym.py
@@ -39,8 +41,11 @@ policy:
   # needs (force_on_policy_ratio). Run 3 took 4 optimizer steps of 512 on the old recipe.
   train_global_batch_size: 2048  # prompts per step x 16; a number, so that the preflight checks it
   generation:
-    # Caps the think frame so the reply has room (NeMo-RL patch 0026); run 3's value, the eval cap at `low`.
-    thinking_token_budget: 4096
+    # Off since run 4b: the budget (NeMo-RL patch 0026) closes the think by force in training only, so loops cost
+    # nothing there and validation can't show them (run 4 looped at `high` in the evals). Thinks run to max_new_tokens
+    # instead: pass policy.generation.max_new_tokens=8192 (the team's eval cap) on the command line, since run.sh
+    # sets it from `context` after the config files.
+    thinking_token_budget: null
     vllm_cfg:
       # Gym's servers call vLLM's HTTP server, which needs the tokenizer; NeMo-RL starts vLLM without one unless this is
       # set in the config. vLLM renders each request with a chat template and the Apertus 2 format then replaces the
@@ -141,6 +146,8 @@ env:
           reward:
             # Correct +1, wrong -1, abstaining -0.5: answering pays when P(correct) > 0.25 (runs 2 and 3).
             abstain: -0.5
+            # A reply cut off at max_new_tokens (a loop) scores below a wrong answer (run 4b on).
+            truncated: -1.5
           # Judge GPUs x 128 sequences x 2, so that the judge stays full.
           judge_max_concurrency: 2048
           # Off: the reply is graded and the claim frame reported (run 3); on: the claim is graded instead.
@@ -157,9 +164,9 @@ env:
 
 checkpointing:
   save_period: 10
-  # At least the number of saves (100 / 10): keep_top_k keeps the best by the validation metric, not the last
-  # ones (run 3b lost step 70 that way), so with every save kept none is chosen for us.
-  keep_top_k: 10
+  # At least the number of saves, resumes to 150-200 included: keep_top_k keeps the best by the validation metric,
+  # not the last ones (run 3b lost step 70 that way), so with every save kept none is chosen for us.
+  keep_top_k: 20
 
 logger:
   wandb:  # every job of a run logs to one W&B run
