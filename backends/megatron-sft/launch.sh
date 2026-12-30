@@ -1,8 +1,9 @@
 #!/bin/bash
 # Submit a Megatron SFT job; invoked by run.sh for recipes with `backend: megatron-sft`.
+# Run: [DRY_RUN=1|DEBUG=1] bash run.sh <task.yaml>
 # Merges task and recipe YAML keys with launch-time environment overrides, freezes
 # configs/manifests/validation sets under SFT_OUT/configs/<run>, runs setup/setup.sh,
-# and submits job/train.sbatch (supports DEBUG=1 and DRY_RUN=1).
+# and submits job/train.sbatch.
 set -euo pipefail
 
 # --- Locate the task and load site defaults ---
@@ -101,6 +102,10 @@ EOF
 [[ -n "${SFT_DATA_ROOT}" && "${SFT_DATA_ROOT}" != "???" ]] || { echo "ERROR: the task gives no data.root (a folder of <glob>.bin/.idx)" >&2; exit 1; }
 [[ "${SFT_DATA_ROOT}" == /* ]] || SFT_DATA_ROOT="${SFT_OUT}/data/${SFT_DATA_ROOT}"
 export SFT_DATA_ROOT
+if [[ -n "${VALID_ROOT}" ]]; then
+    [[ "${VALID_ROOT}" == /* ]] || VALID_ROOT="${SFT_OUT}/data/${VALID_ROOT}"
+fi
+export VALID_ROOT
 
 # --- Resolve tracking settings ---
 SITE_WANDB_PROJECT="${WANDB_PROJECT-}"

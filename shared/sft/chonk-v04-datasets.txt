@@ -1,3 +1,4 @@
+# Frozen dataset manifest for shared/sft/chonk-v04-131k.yaml (data.manifest); one dataset directory per line.
 chat__chat_sft_v1
 chat__chat_sft_v1__repeat
 code__swe_terminal_agent80_50b_v1

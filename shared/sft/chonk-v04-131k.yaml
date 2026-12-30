@@ -8,6 +8,7 @@
 #       bash run.sh shared/sft/chonk-v04-131k.yaml                                            20-step smoke test
 #   AUTO_REQUEUE=1 TOTAL_ITERS=18548 MAX_REQUEUES=8 PARTITION=highprio \
 #       SBATCH_EXTRA=--qos=highprio2 bash run.sh shared/sft/chonk-v04-131k.yaml               full run (48 h)
+# Build data and validation folders under ${SFT_OUT}/data/ per shared/sft/mixes/README.md, or override SFT_DATA_ROOT / VALID_ROOT.
 recipe: recipes/sft/chonk.yaml
 wandb_project: ap2-sft-ablations
 wandb_base_url: https://api.forge.coreweave.com
@@ -29,7 +30,7 @@ lr:
   gains: 1.848e-4
   min: 1.848e-5
 data:
-  root: /iopsstor/scratch/cscs/rkreft/sft-data/v0.4-chonk-131k-v1
+  root: v0.4-chonk-131k-v1
   glob: tokens
   depth: 2
   manifest: chonk-v04-datasets.txt
@@ -37,7 +38,7 @@ data:
   num_workers: 2
 validation:
   mode: separate
-  root: /iopsstor/scratch/cscs/rkreft/sft-data/v0.4-val-merged
+  root: v0.4-val-merged
   sets: chonk-v04-validation.txt
   eval_interval: 928
 hang_catcher: 1
