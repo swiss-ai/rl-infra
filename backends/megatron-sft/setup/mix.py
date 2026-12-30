@@ -21,6 +21,7 @@ import time
 import numpy as np
 import yaml
 
+# --- Read Megatron index metadata ---
 HEADER = b"MMIDIDX\x00\x00"
 DTYPES = {1: np.uint8, 2: np.int8, 3: np.int16, 4: np.int32, 5: np.int64, 6: np.float64, 7: np.float32, 8: np.uint16}
 
@@ -39,6 +40,7 @@ def read_index(path):
     return code, np.asarray(lengths), np.asarray(pointers), np.asarray(docs)
 
 
+# --- Write subset indexes and copy selected documents ---
 def write_index(path, code, lengths):
     itemsize = np.dtype(DTYPES[code]).itemsize
     pointers = np.zeros(len(lengths), dtype=np.int64)
@@ -75,6 +77,7 @@ def _copy_chunk(bounds):
     return b - a
 
 
+# --- Reuse completed subsets and validate prefixes ---
 def subset_done(dst_prefix, code, sub_lengths):
     """A finished subset from an earlier attempt: index and .bin match the selection exactly."""
     if not (os.path.exists(dst_prefix + ".bin") and os.path.exists(dst_prefix + ".idx")):
@@ -127,7 +130,9 @@ def check_prefix(prefix):
     return code, lengths
 
 
+# --- Select datasets, build pass links, and write the mix report ---
 def main():
+    # Read the spec and prepare the output directory.
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("spec")
     ap.add_argument("out_root")
@@ -145,6 +150,8 @@ def main():
 
     report = {"name": name, "source": source, "seed": seed, "scale": scale, "datasets": {}}
     total_trained = 0
+
+    # Select each dataset, write any subset, and create its pass links.
     for ds, rule in spec["datasets"].items():
         rule = rule or {}
         passes = int(rule.get("passes", 1))
@@ -187,6 +194,7 @@ def main():
                                   "subset": target < tok}
         total_trained += tok_used * passes
 
+    # Aggregate the mix and calculate each dataset's share.
     report["trained_tokens"] = total_trained
     for ds, r in report["datasets"].items():
         r["share"] = round(r["trained_tokens"] / total_trained, 4)
@@ -194,7 +202,7 @@ def main():
     if args.dry_run:
         print(json.dumps(report, indent=1))
         return
-    # Check every prefix of the finished folder as the trainer will read it.
+    # Validate every prefix in the completed mix.
     for ds, r in report["datasets"].items():
         for p in range(1, r["passes"] + 1):
             code, lengths = check_prefix(os.path.join(out, f"{ds}__p{p}"))

@@ -1,0 +1,8 @@
+{
+  "default": {"mode": "all", "seed": 42},
+  "domains": {
+    "code": {"mode": "proportional", "max_docs": 1000, "min_per_source": 1},
+    "lean": {"mode": "proportional", "max_docs": 1000, "min_per_source": 1},
+    "stem": {"mode": "proportional", "max_docs": 1000, "min_per_source": 1}
+  }
+}
