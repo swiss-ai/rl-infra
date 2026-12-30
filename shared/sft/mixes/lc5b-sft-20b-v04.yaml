@@ -1,0 +1,45 @@
+# Canonical 20.0B stratified v0.4 SFT ablation mix for KDA 5B LC (shared/sft/lc5b-sft-20b-{wsd,maxsignal}.yaml):
+# 17.2% of chonk-sft-v0.4 in exact 11-domain proportions (full 131k length, loss weight 1 everywhere; ~3,190 steps at
+# GBS 48, ~3.4h on 32 nodes). One part per dataset for named per-domain validation losses.
+# Build: bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/lc5b-sft-20b-v04.yaml
+name: lc5b-sft-20b-v04
+seed: 42
+split: train
+seq_len: 131072
+validation: {split: validation, max_tokens: 2000000}
+source: /capstor/store/cscs/swissai/infra01/apertus-2-sft-staging/runs/chonk-sft-v0.4/tokenized
+reference: code
+parts:
+  code:
+    datasets:
+      code__swe_terminal_agent80_50b_v1: {tokens: 8599304000}
+  stem:
+    tokens: 6081744000
+    datasets: {stem__stem_sft_v04_v2: {}}
+  tool:
+    tokens: 2015140000
+    datasets: {tool_use__cold_start_sft_v3: {}}
+  lean:
+    tokens: 1305504000
+    datasets: {lean__chonk_v04_all_v1: {}}
+  chat:
+    tokens: 930756000
+    datasets: {chat__chat_sft_v1: {}}
+  medical:
+    tokens: 585284000
+    datasets: {medical__cold_start_sft_v7: {}}
+  search:
+    tokens: 291896000
+    datasets: {web_search__cold_start_sft_v3: {}}
+  if:
+    tokens: 115220000
+    datasets: {instruction_following__ifgym_v04_v2: {}}
+  factuality:
+    tokens: 57284000
+    datasets: {factuality__cold_start_sft_v5: {}}
+  safety:
+    tokens: 9576000
+    datasets: {safety__msafetemp_30k_v1: {}}
+  perturbed:
+    tokens: 8296000
+    datasets: {perturbed__atlas_text_sft_v1: {}}

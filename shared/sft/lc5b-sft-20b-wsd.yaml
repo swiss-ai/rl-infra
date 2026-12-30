@@ -1,0 +1,23 @@
+# Recommended default 5B SFT ablation preset (KDA 5B LC, recipes/sft/lc5b.yaml) on 20.0B stratified v0.4 SFT tokens
+# (shared/sft/mixes/lc5b-sft-20b-v04.yaml): inherits recipes/sft/lc5b.yaml defaults: GBS 48 (32 nodes, ~3.4h),
+# 2.4x peak LR (1.6419e-4 / matrix 8.1837e-4, router unset -> matrix LR), WSD 20% cosine cooldown to 0.1x min LR
+# (lowest 11-domain val loss 0.7636, strongest coding/tool balance and base_sft retention 57.2%; details in
+# apertus-program#1035).
+# Build mix once: bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/lc5b-sft-20b-v04.yaml
+# Check & launch: bash backends/megatron-sft/config/check.sh shared/sft/lc5b-sft-20b-wsd.yaml
+#                 bash run.sh shared/sft/lc5b-sft-20b-wsd.yaml
+# Swapping to a different dataset size D: lr.wsd_decay_fraction: 0.2 auto-computes --lr-wsd-decay-iters via preflight.py
+# (or TOTAL_ITERS); scale lr/matrix/gains/min by ~1/sqrt(D/20B) per backends/megatron-sft/README.md.
+recipe: recipes/sft/lc5b.yaml
+wandb_project: ap2-sft-ablations
+wandb_base_url: https://api.forge.coreweave.com
+job_time: "06:00:00"
+max_docs_per_bin: 1024
+save_interval: 319
+data:
+  root: lc5b-sft-20b-v04
+  glob: "*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: mix
+  eval_interval: 319

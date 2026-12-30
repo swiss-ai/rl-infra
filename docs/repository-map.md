@@ -114,8 +114,10 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `sft/chonk-v04-131k.yaml` | run | Chonk SFT v0.4 at 131K (`recipes/sft/chonk.yaml`, 96 nodes, GBS 48, 18,548 steps) with 11-domain separate validation |
 | `sft/chonk-v04-datasets.txt`, `chonk-v04-validation.txt` | run | Frozen dataset manifest and 11-domain validation set list for `sft/chonk-v04-131k.yaml` |
 | `sft/megachonk-v1-16k.yaml` | run | The MegaChonk SFT v1 run: one epoch of the chonk-sft-v0.3 mix at 16K (capstor copy), 1,890 steps on 64 nodes |
+| `sft/lc5b-sft-20b-wsd.yaml`, `lc5b-sft-20b-maxsignal.yaml` | run | Recommended 5B SFT ablation presets on KDA 5B LC (`20.0B` v0.4 mix, 32 nodes, GBS 48): default balanced `2.4x` LR + WSD 20% cosine cooldown (`-wsd`) and max-signal `4.8x` constant LR + offline EMA `alpha=0.5` (`-maxsignal`) |
 | `sft/mixes/README.md` | doc | Per-run SFT mix and validation workflow (`sft-data-apertus2/scripts/mix/` and multi-part `mix.sh` ablation specs) |
 | `sft/mixes/chonk-v0.2-minichonk.yaml` | setup | Data-mix specification of MiniChonk's mix, built by `backends/megatron-sft/setup/mix.sh` |
+| `sft/mixes/lc5b-sft-20b-v04.yaml` | setup | Canonical `20.0B` stratified `chonk-sft-v0.4` SFT mix (17.2%, exact 11-domain proportions, one part per domain for named validation) |
 | `sft/mixes/template-v0.4-mix-rules.json`, `template-v0.4-val-rules.json` | setup | JSON rule templates mirroring `chonk-sft-v0.4` training mix and validation merging for `sft-data-apertus2/scripts/mix/` |
 
 ## `recipes/` (how to train: model and algorithm)
@@ -125,6 +127,7 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `chonk-sftv02.yaml` | run | The active recipe, one file on NeMo-RL's defaults: Chonk SFT v0.2; Megatron trainer (TP1 PP2 EP16, Adam lr 2e-6 constant, optimizer on CPU); vLLM FP8 (EP4 per node); async GRPO (512 x 16, one optimizer step, staleness 4, TIS 2.0) |
 | `megachonk.yaml` | template | MegaChonk pretraining checkpoint: TP4 PP8 EP16, vLLM TP4 EP32 replicas of 8 nodes, 4,096 tokens per GPU; no expert yet |
 | `sft/minichonk.yaml`, `sft/chonk.yaml`, `sft/megachonk.yaml` | run | SFT recipes for the Apertus SFT trainer (`backend: megatron-sft`): base checkpoint and iteration, layout, learning rates, model flags; MiniChonk 41,093 (4 nodes, 16K), Chonk 3,576 (16 nodes, 8K), MegaChonk 96,000 (64 nodes, 16K) |
+| `sft/lc5b.yaml` | run | SFT recipe of the KDA 5B LC base (131,072 tokens, iteration 4,768; MiniChonk architecture with vocab padded to 256, quantile balancing `histogram`, CP 8, uncapped `max_docs_per_bin: 0`): verified 5B SFT default (32 nodes, GBS 48, `2.4x` LR `1.6419e-4 / 8.1837e-4`, router=MLR, WSD 20% cosine cooldown to `0.1x` min LR; constant-LR + EMA tasks override `lr.schedule: constant`) |
 | `sft/apertus15-8b.yaml` | run | Apertus 1.5 8B base through NeMo-RL SFT (`backend: nemo-rl-sft`) |
 | `README.md` | doc | What a recipe is, the active ones, how to add a variant |
 | `archive/*.yaml` (34) | history | Recipes of earlier runs as they were (pretraining checkpoint, SFT v0.1 / 19374 / v0.2, MegaChonk, AdamW or Muon, judge-node layouts); archived task files and launchers use them |
@@ -136,7 +139,7 @@ Used when a task's recipe says `backend: megatron-sft`: run.sh hands the task to
 
 | File | Role | Purpose |
 |---|---|---|
-| `README.md` | doc | How the backend runs, recipe and task keys, validation, data, sites, debug runs |
+| `README.md` | doc | How the backend runs, recipe and task keys, schedules, checks, mixes, EMA, KDA export, 5B SFT ablation setup |
 | `launch.sh` | run | Task and recipe keys to environment variables (layout, learning rates, WSD schedule, data, validation, EMA, base checkpoint, trainer commit), debug and `EVAL_ONLY` settings, `sbatch job/train.sbatch` |
 | `job/train.sbatch` | run | The job: Apertus 2 SFT launcher (MD/Muon, cosine/constant/WSD schedule with `wsd_decay_fraction`, SFT packing and loss mask, separate/mix validation, resume, auto-requeue, `EVAL_ONLY`) and layout/base-checkpoint checks |
 | `lib/validation.lib.sh`, `lib/runtime.lib.sh`, `lib/hang-catcher.sh` | run | Validation and `DATA_ARGS` helpers, multi-node libfabric `strtok` shim, node-local JIT cache seeding, run lineage, and opt-in hang catcher |

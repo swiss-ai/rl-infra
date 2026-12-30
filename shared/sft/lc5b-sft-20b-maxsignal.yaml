@@ -1,0 +1,33 @@
+# High-signal 5B SFT ablation preset (KDA 5B LC, recipes/sft/lc5b.yaml) on 20.0B stratified v0.4 SFT tokens
+# (shared/sft/mixes/lc5b-sft-20b-v04.yaml): inherits nodes: 32, gbs: 48, warmup_fraction: 0.0 (~3.4h); overrides to
+# 4.8x constant LR (3.2838e-4 / matrix 1.6367e-3, router unset -> matrix LR) + offline bias-corrected EMA alpha=0.5 on
+# 10%-spaced checkpoints (47.0% MATH-500, 57.3% IFEval, 41.5% BFCL v3, 54.0% base_sft; details in
+# apertus-program#1035).
+# For minority-domain fidelity (e.g. MedQA), override nodes: 16, gbs: 32, job_time: "08:00:00",
+# lr.{lr,gains,min}: 2.7365e-4, lr.matrix: 1.3640e-3, save_interval: 478, validation.eval_interval: 478,
+# ema.end: 4780 (38.3% PT-Avg, 43.0% MedQA, ~6.2h; ema.end drops the 4-step tail save at 4784).
+# Build mix once: bash backends/megatron-sft/setup/mix.sh shared/sft/mixes/lc5b-sft-20b-v04.yaml
+# Check & launch: bash backends/megatron-sft/config/check.sh shared/sft/lc5b-sft-20b-maxsignal.yaml
+#                 bash run.sh shared/sft/lc5b-sft-20b-maxsignal.yaml
+recipe: recipes/sft/lc5b.yaml
+wandb_project: ap2-sft-ablations
+wandb_base_url: https://api.forge.coreweave.com
+job_time: "06:00:00"
+max_docs_per_bin: 1024
+save_interval: 319
+lr:
+  schedule: constant
+  lr: 3.2838e-4
+  matrix: 1.6367e-3
+  gains: 3.2838e-4
+  min: 3.2838e-4
+data:
+  root: lc5b-sft-20b-v04
+  glob: "*__p[0-9][0-9]"
+  loss_mask: auto
+validation:
+  root: mix
+  eval_interval: 319
+ema:
+  alpha: 0.5
+  stride: 1
