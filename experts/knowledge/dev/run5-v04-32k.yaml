@@ -1,0 +1,8 @@
+# Run 5 variant at 32K (not run): run 4b's recipe on chonk-sft-v0.4 with a mix without the >32K long rows. Built while
+# v0.4's first 128K start failed; the cause was its first HF -> Megatron conversion (convert-v04-16k.yaml), not its shape.
+# mix run4-32k = run 4's without the 56K/120K tasks (their share moved to shorter grounded tasks). max_new_tokens=8192 on the command line.
+defaults:
+  - ../base.yaml
+  - /capstor/store/cscs/swissai/infra01/datasets/factuality-expert/rl/mixes/run4-32k/v1/task.yaml
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.4-iter_0018548
+context: 32768

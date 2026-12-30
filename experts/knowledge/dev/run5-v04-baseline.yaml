@@ -1,0 +1,5 @@
+# Run 5 baseline: run 4b's recipe on chonk-sft-v0.4, otherwise unchanged (run 4's mix, grader v2.6).
+# 4b's settings come from base.yaml; policy.generation.max_new_tokens=8192 still goes on the command line.
+defaults:
+  - ../base.yaml
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.4-iter_0018548

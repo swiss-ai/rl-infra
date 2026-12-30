@@ -1,0 +1,8 @@
+# One step at 16K on chonk-sft-v0.4 (CP 2) so its HF -> Megatron import is cached: the import checks
+# linear_num_key_heads % CP without KCP, so a first start at 128K (CP 16) fails; later runs reuse the cache.
+defaults:
+  - ../base.yaml
+  - /capstor/store/cscs/swissai/infra01/datasets/factuality-expert/rl/mixes/run3/v1/task.yaml
+sft_export: /capstor/store/cscs/swissai/infra01/apertus_checkpoints/v2/hf/chonk/posttraining/chonk-lc-131k-v0.4-iter_0018548
+context: 16384
+size: budget
