@@ -42,8 +42,8 @@
 # A task without `recipe:` names its recipe in `defaults` (the older layout).
 #
 # Environment: RUN names the run (default: the task's path under experts/ and the time, e.g.
-# stem-20261120-081500, stem-dev-<variant>-20261120-081500). RECIPE, SIZE and JOB_TIME replace the
-# value of recipe, size and job_time from the yaml files for one launch (context has no such variable).
+# stem-20261120-081500, stem-dev-<variant>-20261120-081500). RECIPE, SIZE, JOB_TIME and SFT_EXPORT replace
+# the value of recipe, size, job_time and sft_export from the yaml files for one launch (context has no such variable).
 # W&B: WANDB_PROJECT, WANDB_ENTITY and WANDB_KEY_FILE in site.env. PARTITION, ACCOUNT as usual.
 #
 # The job reads a copy of every config file made at launch (${OUT}/configs/<run>-<time>/), so an edit
@@ -379,7 +379,8 @@ export PYDEPS PYDEPS_PKGS PYDEPS_PKGS_PY313
 # is staged as $SCRATCH/models/<name>: its shards are linked, not copied; only the small files are copied
 # when the modeling code has to be added to them. policy.model_name is set to that path here, so a recipe
 # names the model once.
-SFT_EXPORT="$(cfg sft_export)"
+# SFT_EXPORT in the environment overrides the recipe/task sft_export (e.g. an export from shared/sft-checkpoint/export_kda.sh).
+SFT_EXPORT="${SFT_EXPORT:-$(cfg sft_export)}"
 if [[ -n "${SFT_EXPORT}" ]]; then
     source "${PIN_FILE}"
     if [[ "${SFT_EXPORT}" == /* ]]; then SRC="${SFT_EXPORT}"; else SRC="${SCRATCH}/${SFT_EXPORT}"; fi

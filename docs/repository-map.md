@@ -106,7 +106,9 @@ happened, as they ran) and `scripts/` (data builders and checks); empty folders 
 | `scripts/analysis/` (5) | tool | Rollout index and statistics, per-step timings and rewards, vLLM load, rank start stagger |
 | `scripts/network/` (3) | check | Network interfaces and Ray transfer speed between two nodes |
 | `scripts/sandbox/` (4) | check | OpenSandbox pod health and capacity |
-| `sft-checkpoint/` (8) | check | Serving and chatting with SFT checkpoints, AIME check, SFT data audit, conversion; README: the Apertus 2 message format |
+| `sft-checkpoint/` (8 other files) | check | Serving and chatting with SFT checkpoints, AIME check, SFT data audit, conversion; README: the Apertus 2 message format |
+| `sft-checkpoint/ema.sh`, `ema.sbatch` | setup | Offline bias-corrected fp32 EMA of a run's checkpoints (Megatron-LM-MoE `merge.py`, PR #49), the decay stand-in for constant-LR SFT runs |
+| `sft-checkpoint/export_kda.sh`, `export_kda.sbatch` | setup | Converts a KDA Megatron checkpoint (MiniChonk / KDA 5B LC) to the Hugging Face `sft_export` layout via `hfconverter` |
 | `debug/score-text.yaml` | check | Teacher-forced log-probabilities of plain text (not a training task) |
 | `sft/minichonk-v02mix.yaml`, `minichonk-v02mix-v03hp.yaml` | run | General SFT of MiniChonk on the chonk-v0.2-minichonk mix; `-v03hp`: the chonk-sft-v0.3 hyperparameters, 4,440 steps (the MiniChonk SFT checkpoint of the RL recipes) |
 | `sft/chonk-v04-131k.yaml` | run | Chonk SFT v0.4 at 131K (`recipes/sft/chonk.yaml`, 96 nodes, GBS 48, 18,548 steps) with 11-domain separate validation |

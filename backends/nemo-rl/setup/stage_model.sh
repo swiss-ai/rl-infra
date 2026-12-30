@@ -43,13 +43,23 @@ if [[ "${CHONK_MODEL_STAGE}" == link ]]; then
     exit
 fi
 
+if [[ -d "${DST}" ]] && [[ "$(cd "${SRC}" && pwd -P)" == "$(cd "${DST}" && pwd -P)" ]]; then
+    echo "ERROR: SRC and DST resolve to the same directory (${DST}); staging in place would destroy weight shards" >&2
+    exit 1
+fi
 mkdir -p "${DST}"
 lfs setstripe -c 8 -S 4M "${DST}" 2>/dev/null || true
 
 # 1. Shards and small files; per-file temp name + rename, so DST only holds complete files.
 copy_one() {
-    local src="$1" dst="$2/$(basename "$1")"
+    local src="$1" dst
+    dst="$2/$(basename "$1")"
+    if [[ ! -L "${dst}" && -e "${dst}" && "${src}" -ef "${dst}" ]]; then
+        echo "ERROR: refusing to overwrite ${dst} with itself (${src})" >&2
+        return 1
+    fi
     if [[ "${STAGE_SHARDS:-copy}" == link && "${src}" == *.safetensors ]]; then
+        [[ -L "${dst}" && "$(readlink "${dst}")" == "${src}" ]] && return 0
         ln -sfn "${src}" "${dst}"
         return 0
     fi
